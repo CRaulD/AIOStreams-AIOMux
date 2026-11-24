@@ -1,0 +1,191 @@
+app-id: io.github.viren070.aiostreams
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+add-extensions:
+  org.freedesktop.Platform.codecs-extra:
+    version: 26.08-extra
+    directory: lib/codecs-extra
+    add-ld-path: .
+  org.freedesktop.Platform.VAAPI.Intel:
+    version: '26.08'
+    directory: lib/intel-vaapi-driver
+    add-ld-path: .
+    download-if: have-intel-gpu
+    enable-if: have-intel-gpu
+command: aiostreams-desktop
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --socket=pulseaudio
+  - --filesystem=xdg-run/pipewire-0:ro
+  - --share=network
+  # Includes NVIDIA's device nodes, for CUDA decoding.
+  - --device=dri
+  # Game controllers. Adding --device-if=all:!has-input-device grants every device
+  # on Flatpak before 1.19.
+  - --device=input
+  # The media widget and media keys.
+  - --own-name=org.mpris.MediaPlayer2.aiostreams
+  # Discord's socket, for showing what plays on the user's profile.
+  - --filesystem=xdg-run/discord-ipc-0
+  - --filesystem=xdg-run/app/com.discordapp.Discord:create
+  - --filesystem=xdg-run/.flatpak/dev.vencord.Vesktop/xdg-run:create
+  - --filesystem=xdg-run/.flatpak/org.equicord.equibop/xdg-run:create
+cleanup:
+  - /include
+  - /lib/cmake
+  - /lib/pkgconfig
+  - /share/man
+  - '*.a'
+  - '*.la'
+modules:
+  - name: luajit
+    buildsystem: simple
+    build-commands:
+      - make -j$FLATPAK_BUILDER_N_JOBS PREFIX=/app
+      - make install PREFIX=/app
+      - install -Dm644 COPYRIGHT -t /app/lib/aiostreams-desktop/licenses/luajit
+    sources:
+      - type: git
+        url: https://github.com/LuaJIT/LuaJIT.git
+        commit: c6ffc141a8762b41703f9287d63d93622a13dd8f
+
+  - name: libXpresent
+    buildsystem: autotools
+    post-install:
+      - install -Dm644 $FLATPAK_BUILDER_BUILDDIR/COPYING -t /app/lib/aiostreams-desktop/licenses/libXpresent
+    sources:
+      - type: git
+        url: https://gitlab.freedesktop.org/xorg/lib/libxpresent.git
+        tag: libXpresent-1.0.2
+        commit: 4d92149372461bf575e8a09b1064a2884c38c3aa
+
+  - name: libplacebo
+    buildsystem: meson
+    config-opts:
+      - --libdir=lib
+      - -Dvulkan=enabled
+      - -Ddemos=false
+    post-install:
+      - install -Dm644 $FLATPAK_BUILDER_BUILDDIR/LICENSE -t /app/lib/aiostreams-desktop/licenses/libplacebo
+    sources:
+      - type: git
+        url: https://github.com/haasn/libplacebo.git
+        tag: v7.387.0
+        commit: 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
+
+  - name: uchardet
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DCMAKE_INSTALL_LIBDIR=lib
+      - -DBUILD_BINARY=OFF
+      - -DBUILD_STATIC=OFF
+      # uchardet 0.0.8 declares a CMake version this SDK no longer accepts.
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    post-install:
+      - install -Dm644 $FLATPAK_BUILDER_BUILDDIR/COPYING -t /app/lib/aiostreams-desktop/licenses/uchardet
+    sources:
+      # freedesktop.org's site refuses downloads from CI runners; its GitLab lets git through.
+      - type: git
+        url: https://gitlab.freedesktop.org/uchardet/uchardet.git
+        tag: v0.0.8
+        commit: ae6302a016088ad07177f86d417b20010053632b
+
+  - name: libass
+    buildsystem: meson
+    config-opts:
+      - --libdir=lib
+    post-install:
+      - install -Dm644 $FLATPAK_BUILDER_BUILDDIR/COPYING -t /app/lib/aiostreams-desktop/licenses/libass
+    sources:
+      - type: git
+        url: https://github.com/AIOStreams/libass.git
+        tag: aiostreams-20261117
+        commit: 77731e1160d4d1327780b384a169df7857ee17e4
+
+  - name: libmpv
+    buildsystem: meson
+    config-opts:
+      # The SDK's Meson defaults to lib64, which Flatpak does not search.
+      - --libdir=lib
+      - -Dbuild-date=false
+      - -Dcplayer=false
+      - -Dlibmpv=true
+      - -Dmanpage-build=disabled
+      # The stats page and user scripts run on Lua.
+      - -Dlua=luajit
+      # Subtitle files that are not UTF-8.
+      - -Duchardet=enabled
+      # FFmpeg opens network streams, as in the libmpv the other apps ship.
+      - -Dlibcurl=disabled
+      - -Dwayland=enabled
+      - -Dx11=enabled
+      - -Dvulkan=enabled
+      - -Dgl=enabled
+      - -Degl=enabled
+      - -Degl-wayland=enabled
+      - -Degl-x11=enabled
+      - -Dvaapi=enabled
+      - -Dvaapi-wayland=enabled
+      - -Dvaapi-x11=enabled
+      - -Dcuda-hwaccel=enabled
+      - -Dcuda-interop=enabled
+      - -Dvdpau=enabled
+      - -Dvdpau-gl-x11=enabled
+    post-install:
+      - cd $FLATPAK_BUILDER_BUILDDIR && install -Dm644 Copyright LICENSE.GPL LICENSE.LGPL LICENSE.MPVKit -t /app/lib/aiostreams-desktop/licenses/mpv
+    sources:
+      - type: git
+        url: https://github.com/AIOStreams/mpv.git
+        tag: aiostreams-20261116
+        commit: aeb726b441fd36b1ad4c2d34699e9e2ac0bb8a5f
+
+  - name: aiostreams-desktop
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/aiostreams-desktop/cargo
+    build-commands:
+      - cargo --offline fetch --manifest-path desktop/Cargo.toml
+      # With --ccache, compiled crates stay in the builder's cache for the next build.
+      - target=${CCACHE_DIR:+$CCACHE_DIR/cargo-}target;
+        cargo --offline build --release --manifest-path desktop/Cargo.toml -p aiostreams-desktop --target-dir "$target" &&
+        install -Dm755 "$target/release/aiostreams-desktop" -t /app/lib/aiostreams-desktop
+      - cp -r web /app/lib/aiostreams-desktop/web
+      - mkdir -p /app/bin /app/lib/codecs-extra /app/lib/intel-vaapi-driver
+      - ln -s ../lib/aiostreams-desktop/aiostreams-desktop /app/bin/aiostreams-desktop
+      - install -Dm644 desktop/linux/io.github.viren070.aiostreams.desktop -t /app/share/applications
+      - python3 desktop/linux/metainfo-releases.py desktop/linux/io.github.viren070.aiostreams.metainfo.xml desktop/CHANGELOG.md desktop/Cargo.toml
+      - install -Dm644 desktop/linux/io.github.viren070.aiostreams.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 desktop/app/icons/aiostreams.png /app/share/icons/hicolor/512x512/apps/io.github.viren070.aiostreams.png
+      - install -Dm644 LICENSE desktop/THIRD-PARTY.md -t /app/share/licenses/io.github.viren070.aiostreams
+      - python3 desktop/linux/license-index.py /app/lib/aiostreams-desktop/licenses
+      # The crates' licences, which CI makes beforehand.
+      - crates=desktop/licences/$(uname -m)-unknown-linux-gnu;
+        if [ -f "$crates.json" ]; then
+          install -Dm644 "$crates.json" /app/lib/aiostreams-desktop/third-party-licenses.json &&
+          install -Dm644 "$crates.html" /app/share/licenses/io.github.viren070.aiostreams/third-party-licenses.html;
+        fi
+    sources:
+      - type: dir
+        path: ..
+        dest: desktop
+        skip:
+          - target
+          - vendor
+          - linux/build
+          - linux/repo
+          - linux/.flatpak-builder
+          - linux/screenshots
+      - type: dir
+        path: ../../web/dist-standalone
+        dest: web
+      - type: file
+        path: ../../../LICENSE
+      - cargo-sources.json

@@ -1,0 +1,567 @@
+---
+title: Setup Guide
+description: Get AIOStreams up and running from scratch using Tamtaro's complete setup.
+---
+
+This guide walks you through a complete AIOStreams setup, from choosing where you'll watch to a configuration ready to use in Stremio and the AIOStreams app. It uses a community template that does most of the configuration for you, so you mostly pick options and fill in your keys.
+
+<Callout type="info">
+  **Template Credits**
+
+This guide uses a template built and maintained by
+[Tam-Taro](https://github.com/Tam-Taro/SEL-Filtering-and-Sorting)
+([@tam.taro](https://discord.com) on Discord), who has spent countless hours
+perfecting their Stream Expression Language filtering and sorting. It also
+incorporates [Vidhin's Regex Patterns](https://github.com/Vidhin05/Releases-Regex),
+which bring the Trash Guides release group rankings into AIOStreams.
+
+If you find this useful, consider supporting them:
+
+- Tam-Taro: [ko-fi.com/tamtaro](https://ko-fi.com/tamtaro)
+- Vidhin: [ko-fi.com/vidhin](https://ko-fi.com/vidhin)
+
+</Callout>
+
+<Callout type="info">
+  Just want a reference for every option? See
+  [Configure Options](/configuration/options).
+</Callout>
+
+## Step 1: Choose where you'll watch
+
+One configuration serves all of these at once, so you can start with one and add another later.
+
+<Tabs items={['Stremio', 'AIOStreams app', 'Other apps']}>
+  <Tab value="Stremio">
+    <Steps>
+      <Step>
+        Go to [stremio.com/downloads](https://www.stremio.com/downloads) and
+        download the version for your platform (Stremio supports most platforms, but I would recommend doing the initial setup on a PC or laptop).
+      </Step>
+      <Step>Open Stremio and create a free account, or sign in.</Step>
+      <Step>
+        Go to the **Addons** page (puzzle-piece icon) and uninstall
+        **Watchhub**. It serves ads and is not useful for most setups.
+      </Step>
+    </Steps>
+
+    <Callout type="tip">
+      Stremio is account-based: your addons, watch history, and continue
+      watching all sync automatically. You can do this initial setup on your
+      PC or laptop and then just sign in to the same account on your TV,
+      phone, or any other device and everything will already be there.
+    </Callout>
+
+  </Tab>
+  <Tab value="AIOStreams app">
+    The [AIOStreams app](/apps) signs in to your configuration, with your catalogs as libraries and your streams as versions of each title. There's nothing to install to start: once your configuration is saved in step 6, **Open in browser** opens it. There are also apps for Windows, Mac, Linux, Android phones and tablets, Android TV, Fire TV, and LG and Samsung TVs: see [Get the app](/apps#get-the-app).
+
+    Two things work differently from Stremio:
+
+    - **It plays streams with a link**: debrid, Usenet and direct links. P2P torrents stay in Stremio, so get a service in step 2.
+    - **It only sees what your configuration provides**, so it needs catalogs and metadata from an addon inside AIOStreams. Step 7 adds one.
+    - **It needs an instance with its media server on.** The ElfHosted public instance has it off, so the app can't sign in there: pick another instance in step 4. A private ElfHosted instance has it off too until you turn it on.
+
+  </Tab>
+  <Tab value="Other apps">
+    These apps also work with AIOStreams, most through Stremio addon support. This guide doesn't cover their own setup: see each app's documentation or Discord.
+
+    | App                              | Platforms                                                                                                     | Discord                               |
+    | -------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+    | [RealStream](https://rstream.app/) | Android TV, Desktop _(coming soon)_                                                                         | [Join](https://discord.gg/pn6UBHwHDq) |
+    | [Nuvio](https://nuvioapp.space/) | Android, Android TV, iOS                                                                                      | [Join](https://discord.gg/JvAPmadRgX) |
+    | [Seanime](https://seanime.app/)  | Windows, macOS, Linux, <br /> (and Android, Android TV, iOS, iPadOS [coming soon](https://seanime.app/tenji)) | [Join](https://discord.gg/GRMQ8yG4NG) |
+    | [Chillio](https://chillio.app/)  | iPhone, iPad, Apple TV                                                                                        | —                                     |
+
+    Jellyfin apps such as Infuse and Swiftfin sign in to your configuration as a server: see [Jellyfin apps](/apps/jellyfin).
+
+    <Callout type="info">
+      **Chillio, Seanime and Aniyomi** each have a card on the **Other apps**
+      page with their own instructions. Seanime also has a
+      [guide](/guides/seanime).
+    </Callout>
+
+  </Tab>
+</Tabs>
+
+---
+
+## Step 2: Get a debrid or Usenet service
+
+A **debrid service** is a paid service that maintains a large cache of torrents on its own servers. When a torrent is first requested, the debrid service downloads it once and keeps it cached. Later requests for the same torrent are served instantly from the cache at high speeds over HTTPS, with no P2P involved on your end.
+
+Streams from debrid-enabled addons are labelled as either **cached** (available instantly) or **uncached** (needs to be downloaded to the debrid service first before you can stream it). For popular content, the vast majority of results will already be cached.
+
+**In Stremio, a service is optional but recommended. The AIOStreams app needs one**, since it doesn't play P2P torrents. P2P streams work without one, provided there are enough seeders, but in many countries (including Germany and the United States) torrenting without a VPN exposes you to ISP warnings, throttling, or fines. A debrid service avoids this, since you stream over HTTPS from the debrid provider's servers. Using one also gives you:
+
+- Instant streaming of cached content at high speeds (4K, HDR, Dolby Atmos without buffering)
+- No reliance on seeders
+- No VPN required
+
+**Usenet** works too, through Easynews, TorBox or your own Usenet provider: see the [Usenet guide](/guides/usenet).
+
+<Callout type="warn">
+  If you choose to use P2P streams **without** a debrid service and without a
+  VPN, be aware that your ISP can see your torrent traffic. In some countries
+  this can result in warning letters, throttling, or fines. Check the rules in
+  your country before proceeding.
+</Callout>
+
+<Accordions>
+  <Accordion title="Choosing and setting up a debrid service">
+    There are three services worth considering. Click each tab to read more and get set up.
+
+    <Tabs items={['TorBox', 'Real Debrid', 'Premiumize']}>
+      <Tab value="TorBox">
+        **Recommended for most users.**
+
+        TorBox is the best value option: affordable, no IP restrictions (use on
+        as many devices as you want) and accurate cache indicators. The main trade-off is a smaller cache than Real
+        Debrid: very popular content is always cached, but obscure titles may
+        not be.
+
+        TorBox also offers a **free** 24-hour trial
+        of the Pro plan, so you can test it before committing.
+
+        **Referral links: get 7 free days per month purchased (first purchase only)**
+
+        Using a referral link gives you **7 free days per month purchased**, on your first
+        purchase only; later purchases get nothing. For example, buying 12 months = 84 free days.
+        Either click the link and/or enter the code manually at the bottom of [torbox.app/subscription](https://torbox.app/subscription).
+        You can use either:
+
+        - [Tam's referral link](https://torbox.app/subscription?referral=f1cdd3f8-aeee-48f1-849b-64fc7e5aeb3c)
+            ```
+            f1cdd3f8-aeee-48f1-849b-64fc7e5aeb3c
+            ```
+        - [Viren's referral link](https://torbox.app/subscription?referral=9ca21adb-dbcb-4fb0-9195-412a5f3519bc)
+            ```
+            9ca21adb-dbcb-4fb0-9195-412a5f3519bc
+            ```
+
+        **Setup:**
+
+        <Steps>
+          <Step>
+            Go to [torbox.app](https://torbox.app/) and click **Get Started
+            For Free Now** to create an account. Verify your email.
+          </Step>
+          <Step>
+            Open the
+            [Subscription page](https://torbox.app/subscription?referral=f1cdd3f8-aeee-48f1-849b-64fc7e5aeb3c)
+            (referral link: gives 7 free days per month on your first purchase)
+            and choose a plan. A yearly subscription offers the best value.
+          </Step>
+          <Step>
+            Go to **Settings → API** and copy your **API Key**. You'll need
+            it during AIOStreams configuration.
+          </Step>
+        </Steps>
+      </Tab>
+
+      <Tab value="Real Debrid">
+        **Most popular choice.**
+
+        Real Debrid has the largest cache of any debrid service, meaning almost
+        anything popular will already be cached and ready to stream instantly.
+        It has a one-IP-at-a-time restriction (so you can only use it in one
+        location at once) and its cache indicators are less accurate since a
+        2024 API change, but for popular content this rarely matters.
+
+        **Setup:**
+
+        <Steps>
+          <Step>
+            Go to [real-debrid.com](https://real-debrid.com/?id=9483829)
+            (referral link: supports the guide at no extra cost) and click
+            **Sign Up**.
+          </Step>
+          <Step>Go to **Premium Offers** and choose a package.</Step>
+          <Step>
+            Go to **[My Account → API](https://real-debrid.com/apitoken)** and copy your **API Key**.
+          </Step>
+        </Steps>
+      </Tab>
+
+      <Tab value="Premiumize">
+        **Most stable and reliable.**
+
+        Premiumize has a large cache (second only to Real Debrid), accurate
+        cache indicators, and allows several IPs simultaneously. It is more
+        expensive than the alternatives, but it is the most consistent
+        experience.
+
+        **Setup:**
+
+        <Steps>
+          <Step>
+            Go to [premiumize.me](https://www.premiumize.me/) and click **Sign
+            Up**.
+          </Step>
+          <Step>Select your payment method and plan.</Step>
+          <Step>
+            Go to **Account → API** and copy your **API Key**.
+          </Step>
+        </Steps>
+      </Tab>
+    </Tabs>
+
+  </Accordion>
+</Accordions>
+
+---
+
+## Step 3: Get a TMDB API key
+
+The template uses a TMDB key for title and season/episode matching, which filters out streams for the wrong title or episode. A TVDB key is optional. Some instances provide a TMDB key of their own: the template then says so, and you can leave the field blank.
+
+### TMDB (The Movie Database)
+
+<Steps>
+  <Step>
+    Go to [themoviedb.org](https://www.themoviedb.org/) and create a free
+    account (or sign in).
+  </Step>
+  <Step>
+    Open **Account Settings → API** and click **Create** to request a key.
+    Choose **Developer** when asked for the application type.
+
+    <Callout type="tip">
+      None of the information on the form needs to be accurate. You can use a
+      temporary email address, a fake name, and a made-up phone number. None
+      of it is verified.
+    </Callout>
+
+  </Step>
+  <Step>
+    Copy your **API Key** from the API settings page: the 32-character key, not
+    the Read Access Token.
+  </Step>
+</Steps>
+
+### TVDB (The TV Database, optional)
+
+<Steps>
+  <Step>
+    Go to [thetvdb.com](https://thetvdb.com/) and create a free account (or
+    sign in).
+  </Step>
+  <Step>
+    Navigate to [API Information](https://thetvdb.com/api-information) and
+    generate a new API key.
+  </Step>
+  <Step>Copy the API key.</Step>
+</Steps>
+
+---
+
+## Step 4: Open the template
+
+Select a public instance below and click **Open Template**. This takes you directly to that instance's configuration page with the template pre-loaded.
+
+<Callout type="info">
+  Not sure which instance to pick? See
+  [Public Instances](/getting-started/public-instances) for a comparison.
+  **Yeb's** is the recommended starting point for most users. **ElfHosted** is
+  a reliable and reputable option but the public instance disables P2P, HTTP,
+  and Live stream types, and has the media server off, so **the AIOStreams app
+  can't be used with it**. If you need those, consider a
+  [private ElfHosted instance](/getting-started/deployment#elfhosted-paid-managed)
+  (paid, with no restrictions, rate limits you are unlikely to hit and direct
+  ElfHosted support; ElfHosted is a project sponsor). Its media server is off
+  until you turn on **Enable media server** under **Settings → Media server**
+  in its dashboard.
+</Callout>
+
+<TemplateOpener templateUrl="https://git.tamtaro.de/complete.json" defaultChannel="nightly">
+  <Callout type="warn">
+    This template requires the following environment variable to be set on your
+    instance so that its SEL sync and regex URLs are whitelisted:
+
+    ```sh
+    TEMPLATE_URLS=["https://git.tamtaro.de/complete.json"]
+    ```
+
+    Optionally, if your instance is access-controlled (login required via
+    `AIOSTREAMS_AUTH` / `AIOSTREAMS_AUTH_REQUIRED`) and you want to avoid
+    per-user URL restrictions, you can also set the **SEL sync access** and
+    **Regex filter access** to `all`. These (and `TEMPLATE_URLS`) are
+    runtime settings configurable from the dashboard Settings page, or via the
+    matching environment variables:
+
+    ```sh
+    SEL_SYNC_ACCESS=all
+    REGEX_FILTER_ACCESS=all
+    ```
+
+    See [Environment Variables](/configuration/environment-variables) for details
+
+  </Callout>
+</TemplateOpener>
+
+---
+
+## Step 5: Import the template
+
+After clicking **Open Template**, the configure page opens with a short setup that follows the steps on its left.
+
+<Steps>
+  <Step>
+    **Confirm Import**: because the template comes from a link, AIOStreams
+    asks first. Check it is **Tamtaro Complete SEL Setup** by Tamtaro, then
+    click **Use This Template Now**.
+  </Step>
+  <Step>
+    **Services**: tick the services you have, under **Debrid** and **Usenet**,
+    then click **Continue**. Without a service, click **I don't use any of
+    these** and the template sets itself up for P2P.
+  </Step>
+  <Step>
+    **Options**: every option has a description, and the defaults suit most
+    people. A few worth a look:
+
+    - **Required Languages**: the languages you watch in. Streams in other
+      languages are left out, apart from ones tagged Original, Dual Audio,
+      Multi, Dubbed or Unknown, unless you also turn on **Strict Language
+      Filtering**.
+    - **Formatter Style**: how streams are named. Pick the style made for your
+      app if there is one, such as AppleTV or Chillio.
+    - **TorBox Tier** _(TorBox only, required)_: your plan, which sets the size
+      limit for uncached downloads.
+    - **Setup Variants**: **Include Variants** adds extra install links on the
+      **Stremio** page, such as Debrid Only and Usenet Only.
+
+    **Show 10 advanced options** has the finer controls. Click **Continue**.
+
+  </Step>
+  <Step>
+    **Credentials**: the API key for each service you picked and your TMDB key
+    from step 3. TVDB is optional. Click **Continue**.
+  </Step>
+  <Step>
+    **Review**: the addons, services and credentials the setup will apply.
+    Click **Apply setup**. Nothing is saved until the next step.
+  </Step>
+</Steps>
+
+<Callout type="info">
+  Want to understand what every option does after import? See
+  [Configure Options](/configuration/options).
+</Callout>
+
+---
+
+## Step 6: Save and install
+
+After the setup is applied you land on the **Stremio** page.
+
+<Steps>
+  <Step>
+    Under **Create Configuration**, enter a password twice and click
+    **Create**. Your UUID appears under **Save Configuration**. **Save both
+    your UUID and password somewhere safe: there is no way to recover them if
+    lost.**
+
+    <Callout type="warn">
+      If you see an error like **"Failed to fetch manifest for &lt;addon&gt;"**,
+      go to the **Addons** page and disable the addon mentioned in the error,
+      then try clicking **Create** again. This is usually a temporary issue
+      with that addon: you can re-enable it and save again later once it
+      recovers.
+
+      If you see **"Failed to validate TMDB API Key"**, double-check your TMDB
+      API key is correct. You can review it on the **Services** page under
+      **Metadata**.
+    </Callout>
+
+  </Step>
+  <Step>
+    **Install to Stremio?** opens next. Sign in with your Stremio account (an
+    email and password, or an auth key) and AIOStreams installs itself there
+    and updates itself whenever you save. It's optional: **Not now** closes it.
+  </Step>
+  <Step>
+    The **Stremio**, **AIOStreams app → Setup** and **Other apps** pages have everything else:
+
+    - **Stremio**: **Install to Stremio** opens the Stremio app on this device,
+      **Install to Stremio Web** installs through Stremio Web (only if you are
+      signed in there, or it installs to a guest account), and **Direct
+      Manifest URL** is the link for installing by hand, in Stremio or any app
+      that supports Stremio addons.
+    - **AIOStreams app**: **Open in browser** opens the app right away, and the
+      buttons beside it get the app for your computer, Android device or TV.
+      See the [AIOStreams app guide](/apps).
+    - **Other apps**: Seanime, Jellyfin apps, Chillio and Aniyomi, each with
+      its own instructions.
+
+  </Step>
+</Steps>
+
+<Callout type="info">
+  Click **Export** under **Configuration → Backups** to download a JSON copy of your
+  configuration. You can use this to restore or transfer your setup later.
+</Callout>
+
+---
+
+## Step 7: Add catalogs and metadata
+
+The template brings streams but no catalogs. **[AIOMetadata](https://github.com/cedya77/aiometadata)** adds them, along with each title's details. Configure it first: [Tamtaro's AIOMetadata guide](https://github.com/Tam-Taro/SEL-Filtering-and-Sorting/tree/main?tab=readme-ov-file#%EF%B8%8F-whats-included-for-aiometadata) has ready-made configurations to start from. Where it goes depends on where you watch.
+
+<Tabs items={['Stremio', 'AIOStreams app']}>
+  <Tab value="Stremio">
+    Install AIOMetadata in Stremio on its own, next to AIOStreams, as Tamtaro's guide describes.
+
+    Stremio then asks AIOMetadata directly, so your changes there show up straight away. Inside AIOStreams, its catalogs would pass through AIOStreams' cache, which on a public instance the instance's owner controls, not you.
+
+  </Tab>
+  <Tab value="AIOStreams app">
+    The app only shows what your configuration provides, so AIOMetadata goes inside AIOStreams:
+
+    <Steps>
+      <Step>
+        Copy AIOMetadata's manifest URL. In AIOStreams, go to **Addons**, click **Add
+        by URL** and paste it.
+      </Step>
+      <Step>
+        Move AIOMetadata to the top of **My Addons** with the reorder button, so
+        its metadata is used first.
+      </Step>
+      <Step>Click **Save changes** at the top of the page.</Step>
+    </Steps>
+
+    After you change AIOMetadata's catalogs, press the refresh button on the **Catalogs** page and save, so AIOStreams picks up the new list.
+
+    Using Stremio too? Keep AIOMetadata out of your Stremio install with **Who gets this**, so its catalogs don't show twice there: see [Different addons for the apps and Stremio](/apps/media-server#different-addons-for-the-apps-and-stremio).
+
+  </Tab>
+</Tabs>
+
+---
+
+## Step 8 (optional): Track what you watch
+
+AIOMetadata can also be your tracker in the AIOStreams app: it records what you watch to the
+watch-history services you connect, and brings what they know you watched elsewhere into
+AIOStreams' **Continue Watching** and **Next Up**. Skip this step if you don't use one. It needs
+AIOMetadata inside AIOStreams, as in the **AIOStreams app** tab of step 7.
+
+In AIOMetadata's configuration, open the **Watch Tracking** tab and work down its three steps.
+
+<Steps>
+  <Step>
+    **You watch on**: turn on **Jellyfin apps**. These are apps signed in to AIOMetadata's own
+    Jellyfin server or to AIOStreams, so the AIOStreams app is one of them.
+
+    Using Stremio too, with AIOMetadata installed there on its own as in step 7? Turn on **Addon
+    apps** as well, then install AIOMetadata in Stremio again when it asks you to, so Stremio
+    reports what you watch to it.
+
+  </Step>
+  <Step>
+    **It counts as watched**: leave it on **When it's finished**, which the switches above pick
+    for you. A title you stop partway through then stays a resume point instead of being marked
+    watched. **When it's opened** marks a title watched as soon as you open it, but AIOStreams then
+    gets nothing from AIOMetadata.
+  </Step>
+  <Step>
+    **And it's sent to**: click each service you use under **Not connected** to connect it.
+    Simkl, AniList and MyAnimeList open their sign-in, and MDBList and PublicMetaDB ask for an
+    API key. Then come back to **Watch Tracking** and turn on each service your plays should be
+    recorded to. Its buttons, such as **Movies** and **TV Shows**, pick what it records: tap one
+    to leave it out.
+  </Step>
+  <Step>
+    Save AIOMetadata's configuration. Then in AIOStreams, click **Save changes**, so it reads
+    AIOMetadata's changes. **AIOStreams app → Profiles** now lists it under **Trackers**.
+  </Step>
+</Steps>
+
+### Several people
+
+If several people use your AIOStreams, each with their own watch-history accounts, add them on
+AIOMetadata's **People** tab:
+
+<Steps>
+  <Step>Click **Add person** and enter their name.</Step>
+  <Step>
+    Under **Who is this**, leave **Someone else** picked, and connect their own accounts under
+    **Trackers**.
+  </Step>
+  <Step>
+    Under **Also known as**, put their name on AIOStreams, and the **tracker id** if
+    **AIOStreams app → Profiles** shows one for them, separated by commas.
+  </Step>
+  <Step>
+    Save AIOMetadata's configuration, then pick AIOMetadata as their tracker in AIOStreams: see
+    [trackers for each profile](/apps/media-server#trackers-for-each-profile).
+  </Step>
+</Steps>
+
+AIOMetadata's **Jellyfin** tab, and the **Jellyfin** part of each person's card, are for
+AIOMetadata's own Jellyfin server, which you don't need: the AIOStreams app signs in to
+AIOStreams. Leave them alone. They only show on AIOMetadata instances that run that server.
+
+<Callout type="tip">
+  Coming from Stremio or Nuvio? [Watch Import](https://watch-import.viren070.me) is a tracker
+  addon that brings your watch history, Continue Watching and library from there into
+  AIOStreams.
+</Callout>
+
+---
+
+## Making changes
+
+To edit your configuration after installation:
+
+- In **Stremio**, click **Configure** next to the AIOStreams addon.
+- Or go to `https://your-instance/stremio/configure`, click **Sign In** and enter your UUID and password.
+
+Once you've made your changes, click **Save changes** at the top of the page.
+
+<Callout type="info">
+  Most changes apply immediately without reinstalling. Only reinstall if a
+  pop-up appears telling you to.
+</Callout>
+
+---
+
+## Getting help
+
+Run into something not covered here? Come join the [Discord server](https://discord.viren070.me).
+
+- **#support**: general AIOStreams questions and issues.
+- **#setups**: Tam is active on the server and has a [dedicated forum](https://discord.com/channels/1225024298490662974/1485044483857846324) for questions specifically about this template.
+  If you're stuck on something with this setup, this is the best place to ask.
+
+---
+
+## Next steps
+
+<Cards>
+  <Card
+    title="AIOStreams app"
+    href="/apps"
+    description="Get the app for your computer, phone or TV."
+  />
+  <Card
+    title="Configure Options"
+    href="/configuration/options"
+    description="A full reference for every option on the configure page."
+  />
+  <Card
+    title="Guides"
+    href="/guides/groups"
+    description="Groups, Usenet, Scored Sorting, and more."
+  />
+  <Card
+    title="FAQ"
+    href="/faq"
+    description="Common questions answered."
+  />
+  <Card
+    title="Troubleshooting"
+    href="/troubleshooting"
+    description="Step-by-step fixes for common issues."
+  />
+</Cards>

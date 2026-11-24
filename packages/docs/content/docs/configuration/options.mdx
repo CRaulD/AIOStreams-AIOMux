@@ -1,0 +1,534 @@
+---
+title: Configure Options
+description: What every option on the configure page does, when it runs, and what it costs.
+---
+
+This page covers every page of the configure page, in the order of its sidebar: **Sources**, **Streams**, **AIOStreams app**, **Install** and **Manage**. For a guided first setup, follow the [Setup Guide](/configuration/setup) instead.
+
+A few things apply throughout:
+
+- **Simple and Advanced mode.** The switch is on the **Configuration** page. Many options only show in Advanced mode; this page marks them _Advanced_. Options you set in Advanced mode keep working after you switch back.
+- **Your instance sets limits.** Whoever runs your instance can cap or turn off some features (regex filters, variants, the proxy, the AIOStreams app and others). Those settings are named here with their [environment variable](/configuration/environment-variables), and the configure page tells you when one applies to you.
+- **Nothing changes until you save.** Every page edits the same configuration; **Save** at the top writes it.
+
+## How a stream request works
+
+When an app asks for streams, AIOStreams runs these steps in order. Most surprises with filters, failover and limits come from this order, so it is worth knowing.
+
+1. **Work out what is being asked for**: a movie, a series, or anime (anime is decided by AIOStreams' anime database). Metadata, release dates and SeaDex data start loading at the same time.
+2. **Ask your addons.** Addons whose **Media Types** exclude this request are skipped. With the default fetching strategy every addon is asked at once and AIOStreams waits for all of them; [Groups](#groups) and [Dynamic](#dynamic) change that.
+3. **Process each batch of results as it arrives**: tag it (SeaDex, stored media info, RemuxDB), filter it, apply the instance's release blocklist, remove duplicates, and work out preferred and ranked matches.
+4. **Resolve [Service Wrap](#service-wrap) results** through your services, once every addon has answered. If that added results, the whole list is filtered and deduplicated again.
+5. **Sort.**
+6. **Apply Excluded and Required stream expressions**, then `pin()`.
+7. **Apply result limits.**
+8. **Proxy** the results, if a proxy is on. Results that can't be proxied are removed.
+9. **Add external download links**, if on.
+10. **Format** each result for the app, and add statistic and error rows.
+
+[Failover](#failover) builds its chain after step 5, 6 or 7, depending on its position. Next-episode pre-caching and stream preloading start in the background once the response is ready.
+
+<Callout type="info">
+  Some consequences of this order:
+
+- Limits only count results that survived every filter, and they cut by your sort order.
+- Duplicates are removed before sorting, and the copy that survives is chosen by **service and addon order**, not by your sort order. See [Duplicates](#duplicates).
+- Failover in its default position only sees the results left after limits.
+- External download links are added after limits, so they can double the list.
+
+</Callout>
+
+## Sources
+
+### Services
+
+#### Accounts
+
+Add the services you use (debrid, Usenet and others), turn them on or off, and drag them into order. The order matters in two places:
+
+- the **Service** sort key ranks results by this order;
+- [Duplicates](#duplicates) keeps the copy from the service highest in this list (enabled services only).
+
+Your instance can turn services off for everyone (`DISABLED_SERVICES`); those can't be enabled.
+
+#### Metadata
+
+Your TMDB Read Access Token or API key, and your TVDB API key. AIOStreams uses yours first, then the instance's if it has one. When both TMDB kinds are set, the API key is used.
+
+Metadata comes from TMDB, TVDB, Cinemeta and AIOStreams' anime database, and is used for:
+
+- [Matching](#matching) results to the title, year and episode;
+- the [Digital Release Filter](#release-checks);
+- estimating bitrate from file size and runtime;
+- episode counts and air dates (pre-caching the next episode, for example).
+
+Saving needs a TMDB key, yours or the instance's, while any of these is on: **Title Matching**, **Year Matching**, the **Digital Release Filter**, or **Use Runtime from Metadata** on the [Bitrate](#size-and-bitrate) filter. That last one turns on by itself once you set any bitrate range. A key you enter is checked when you save.
+
+#### Service Wrap
+
+_Advanced. Off by default._
+
+Service Wrap lets AIOStreams play results from addons that can't use your service themselves, such as torrent addons without debrid support, without giving those addons your keys.
+
+How it works:
+
+1. For each enabled addon in scope that can return torrents, AIOStreams adds a second copy of it that has no services, so it returns plain torrents. Your keys are never sent to that copy. The addon's normal copy stays only for services AIOStreams can't resolve itself.
+2. Once every addon has answered, AIOStreams checks those torrents against your services (and your library, if [Check Library](#check-library) is on) and turns each one into an AIOStreams playback link.
+
+Because they become AIOStreams links, wrapped results behave like results from AIOStreams' built-in addons: [Failover](#failover), [Cache and Play](#cache-and-play), [Auto Remove Downloads](#auto-remove-downloads) and Check Library all apply to them, and stored media info is added to them.
+
+<Callout type="warn">
+  **Service Wrap makes results slower.** The service check starts only after
+  every addon has answered, and is followed by a second round of filtering and
+  duplicate removal. Each wrapped addon also counts toward your instance's addon
+  limit (`MAX_ADDONS`, 15 by default), and one torrent becomes one result per
+  service before duplicates are removed.
+</Callout>
+
+Things to know:
+
+- If you have no service that can check torrents, or none of them has a torrent, the wrapped results are **dropped**, not kept as torrents. Missing services show an error row.
+- [Groups](#groups) and [Dynamic](#dynamic) conditions run before wrapping, so they see wrapped results as plain torrents with no service. `cached(streams)` won't count them.
+- Language, subtitle and stream type filters skip these torrents in the first round and apply to them after wrapping.
+
+Options:
+
+| Option                  | What it does                                                                                                                                                                             |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Wrap Addons**         | Which addons to wrap. Empty means every addon that can return torrents. Custom addons can't get a second copy, but their torrent results are still wrapped when they carry an info hash. |
+| **Processing Services** | Which of your services check the torrents. Empty means every enabled service AIOStreams can check itself, except NzbDAV and AltMount.                                                    |
+| **Reconfigure Service** | Also checks the debrid results of addons in scope through your own services. The addon's original result stays as well, so expect duplicates for [Duplicates](#duplicates) to merge.     |
+
+#### Auto Remove Downloads
+
+_Advanced. Off by default._
+
+After AIOStreams creates a playback link, it removes the torrent or NZB from your service, so your service's list doesn't fill up.
+
+- Applies to built-in addons and Service Wrap results.
+- Works for debrid torrents (not private torrents) and Usenet downloads. NzbDAV, AltMount, Easynews, Stremio NNTP and StremThru Newz have nothing to remove, so the setting does nothing there.
+- Separately, when parallel [Failover](#failover) starts several downloads, the ones that lose the race are always removed, except private torrents.
+
+#### Check Library
+
+_Advanced. On by default._
+
+AIOStreams reads your service's library and marks results you already have, which feeds the **Library** sort key and the library option in [Duplicates](#duplicates).
+
+- Applies to built-in addons and Service Wrap results.
+- Reads up to 500 items per service. The list is kept for up to a week and refreshed in the background when it is more than 10 minutes old, so something you added a moment ago may not show as in your library yet.
+
+### Addons
+
+Install addons from **Browse addons**, or add any Stremio addon with **Custom addon** and its manifest URL. Drag addons into order: the **Addon** sort key and [Duplicates](#duplicates) both use it.
+
+Each addon has these options. Most addons also have their own, explained in the addon's settings.
+
+| Option          | What it does                                                                                                                                                                                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Name**        | The name on its results. Catalog names don't change.                                                                                                                                                                                                                |
+| **Timeout**     | How long AIOStreams waits for this addon, for every request. The default is 7 seconds unless the addon has its own; instances usually allow 1 to 50 seconds. With the default fetching strategy, your slowest addon's timeout is how long you can wait for results. |
+| **Media Types** | Skips the addon for other kinds of request. Anime is a kind of its own: an addon set to Movies and Series is skipped for anime.                                                                                                                                     |
+| **Resources**   | _Advanced._ Which of the addon's resources to use, for example only streams and not its catalogs. Leave it empty unless you need it.                                                                                                                                |
+| **URL**         | _Advanced._ Replaces the addon's address. Your services are not added to an address you set yourself, so configure the addon's own debrid settings in it.                                                                                                           |
+
+Some addons also have:
+
+- **Pin Position**: keeps the addon's results at the top or bottom, whatever your sort order.
+- **Library Addon**: marks all its results as in your library.
+- **Format Passthrough**: keeps the addon's own name and description instead of your [formatter](#formatter).
+- **Result Passthrough**: its results skip filters, duplicate removal, limits, matching, stream expressions and the digital release check. They are still removed by the instance's release blocklist, by stream types the instance turns off, and when a proxy fails, and they still stop once the overall limit is reached.
+
+Your instance limits how many addons you can have (`MAX_ADDONS`, 15 by default). The limit counts the addons AIOStreams generates, not the ones you see: some marketplace addons generate one per service, and [Service Wrap](#service-wrap) adds a copy per wrapped addon.
+
+#### Who gets this
+
+When you have [variants](#variants) or [profiles](#profiles), each addon (and each catalog) has a **Who gets this** control, which turns it on or off for each variant link and profile. It writes the variants' scripts for you.
+
+#### Addon Fetching Strategy
+
+_Advanced. Shown once you have addons._
+
+**Default** asks every addon at once and waits for all of them, up to each one's timeout.
+
+<a id="groups"></a>**Groups** split addons into groups with conditions, so later groups are only used when earlier ones didn't find enough. Addons in no group join group 1, which always runs. Your instance caps the number of groups (`MAX_GROUPS`, 20 by default). The [Groups guide](/guides/groups) covers conditions in full.
+
+- **Parallel** (the default) asks every group at once, then checks each later group's condition in order. When a condition is false, **Stop** drops that group and every later one, **Skip** drops only that group, and **Include finished** keeps every later group that has already answered.
+- **Sequential** only asks a group when its condition passes on the results so far, and stops at the first false condition. Slower, but it doesn't query addons you didn't need.
+- `totalTimeTaken` in a condition is the sum of the groups' times in Sequential, and the longest in Parallel.
+
+<a id="dynamic"></a>**Dynamic** treats each addon as its own group and checks your exit condition every time an addon answers, against the filtered, deduplicated results so far. When the condition passes, AIOStreams stops waiting. A condition using `totalTimeTaken` is also checked on a timer. Dynamic wins if Groups is also on. It costs a filter and duplicate pass per addon.
+
+<Callout type="info">
+  With Groups or Dynamic, preferred and ranked stream expressions run on each
+  batch separately. Expressions that look at the whole list, such as `slice()`
+  or `count()`, only see one batch at a time.
+</Callout>
+
+### Catalogs
+
+Turn catalogs on or off, rename them, change their type, and drag them into order. **Refresh** fetches your addons' current catalogs.
+
+Each catalog has these modifications:
+
+| Modification                     | What it does                                                                                                                               |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Shuffle**                      | Shuffles each page separately. **Persist shuffle for** keeps one order for up to 24 hours; 0 reshuffles every time. Not applied to search. |
+| **Reverse**                      | Reverses the order. Ignored while Shuffle is on, and not applied to search.                                                                |
+| **Poster service**               | Uses your [poster service](#posters) for this catalog. Only items that already have a poster get one.                                      |
+| **Discover Only**                | Hides the catalog from the home screen; it only shows in Discover.                                                                         |
+| **Show on Home**                 | Shows a catalog on the home screen when the addon would only show it in Discover. Only for catalogs whose only requirement is a genre.     |
+| **Search Only / Disable Search** | Only for catalogs that support search.                                                                                                     |
+
+Per addon, **Turn new catalogs on** decides whether catalogs the addon adds later start on or hidden, and **Keep the addon's order** follows the addon's own order instead of yours.
+
+#### Merged catalogs
+
+A merged catalog combines up to 10 catalogs into one. Its sources disappear from the list while it is on.
+
+- **Merge method**: one after another (the default), interleaved, by IMDb rating, or by release date.
+- **Remove duplicates** by ID, by title, or both.
+- Every page asks every source for that page, so rating and date ordering apply within each page, not across the whole catalog.
+- A filter or search option is kept if any source supports it, and is required only if every source requires it.
+
+#### Posters
+
+Replaces catalog posters with rated posters: RPDB, Top Poster, AIORatings, OpenPosterDB or your own URL.
+
+- **Use Poster Redirect API**: poster links point at AIOStreams, which looks the poster up when it is shown, instead of AIOStreams looking up every poster while it builds the catalog.
+- **Use for Library and Continue Watching**: also replaces posters on single items, not only in catalogs. People are never changed.
+
+<Callout type="info">
+  **Stremio needs a reinstall** after these changes: adding, removing or
+  reordering catalogs; renaming one or changing its type or options; and adding
+  a resource or ID type it didn't have before. Your name, logo and description
+  don't need one. The configure page tells you when a save needs it, and
+  [linked accounts](#linked-accounts) can do it for you. The AIOStreams app
+  picks changes up by itself.
+</Callout>
+
+## Streams
+
+### Filters
+
+Filters are grouped into **Quality**, **Language**, **Source**, **Rules** and **Matching**. In Simple mode only the main tabs show.
+
+#### How the lists work
+
+Most filter tabs have up to four lists:
+
+- **Excluded** removes a result with a value in the list. For visual tags, audio tags and audio channels, any one listed value removes it. For **languages and subtitles**, a result is removed only when **all** its languages are excluded, so a multi-language release with one language you want stays.
+- **Required** keeps only results with at least one listed value. A result with no value counts as **Unknown**, so add Unknown to keep untagged results. _Advanced._
+- **Included** keeps a result and lets it skip every later filter: the other excluded and required lists, cached and uncached, regex, keywords, seeders, age, matching, size and bitrate. It doesn't protect against Excluded and Required stream expressions, the release blocklist, duplicate removal, limits, the digital release check, a failed proxy, or the addon's Media Types. _Advanced._
+- **Preferred** removes nothing. It ranks results for the sort key of the same name, so it only matters when that key is in your [sort order](#sort-order).
+
+<Callout type="info">
+  **The Original language.** Results in the title's original language also
+  count as **Original**. Excluding Japanese doesn't remove a Japanese-only
+  release of a Japanese title unless you exclude Original too.
+</Callout>
+
+#### Quality
+
+Resolution, Quality, Encode, Visual Tag, Audio Tag and Audio Channel. All but Resolution are _Advanced_.
+
+Visual tags include three combinations for filtering: **HDR+DV**, **DV Only** and **HDR Only**. They aren't shown in your formatter.
+
+#### Language
+
+Language and Subtitle, with the lists above. Languages come from the release name and from stored media info; see also **Language Inference** under [Matching](#matching).
+
+#### Source
+
+**Cached and uncached.** Removes all cached or all uncached results, or (in Advanced mode) only those from chosen addons, services or stream types. Only results with a service are cached or uncached: torrents without one and direct links are never removed here. With **OR**, a result is removed when any list matches it. With **AND**, it is removed only when all three lists are filled in and all match.
+
+**Stream Type** _(Advanced)_: debrid, Usenet, torrent, direct link, YouTube, live and others.
+
+**Seeders.** Ranges of seeders. Required keeps results inside its range, Excluded removes them, and Included keeps them past every other filter; a result on either end counts as inside. A result without a seeder count counts as 0, so a minimum on the required range removes it. **Stream Types** limits the filter to torrents, cached results or uncached results; left empty, it applies to everything, including Usenet and direct links, which have no seeders.
+
+**Age.** Ranges in hours since upload, which work like the seeder ranges, for debrid, Usenet or torrent results. New configurations apply them to Usenet only; left empty, they apply to all three.
+
+<a id="size-and-bitrate"></a>**Size and Bitrate.** Ranges for movies, series and anime, with per-resolution ranges in Advanced mode. A per-resolution range replaces the overall one, and anime uses its own range before falling back to the series one. Results with no known size or bitrate pass. Bitrate is worked out from size and the title's runtime when **Use Runtime from Metadata** is on (the default), which needs a TMDB key.
+
+#### Rules
+
+_Advanced._
+
+**Keyword.** Whole words, not case sensitive; a space also matches `.`, `-` or `_`. Checked against the file name, release group, indexer and folder name. Up to 30 per list. Preferred keywords feed the **Keyword** sort key.
+
+**Release Group.** Exact names, not case sensitive; a result with no group is **Unknown**. The preferred order feeds the **Release Group** sort key.
+
+**Regex.** Regular expressions, written plain (case sensitive) or as `/pattern/flags`, checked against the file name, release group, indexer and folder name.
+
+- Your instance decides who can use regex (`REGEX_FILTER_ACCESS`: none, trusted or all; trusted by default, with `TRUSTED_UUIDS`), and can allow specific patterns or pattern lists for everyone. Patterns you aren't allowed are skipped.
+- **Preferred** ranks by the first pattern that matches, for the **Regex Patterns** sort key.
+- **Ranked** adds up each matching pattern's score, for the **Regex Score** sort key. It only looks at the file name and folder name, and skips results with no file name.
+- **Synced URLs** pull pattern lists from a URL and keep them up to date; overrides change single patterns in them.
+
+**Stream Expression.** Rules written in the [stream expression language](/reference/stream-expressions), which can look at the whole list at once.
+
+- **Included** runs with the other filters on each batch, and is checked again on the full list.
+- **Excluded** and **Required** run after sorting, before limits. Required keeps a result if any expression selects it.
+- **Preferred** ranks by the first expression that matches; **Ranked** adds up scores. See [Scored Sorting](/guides/scored-sorting).
+- `pin()` moves results to the top or bottom.
+- Instances cap expressions (200, 50,000 characters in total and 3,000 each by default) and decide who can sync them from a URL.
+
+#### Matching
+
+_Advanced. Each matcher can be limited to request types and addons. Results from addons with Result Passthrough skip them._
+
+- **Title Matching** compares each result's title with the title's names from its metadata. Both modes are fuzzy, with a similarity of 0.85 needed: **Exact** compares the whole title, **Contains** looks for the title inside the result's. Results with no title in their name are removed, and so are results whose country tag doesn't match the title's. With **Ambiguous results** set to discard, results for another series with the same name are only kept when the year, country or episode title confirms them. Needs a TMDB key.
+- **Year Matching** allows a difference of 1 year by default, and by default removes movies with no year. Series are matched against the year of their season, unless the release covers several seasons. Needs a TMDB key.
+- **Season/Episode Matching** removes movie results tagged with a season or episode, and series results for another season or episode. It handles absolute and AniDB episode numbers and date-named episodes. **Strict** also removes series results with no season or episode.
+- **Episode Title Matching** removes a result only when its episode title is different in a language the metadata covers.
+- **Language Inference** (on by default) adds the language of the title a result matched, for sorting and your formatter. It is added after the language filters, so it can't be filtered on.
+
+#### Release checks
+
+- **Digital Release Filter** removes every result for a movie or episode that isn't out digitally yet, except from addons it doesn't apply to and addons with Result Passthrough. **Also check result age** removes results uploaded before the release date. **Show info stream when filtered** (on by default) adds a row saying why the list is empty. Needs a TMDB key.
+- **SeaDex** (on by default) marks the best anime releases from SeaDex, for sorting and your formatter. Anime results wait for SeaDex before they are filtered, so a slow SeaDex slows anime results.
+- **RemuxDB** (on by default, when your instance has it) fills in audio and subtitle tracks for torrent and NZB results that don't list them. It sends the IMDb ID, season and episode to RemuxDB and waits up to 2 seconds per batch.
+- **Exclude Season Packs** is an older option, shown only if it is already on, so you can turn it off.
+
+### Results
+
+#### Sort order
+
+_Advanced, but every configuration has one._
+
+A list of sort keys, applied in order, with optional separate lists for movies, series and anime. See [Scored Sorting](/guides/scored-sorting) for building one around scores.
+
+- When the first key is **Cached** and both a cached and an uncached list are set, cached and uncached results are sorted separately by their own list. Results with no service count as cached here.
+- **Service** follows your [Services](#accounts) order, **Addon** your [Addons](#addons) order.
+- Preferred lists on the Filters page only have an effect through their sort key.
+
+#### Duplicates
+
+Removes copies of the same release. Simple mode only has the on/off switch.
+
+**Detection.** Two results are the same release when they share a file name, an info hash (with the same file) or NZB URL, or a **Smart Detect** fingerprint (size within 10% by default, plus the attributes you pick). Copies link up: if A matches B and B matches C, all three are one release.
+
+**What is kept**, for cached, uncached and torrent results separately:
+
+| Mode              | Keeps                                                         |
+| ----------------- | ------------------------------------------------------------- |
+| **Single Result** | one copy                                                      |
+| **Per Service**   | one copy per service; not for torrents, which have no service |
+| **Per Addon**     | one copy per addon                                            |
+| **Disabled**      | every copy                                                    |
+
+**When a release is both cached and uncached** (Multi-Group Behaviour): **Aggressive** keeps only the cached copies (and torrents over uncached), **Conservative** drops uncached copies from services that have it cached, and drops torrents when a cached copy exists, and **Keep All** keeps both.
+
+**Which copy wins** is not decided by your sort order. In order:
+
+1. your library, when **Library** is set to Prefer;
+2. your [Services](#accounts) order;
+3. tiebreakers set to come before addon order;
+4. your [Addons](#addons) order;
+5. tiebreakers set to come after it;
+6. preferred stream types.
+
+Tiebreakers are seeders (torrents and uncached results) and Usenet age (only when the ages differ by more than a day). **Library** can also be **Exclusive**, which drops copies not in your library. **Addon Exclusions** keeps every result from the chosen addons. **Merge** copies details (languages, subtitles, sizes, library and SeaDex marks) from the dropped copies into the winner, and keeps the dropped copies as [failover](#failover) fallbacks.
+
+Duplicates are removed from each batch as it arrives, and again from the full list.
+
+#### Limits
+
+Caps the number of results, overall and per resolution, and in Advanced mode per service, addon, quality, indexer and release group. Limits apply to the sorted list, after stream expressions and before the proxy, and keep the results highest in your sort order.
+
+- **Independent** (the default) counts each category separately. Results with no indexer or release group don't count toward those.
+- **Conjunctive** counts the combination of every category you limit, and uses the smallest limit for it.
+
+Results from addons with Result Passthrough don't count, but stop once the overall limit is reached.
+
+#### Also in the list
+
+_Advanced._
+
+- **Statistic Streams** add rows with each addon's results and timing, and why results were filtered. Some rows show even with this off: the digital release notice, filter details when nothing is left, and stream types your instance turned off. Error rows always come after the results.
+- **External Downloads** adds a copy of each result that has a link, which opens it in the browser to download. Added after limits, so it can double the list. Torrents, YouTube and external results don't get one.
+- **Hide Errors** hides error rows, for every resource or the ones you choose. It also hides errors in the AIOStreams app's version list.
+
+### Formatter
+
+How each result's name and description look in Stremio and other apps. Pick a ready-made format, or write your own with the [formatter syntax](/reference/custom-formatter); the preview shows the result. Formatting is the last step, so it knows whether a result was proxied. Addons with Format Passthrough keep their own text.
+
+### Playback
+
+#### Proxy
+
+Plays results through a proxy: AIOStreams' **built-in** proxy, [StremThru](https://github.com/MunifTanjim/stremthru) or [MediaFlow](https://github.com/mhdzumair/mediaflow-proxy). A proxy lets you watch from more than one place at once on services that limit you to one IP, or hide your IP from the service.
+
+- The built-in proxy needs an `AIOSTREAMS_AUTH` user with the proxy permission on your instance.
+- Only results with a link are proxied: never torrents, YouTube or external results. Results from NzbDAV and AltMount can only use the built-in proxy.
+- **Proxied Services** and **Proxied Addons** (_Advanced_) both have to match; empty means all. **None** in Proxied Services means results with no service. Proxied Addons also decides which addons are sent the proxy's IP instead of yours.
+- **Public IP** skips looking the proxy's IP up. If the lookup fails, you can't save, and requests fail until it works.
+- **Public URL** replaces the proxy's address in the links you are given.
+- Results that can't be proxied are removed, with an error row.
+
+Your instance can force proxy settings for everyone (`FORCE_PROXY_*`) and prefill them for new configurations (`DEFAULT_PROXY_*`).
+
+#### Preloading
+
+**Pre-cache Next Episode** (off by default). After you open an episode, AIOStreams fetches results for the next one in the background, into the next season when it knows the episode count, and opens the results your selector picks so your service starts downloading them. During that fetch, Exclude Uncached, Groups and Dynamic are off.
+
+- The default selector picks uncached results only when there are no cached ones.
+- **First stream only** opens just the first one. At most 2 are opened either way, once per episode a day.
+
+**Preload Streams** opens the results your selector picks, in the background, once your list is ready, so playback starts faster. Your formatter can show them as preloading. The default selector picks the first two. Each title is preloaded at most once an hour.
+
+#### Cache and Play
+
+_Advanced._
+
+When you play an uncached result, AIOStreams waits for your service to finish downloading it instead of playing a "downloading" video. It checks every 10 seconds for up to 2 minutes (every 2 seconds for up to 90 seconds with NzbDAV, AltMount and StremThru Newz). Choose Usenet, torrents or both.
+
+It applies to results from built-in addons and Service Wrap torrents. StremThru Newz always waits, whatever this is set to.
+
+#### Failover
+
+_Advanced._
+
+When a result fails to play, AIOStreams tries the next ones in your list until one works, so you don't have to go back and pick another.
+
+<Callout type="warn">
+  **Only AIOStreams' own links start failover**: Usenet and debrid results from
+  built-in addons and from [Service Wrap](#service-wrap). Playing a result from
+  any other addon never fails over, even a debrid one. With **Include External
+  Addon Targets** (below), other addons' debrid results can be what failover
+  falls back to, but they still can't start it.
+</Callout>
+
+- It happens when you press play, while the link is being created. Once a video is playing, it can't help.
+- It tries results below the one you picked, in list order, and needs at least two that qualify (or [merged](#duplicates) copies of the same release).
+- When trying one at a time, a result that is still downloading counts as failed, so playing an uncached result starts its download and plays the next ready one.
+- Sign-in and quota errors stop the chain, since the next result would fail the same way. A file your service blocks for legal reasons moves on to the next one.
+
+| Option                             | Default | What it does                                                                                                                                                                                                              |
+| ---------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Failover Content Types**         | Usenet  | Which kinds of result can be tried. The one you picked is always tried first.                                                                                                                                             |
+| **Allow Cross-Type Failover**      | Off     | Lets a Usenet result fail over to debrid, and the other way round.                                                                                                                                                        |
+| **Include External Addon Targets** | Off     | Lets failover fall back to debrid results from other addons, when they are on the addon's own address. AIOStreams checks them by reading the start of the file. Playing one of them yourself still never starts failover. |
+| **Max Failover Attempts**          | 3       | How many results to try. Your instance caps it (`MAX_FAILOVER_ATTEMPTS`, 5 by default).                                                                                                                                   |
+| **Same-Release Failover Attempts** | 2       | How many [merged](#duplicates) copies of the same release to try first. Needs Merge on in Duplicates.                                                                                                                     |
+| **Only Same-Release Failover**     | Off     | Only tries copies of the same release.                                                                                                                                                                                    |
+| **Parallel Attempts**              | 1       | How many to try at once. Your instance caps it (2 by default). More is faster, but starts more downloads on your service; the ones that lose are removed, except private torrents.                                        |
+| **Backup delay**                   | 1 s     | Parallel only: how long to wait before starting the next try. **Same-release backup delay** (0 s) is the same for copies of one release.                                                                                  |
+| **Preferred-item grace**           | 2 s     | Parallel only: how long a result higher in the list gets to finish before a lower one that is already ready plays.                                                                                                        |
+| **Max wait**                       | 30 s    | Parallel only: how long to try in total. Trying one at a time has no overall time limit.                                                                                                                                  |
+| **During Pre-cache**               | Off     | Also fails over while pre-caching the next episode.                                                                                                                                                                       |
+| **Failover Position**              | Last    | Which list failover picks from: before stream expressions, before limits, or the final list. Earlier positions can fall back to results you never see in the list.                                                        |
+
+The [Usenet guide](/guides/usenet#4-make-it-resilient-failover) covers setting it up for Usenet.
+
+#### Next episode
+
+_Advanced._
+
+**Auto Play** decides which result plays for the next episode when an app plays episodes back to back. It sets Stremio's binge group, which the AIOStreams app also uses. **Matching file** picks a result from the same addon with the same attributes (resolution, quality and release group by default), **Matching index** the one at the same position in the list, and **First file** the first result from the same addon. Off, results have no binge group, so Stremio won't play the next episode by itself. In Stremio, its own auto play setting has to be on too.
+
+**Are you still there?** stops Stremio playing the next episode after a number of episodes (3 by default) watched within a cooldown (60 minutes by default), so a series doesn't play all night. Stremio only.
+
+## AIOStreams app
+
+The [AIOStreams app](/apps) and [Jellyfin apps](/apps/jellyfin) sign in to your configuration through your instance's media server; [Media server](/apps/media-server) explains how it works. When your instance has it turned off, **Setup** only shows the app and where to get it, and **Profiles** only shows if your configuration already has profiles.
+
+### Setup
+
+**Skip intro and credits** finds intro and credits markers, when your instance offers them. Some sources need a PublicMetaDB API key.
+
+**Jellyfin apps** holds settings for other Jellyfin apps. If you only use the AIOStreams app, leave them as they are.
+
+- **Resolve streams when an item opens** (on by default) fetches results as soon as you open a title, so the version list is ready. Your instance can force it on or off.
+- **Versions per item** is how many results Jellyfin apps list. Your instance caps it (`JELLYFIN_MAX_VERSIONS`, 25 by default). The AIOStreams app lists more, up to your [limits](#limits).
+- **Wait for tracks on play** waits up to 30 seconds for a result's audio and subtitle tracks before playing, so your track choices apply.
+- **Mark unaired episodes** (off by default).
+
+### Profiles
+
+Profiles are the people who watch with this configuration, each with their own settings, their own or the owner's history, and an optional PIN. They can also have their own addons and catalogs through [variants](#variants) and [Who gets this](#who-gets-this). See [Profiles and PINs](/apps/media-server#profiles-and-pins). Your instance caps how many you can have (20 by default).
+
+## Install
+
+### Stremio
+
+Install with the link on this page, or copy it into any app that supports Stremio addons.
+
+- **Variants and profiles.** Pick [variants](#variants) or [profiles](#profiles) to install a version of your configuration with them applied, in the order you pick them. Each pick installs as a separate addon. A profile's link follows the profile's variants, so changing them doesn't need a reinstall. **Selector location** puts the choice in the path (`/v/…`, which works with apps that drop query strings) or in the query (`?v=…`).
+- **Manifest change notices**: **Always** (the default) tells you after a save when Stremio needs a reinstall, **Significant** only when the change is a big one, and **Never** doesn't.
+
+#### Linked accounts
+
+Links your Stremio account (or AIOManager) so a save that changes your addon updates it there for you. **Push to linked accounts** can ask each time (the default), do it automatically, or never. Automatic pushes happen even with change notices off. Signing in with a Stremio email that has no account creates one.
+
+### Other apps
+
+- **Chillio** installs with its own ChillLink address.
+- **Seanime** needs a configuration you sign in to with its UUID, not a share alias. See the [Seanime guide](/guides/seanime).
+- **Aniyomi and Animiru** use an unofficial extension.
+- **Newznab and Torznab** let Sonarr, Radarr and Prowlarr search your configuration. See [Sonarr and Radarr](/guides/sonarr-radarr).
+- **Search API** returns your results as JSON. See [Search API](/apis/search).
+
+Your instance can turn the Newznab, Torznab and Search APIs off.
+
+## Manage
+
+### Configuration
+
+**Creating it.** The first save asks for a password (at least 6 characters) and gives you a UUID. Your instance may also ask for an access key. Keep the UUID and password: there is no way to recover a configuration without them, other than an [export](#backups).
+
+**Saved configuration.** When you are signed in to an account on the instance, you can save the configuration to it, so you don't need the UUID and password to open it. A **share alias** replaces the UUID and password in your links, and gives the same access. See [Saved configurations](/guides/config-profiles).
+
+**Name and look.** The addon's name, logo, background and description in Stremio.
+
+#### Backups
+
+**Export** saves your configuration as a file. **Exclude Credentials** removes your service credentials, metadata and poster keys, proxy details and secret addon options, but **not**:
+
+- your parent configuration, which includes its UUID and password;
+- custom addon addresses and addresses you set on addons, which often contain keys;
+- variant scripts and profile details.
+
+Check the file before you share it.
+
+**Import** replaces each section in the file wholesale. Importing an export without credentials clears your service credentials until you enter them again. Templates are imported and exported separately; see [Templates](/reference/templates).
+
+#### This page
+
+- **Simple / Advanced** mode.
+
+#### Danger zone
+
+- **Change Password**: every installed link contains your password, so reinstall everywhere afterwards.
+- **Delete Configuration**: permanent.
+- **Reset**: clears the editor. Nothing is stored until you save.
+
+### Advanced
+
+#### Parent configuration
+
+Links this configuration to another one, which it reads from every time it loads, so changes to the parent reach every child without editing them.
+
+- One level only: a parent's own parent is ignored.
+- Each section **inherits** the parent, **extends** it (addons and services: the parent's plus yours), or **overrides** it with yours. **Field overrides** pick single fields, and win over sections.
+- Not inherited: variants, profiles, health checks, applied templates, the AIOStreams app settings, RemuxDB, change notices and linked accounts.
+- With Services set to extend, a service you turned off yourself is skipped, so a child can't turn off a parent's service.
+- If the parent can't be loaded, saving fails, and while it is unavailable your configuration quietly uses only its own settings.
+
+#### Variants
+
+Variants change your configuration for some requests: from a variant link, for a profile, or automatically when their condition is true. They are written in [config expressions](/reference/config-expressions). Changing a variant's ID breaks links that use it. Your instance decides who can use them (`VARIANT_ACCESS`) and how many (50 by default).
+
+#### Health checks
+
+Checks an address and gives the result to your variants and conditions as `health('id')`, for example to switch to a backup addon when one is down. A check runs again after its interval (at least 60 seconds), and the first request after that waits for it. Your instance decides who can use them and allows 5 by default.
+
+### Stats
+
+Shows how your addons perform: results, timing and failures, per addon and per service. It needs a saved configuration, and an instance with per-user stats on.
+
+## Editing later
+
+Open the configure page from the **Configure** button next to the addon in Stremio, or go to `/stremio/configure` on your instance and sign in with your UUID and password (or your account, if you saved it there). Saving updates every install; Stremio only needs a reinstall for the changes listed under [Catalogs](#catalogs).
+
+If you get stuck, ask in `#support` on the [AIOStreams Discord](https://discord.viren070.me).
