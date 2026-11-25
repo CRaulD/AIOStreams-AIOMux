@@ -309,17 +309,26 @@ export async function selectMuxPairAsync(
 interface MuxSession {
   videoUrl: string;
   audioUrl: string;
+  videoHeaders?: Record<string, string>;
+  audioHeaders?: Record<string, string>;
   createdAt: number;
 }
 
 export class MuxRegistry {
   private sessions = new Map<string, MuxSession>();
 
-  create(videoUrl: string, audioUrl: string): string {
+  create(
+    videoUrl: string,
+    audioUrl: string,
+    videoHeaders?: Record<string, string>,
+    audioHeaders?: Record<string, string>
+  ): string {
     const sessionId = randomUUID();
     this.sessions.set(sessionId, {
       videoUrl,
       audioUrl,
+      videoHeaders,
+      audioHeaders,
       createdAt: Date.now(),
     });
     return sessionId;
@@ -338,31 +347,54 @@ export class MuxRegistry {
 
 export const muxRegistry = new MuxRegistry();
 
-/** Browser-like headers so hosts that 403 plain ffmpeg let the input through. */
-function inputHeaders(url: string): string[] {
+/**
+ * Headers for ffmpeg input: addon headers first (they win), then a browser UA
+ * and the url origin as Referer when the addon did not supply them.
+ */
+export function inputHeaders(
+  url: string,
+  extra?: Record<string, string>
+): string[] {
   if (!/^https?:\/\//i.test(url)) return [];
-  let origin = '';
-  try {
-    origin = new URL(url).origin;
-  } catch {
-    // leave Referer empty when the url has no parseable origin
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    const lower = key.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    lines.push(`${key}: ${value}`);
   }
-  const headers = `User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n${origin ? `Referer: ${origin}/\r\n` : ''}`;
-  return ['-headers', headers];
+  if (!seen.has('user-agent')) {
+    lines.push(
+      'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    );
+  }
+  if (!seen.has('referer')) {
+    let origin = '';
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      // leave Referer empty when the url has no parseable origin
+    }
+    if (origin) lines.push(`Referer: ${origin}/`);
+  }
+  return ['-headers', lines.map((line) => `${line}\r\n`).join('')];
 }
 
 export function spawnFfmpegMux(
   videoUrl: string,
-  audioUrl: string | null
+  audioUrl: string | null,
+  videoHeaders?: Record<string, string>,
+  audioHeaders?: Record<string, string>
 ): ChildProcess {
   const args =
     audioUrl !== null
       ? [
           '-y',
-          ...inputHeaders(videoUrl),
+          ...inputHeaders(videoUrl, videoHeaders),
           '-i',
           videoUrl,
-          ...inputHeaders(audioUrl),
+          ...inputHeaders(audioUrl, audioHeaders),
           '-i',
           audioUrl,
           '-map',
@@ -379,7 +411,7 @@ export function spawnFfmpegMux(
         ]
       : [
           '-y',
-          ...inputHeaders(videoUrl),
+          ...inputHeaders(videoUrl, videoHeaders),
           '-i',
           videoUrl,
           '-map',

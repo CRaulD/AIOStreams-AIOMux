@@ -13,7 +13,12 @@ router.get('/:sessionId', (req: Request, res: Response) => {
     return;
   }
 
-  const ff = spawnFfmpegMux(session.videoUrl, session.audioUrl ?? null);
+  const ff = spawnFfmpegMux(
+    session.videoUrl,
+    session.audioUrl ?? null,
+    session.videoHeaders,
+    session.audioHeaders
+  );
 
   ff.stderr?.on('data', (chunk: Buffer) => {
     logger.warn({ sessionId }, chunk.toString().trim());

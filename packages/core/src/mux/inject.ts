@@ -21,7 +21,12 @@ export async function injectMuxStreams(
   const pair = await selectMuxPairAsync(streams);
   if (!pair) return streams;
 
-  const sessionId = muxRegistry.create(pair.video.url!, pair.audio.url!);
+  const sessionId = muxRegistry.create(
+    pair.video.url!,
+    pair.audio.url!,
+    pair.video.requestHeaders ?? pair.video.responseHeaders,
+    pair.audio.requestHeaders ?? pair.audio.responseHeaders
+  );
 
   logger.info(
     {

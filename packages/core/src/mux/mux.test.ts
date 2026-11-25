@@ -8,6 +8,7 @@ import {
   spawnFfmpegMux,
   selectMuxPair,
   selectMuxPairAsync,
+  inputHeaders,
   MuxRegistry,
 } from './index.js';
 import type { ParsedStream } from '../db/schemas.js';
@@ -194,6 +195,18 @@ describe('MuxRegistry', () => {
     assert.equal(session.videoUrl, 'https://example.com/v.mkv');
     assert.equal(session.audioUrl, 'https://example.com/a.mkv');
     assert.equal(registry.get('nonexistent'), null);
+  });
+});
+
+describe('inputHeaders', () => {
+  it('uses addon requestHeaders and does not duplicate the user-agent', () => {
+    const [, headers] = inputHeaders('https://hub.fenixhub.online/r/hf__x', {
+      'x-custom': 'abc',
+      'user-agent': 'AddonUA',
+    });
+    assert.ok(headers.includes('x-custom: abc'));
+    assert.ok(headers.includes('user-agent: AddonUA'));
+    assert.equal(headers.match(/user-agent/gi)?.length, 1);
   });
 });
 
