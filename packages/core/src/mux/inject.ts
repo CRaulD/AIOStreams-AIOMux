@@ -1,5 +1,8 @@
 import type { ParsedStream } from '../db/schemas.js';
+import { createLogger } from '../utils/index.js';
 import { muxRegistry, selectMuxPair } from './index.js';
+
+const logger = createLogger('mux');
 
 const MUX_ADDON = {
   instanceId: 'streammux',
@@ -19,6 +22,15 @@ export function injectMuxStreams(
   if (!pair) return streams;
 
   const sessionId = muxRegistry.create(pair.video.url!, pair.audio.url!);
+
+  logger.info(
+    {
+      sessionId,
+      videoFilename: pair.video.filename,
+      audioFilename: pair.audio.filename,
+    },
+    'injecting MUX stream: video + PT audio'
+  );
 
   const muxStream = {
     id: `mux-${sessionId}`,

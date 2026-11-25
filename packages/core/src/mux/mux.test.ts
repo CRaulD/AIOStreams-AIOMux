@@ -30,7 +30,53 @@ function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
 }
 
 describe('selectMuxPair', () => {
-  it('picks the best video and the Portuguese audio stream', () => {
+  it('picks the best video and the Portuguese (Brazil) audio stream', () => {
+    const video4k = makeStream({
+      url: 'https://example.com/4k.mkv',
+      filename: 'Movie.2160p.Remux.mkv',
+      parsedFile: {
+        audioChannels: ['5.1'],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '2160p',
+        quality: 'Remux',
+        encode: 'HEVC',
+      },
+    });
+    const audioPtBr = makeStream({
+      url: 'https://example.com/pt-br.mkv',
+      filename: 'Movie.1080p.WEB-DL.PT-BR.mkv',
+      parsedFile: {
+        audioChannels: ['5.1'],
+        visualTags: [],
+        audioTags: [],
+        languages: ['Portuguese (Brazil)'],
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        encode: 'H.264',
+        audioTracks: [{ lang: 'por', channels: '5.1' }],
+      },
+    });
+    const other720 = makeStream({
+      url: 'https://example.com/720.mkv',
+      filename: 'Movie.720p.mkv',
+      parsedFile: {
+        audioChannels: ['2.0'],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '720p',
+      },
+    });
+
+    const pair = selectMuxPair([other720, audioPtBr, video4k]);
+    assert.ok(pair);
+    assert.equal(pair.video.url, 'https://example.com/4k.mkv');
+    assert.equal(pair.audio.url, 'https://example.com/pt-br.mkv');
+  });
+
+  it('picks the best video and a plain Portuguese audio stream', () => {
     const video4k = makeStream({
       url: 'https://example.com/4k.mkv',
       filename: 'Movie.2160p.Remux.mkv',
@@ -55,7 +101,7 @@ describe('selectMuxPair', () => {
         resolution: '1080p',
         quality: 'WEB-DL',
         encode: 'H.264',
-        audioTracks: [{ lang: 'por', channels: '5.1' }],
+        audioTracks: [{ lang: 'pt', channels: '5.1' }],
       },
     });
     const other720 = makeStream({

@@ -50,7 +50,8 @@ function resolutionValue(resolution: string | undefined): number {
 
 function isPortuguese(stream: ParsedStream): boolean {
   const languages = stream.parsedFile?.languages ?? [];
-  if (languages.some((l) => l.toLowerCase() === 'portuguese')) return true;
+  // covers both "Portuguese" and "Portuguese (Brazil)"
+  if (languages.some((l) => l.toLowerCase().includes('portuguese'))) return true;
   const tracks = stream.parsedFile?.audioTracks ?? [];
   return tracks.some((t) => {
     const lang = (t.lang ?? '').toLowerCase();
@@ -92,28 +93,56 @@ function compareScores(a: number[], b: number[]): number {
 export function selectMuxPair(
   streams: ParsedStream[]
 ): { video: ParsedStream; audio: ParsedStream } | null {
+  const withUrl = streams.filter((s) => !!s.url);
+  const ptStreams = withUrl.filter(isPortuguese);
+  logger.debug(
+    {
+      totalStreams: streams.length,
+      withUrl: withUrl.length,
+      portuguese: ptStreams.length,
+    },
+    'selectMuxPair: stream pool summary'
+  );
+
   const videoPool = streams.filter((s) => s.url || s.torrent?.infoHash);
-  if (videoPool.length === 0) return null;
+  if (videoPool.length === 0) {
+    logger.debug('selectMuxPair: no streams with url or torrent, no mux pair');
+    return null;
+  }
 
   // Only streams with a URL can be muxed by ffmpeg.
   const ranked = [...videoPool].sort((a, b) =>
     compareScores(videoScore(a), videoScore(b))
   );
   const video = ranked.find((s) => !!s.url);
-  if (!video) return null;
+  if (!video) {
+    logger.debug('selectMuxPair: no video stream with url, no mux pair');
+    return null;
+  }
 
   const audioPool = videoPool.filter(
     (s) => s !== video && !!s.url && isPortuguese(s)
   );
-  if (audioPool.length === 0) return null;
+  if (audioPool.length === 0) {
+    logger.debug(
+      { videoUrl: video.url },
+      'selectMuxPair: no Portuguese audio stream with url, no mux pair'
+    );
+    return null;
+  }
 
   const audio = [...audioPool].sort(
     (a, b) => audioChannelsRank(b) - audioChannelsRank(a)
   )[0];
 
-  logger.info(
-    { videoUrl: video.url, audioUrl: audio.url },
-    'mux pair selected: video + PT-BR audio'
+  logger.debug(
+    {
+      videoUrl: video.url,
+      videoFilename: video.filename,
+      audioUrl: audio.url,
+      audioFilename: audio.filename,
+    },
+    'selectMuxPair: mux pair selected: video + PT audio'
   );
   return { video, audio };
 }
