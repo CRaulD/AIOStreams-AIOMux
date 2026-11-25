@@ -303,14 +303,69 @@ describe('spawnFfmpegMux (integration)', () => {
       fileB,
     ]);
 
-    const ff = spawnFfmpegMux(fileA, fileB, undefined, undefined, 1);
-    const chunks: Buffer[] = [];
-    for await (const chunk of ff.stdout!) chunks.push(chunk as Buffer);
-    const exitCode = await new Promise<number | null>((resolve) =>
-      ff.on('close', (code) => resolve(code))
-    );
-    assert.equal(exitCode, 0);
-    writeFileSync(out, Buffer.concat(chunks));
+    // Serve fileB over HTTP with Range support (httpReader needs that, and
+    // files under 16 MiB are rejected, so pad it). fileB has video at
+    // absolute stream index 0 and audio at absolute indexes 1 (eng) and 2
+    // (por): the por track's relative audio index is 1, so `-map 1:a:1` must
+    // pick it (the old absolute-index behavior mapped 1:a:2 and failed with
+    // "matches no streams").
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+    const pad = Buffer.alloc(17 * 1024 * 1024);
+    const bodyB = Buffer.concat([readFileSync(fileB), pad]);
+    const server = createServer((req, res) => {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (!match) {
+        res.writeHead(200, { 'content-length': bodyB.length }).end(bodyB);
+        return;
+      }
+      const start = match[1] ? Number(match[1]) : bodyB.length - Number(match[2]);
+      const end = match[2] ? Math.min(bodyB.length, Number(match[2]) + 1) : bodyB.length;
+      res
+        .writeHead(206, {
+          'content-length': end - start,
+          'content-range': `bytes ${start}-${end - 1}/${bodyB.length}`,
+        })
+        .end(bodyB.subarray(start, end));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const audioUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/b.mp4`;
+    try {
+      const pair = await selectMuxPairAsync([
+        makeStream({ url: fileA, filename: 'Movie.1080p.mkv' }),
+        makeStream({
+          url: audioUrl,
+          filename: 'Movie.PT-BR.mkv',
+          parsedFile: {
+            audioChannels: ['2.0'],
+            visualTags: [],
+            audioTags: [],
+            languages: ['Portuguese'],
+          },
+        }),
+      ]);
+      assert.ok(pair);
+      assert.equal(pair.audioTrackIndex, 1);
+
+      const ff = spawnFfmpegMux(
+        fileA,
+        audioUrl,
+        undefined,
+        undefined,
+        pair.audioTrackIndex
+      );
+      const chunks: Buffer[] = [];
+      for await (const chunk of ff.stdout!) chunks.push(chunk as Buffer);
+      const exitCode = await new Promise<number | null>((resolve) =>
+        ff.on('close', (code) => resolve(code))
+      );
+      assert.equal(exitCode, 0);
+      writeFileSync(out, Buffer.concat(chunks));
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
 
     const probe = JSON.parse(
       execFileSync('ffprobe', [

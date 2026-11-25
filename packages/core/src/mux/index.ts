@@ -204,8 +204,8 @@ function isPortugueseLanguage(lang: string | undefined): boolean {
 }
 
 /**
- * Probes the audio file and returns the stream index (within the container)
- * of the first Portuguese audio track. The audio "file" is often a whole
+ * Probes the audio file and returns the relative index (among the audio
+ * tracks, as used by `-map 1:a:N`) of the first Portuguese audio track. The audio "file" is often a whole
  * release (video + several audio tracks), and `-map 1:a:0` would grab the
  * first one, which may be another language. Returns null on probe failure
  * (caller falls back to `-map 1:a:0`). Cached per url for the process.
@@ -229,7 +229,11 @@ async function probeAudioTrackIndex(
       );
       const languages = audios.map((t) => t.language ?? '');
       const pt = audios.find((t) => isPortugueseLanguage(t.language));
-      return pt ? { index: pt.index, languages } : { index: -1, languages };
+      // `-map 1:a:N` expects the index among audio tracks, not the absolute
+      // ffprobe stream index (which counts video/subtitle streams too).
+      return pt
+        ? { index: audios.findIndex((t) => t === pt), languages }
+        : { index: -1, languages };
     });
     if (result && result.index < 0) result = null;
   } catch (error) {
