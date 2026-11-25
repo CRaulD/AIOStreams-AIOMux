@@ -37,17 +37,19 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
   res.on('close', () => abort.abort());
 
   try {
+    // readCap: Infinity — the mux needs the whole file, unlike the probe, which only reads the ends.
     const video = await httpReader(session.videoUrl, abort.signal, {
       ...session.videoHeaders,
-    });
+    }, { readCap: Infinity });
     await withLoopbackUrl(video, async (videoLoop) => {
       if (!session.audioUrl) {
         await pipeMux(res, spawnFfmpegMux(videoLoop, null), sessionId);
         return;
       }
+      // readCap: Infinity — the mux needs the whole file, unlike the probe.
       const audio = await httpReader(session.audioUrl, abort.signal, {
         ...session.audioHeaders,
-      });
+      }, { readCap: Infinity });
       await withLoopbackUrl(audio, (audioLoop) =>
         pipeMux(res, spawnFfmpegMux(videoLoop, audioLoop), sessionId)
       );

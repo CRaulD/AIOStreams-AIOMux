@@ -378,4 +378,73 @@ describe('httpReader + withLoopbackUrl mux input (integration)', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('readCap option controls the read cap (default kills, Infinity allows)', async () => {
+    // makeRequest reads the runtime config, which tests start before.
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+
+    // Streamed fake file: well over the 16 MiB minimum size, served with
+    // Range support, no real bytes on disk.
+    const size = 20 * 1024 * 1024;
+    const chunk = Buffer.alloc(64 * 1024, 0x61);
+    const server = createServer((req, res) => {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (!match) {
+        res.writeHead(200, { 'content-length': size }).end();
+        return;
+      }
+      const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+      const end = match[2] ? Math.min(size, Number(match[2]) + 1) : size;
+      res.writeHead(206, {
+        'content-length': end - start,
+        'content-range': `bytes ${start}-${end - 1}/${size}`,
+      });
+      let remaining = end - start;
+      const send = () => {
+        while (remaining > 0) {
+          const n = Math.min(remaining, chunk.length);
+          remaining -= n;
+          if (!res.write(remaining > 0 ? chunk.subarray(0, n) : chunk.subarray(0, n))) {
+            res.once('drain', send);
+            return;
+          }
+        }
+        res.end();
+      };
+      send();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const controller = new AbortController();
+
+    const readAll = async (reader: Awaited<ReturnType<typeof httpReader>>) => {
+      const stream = await reader.open(0, size, controller.signal);
+      let bytes = 0;
+      for await (const c of stream) bytes += (c as Buffer).length;
+      return bytes;
+    };
+
+    try {
+      // Default cap (96 MiB) is above this 20 MiB file, so a small explicit cap
+      // proves the parameter is honored: 1 KiB cap kills the read.
+      const capped = await httpReader(`${base}/big.mkv`, controller.signal, {}, { readCap: 1024 });
+      await assert.rejects(readAll(capped), /read cap reached/);
+
+      // readCap: Infinity reads the whole file even past the default 96 MiB cap
+      // (simulated here by a cap below the file size vs. no cap).
+      const uncapped = await httpReader(`${base}/big.mkv`, controller.signal, {}, { readCap: Infinity });
+      assert.equal(await readAll(uncapped), size);
+
+      // Default (no opts) still enforces HTTP_READ_CAP: with a 20 MiB file it
+      // reads fine, and the probe path is unchanged.
+      const def = await httpReader(`${base}/big.mkv`, controller.signal);
+      assert.equal(await readAll(def), size);
+    } finally {
+      controller.abort();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

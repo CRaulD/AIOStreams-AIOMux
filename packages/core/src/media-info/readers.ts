@@ -67,10 +67,16 @@ function totalSize(range: string | null): number | undefined {
  * A server that ignores ranges can't be seeked, so it is refused, as is what
  * looks like an addon's error video.
  */
+export interface HttpReaderOptions {
+  /** Max bytes to read from the remote file. Defaults to the probe cap. */
+  readCap?: number;
+}
+
 export async function httpReader(
   url: string,
   signal: AbortSignal,
-  headers: Record<string, string> = {}
+  headers: Record<string, string> = {},
+  opts: HttpReaderOptions = {}
 ): Promise<OpenedFile> {
   // Through makeRequest, so reads take the instance's proxy and host rules.
   const read = (target: string, range: string, readSignal: AbortSignal) =>
@@ -122,10 +128,11 @@ export async function httpReader(
       }
       // Counted in a stage rather than a 'data' listener, which would start
       // the flow before the loopback pipes it and drop the first chunks.
+      const cap = opts.readCap ?? HTTP_READ_CAP;
       const counted = new Transform({
         transform(chunk: Buffer, _encoding, done) {
           bytesRead += chunk.length;
-          if (bytesRead > HTTP_READ_CAP) done(new Error('read cap reached'));
+          if (bytesRead > cap) done(new Error('read cap reached'));
           else done(null, chunk);
         },
       });
