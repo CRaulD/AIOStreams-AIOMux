@@ -1,7 +1,9 @@
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -11,6 +13,10 @@ import {
   inputHeaders,
   MuxRegistry,
 } from './index.js';
+import { httpReader } from '../media-info/readers.js';
+import { withLoopbackUrl } from '../media-info/loopback.js';
+import { settingsStore } from '../config/index.js';
+import { SettingsRepository } from '../db/repositories/settings.js';
 import type { ParsedStream } from '../db/schemas.js';
 
 function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
@@ -268,5 +274,108 @@ describe('spawnFfmpegMux (integration)', () => {
     assert.equal(video[0].codec_name, 'h264');
     assert.equal(audio.length, 1);
     assert.equal(audio[0].tags?.language, 'por');
+  });
+});
+
+describe('httpReader + withLoopbackUrl mux input (integration)', () => {
+  it('reads a token-protected url with headers and muxes it', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+
+    // makeRequest reads the runtime config, which tests start before.
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+
+    const dir = mkdtempSync(join(tmpdir(), 'mux-loopback-'));
+    const videoFile = join(dir, 'video.mp4');
+    const audioFile = join(dir, 'audio.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=duration=2:size=320x240:rate=10',
+      '-c:v', 'libx264', '-movflags', '+faststart', videoFile,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+      '-c:a', 'aac', '-movflags', '+faststart', audioFile,
+    ]);
+    // httpReader refuses files under 16 MiB; trailing bytes after a faststart
+    // mp4 are ignored by ffmpeg, so padding keeps the test small to encode.
+    const pad = Buffer.alloc(17 * 1024 * 1024);
+    const bodies = new Map<string, Buffer>([
+      ['/video.mp4', Buffer.concat([readFileSync(videoFile), pad])],
+      ['/audio.mp4', Buffer.concat([readFileSync(audioFile), pad])],
+    ]);
+
+    const server = createServer((req, res) => {
+      if (req.headers['x-token'] !== 'abc') {
+        res.writeHead(403).end();
+        return;
+      }
+      const body = bodies.get(req.url ?? '');
+      if (!body) {
+        res.writeHead(404).end();
+        return;
+      }
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (!match) {
+        res.writeHead(200, { 'content-length': body.length }).end(body);
+        return;
+      }
+      const start = match[1]
+        ? Number(match[1])
+        : body.length - Number(match[2]);
+      const end = match[2]
+        ? Math.min(body.length, Number(match[2]) + 1)
+        : body.length;
+      res
+        .writeHead(206, {
+          'content-length': end - start,
+          'content-range': `bytes ${start}-${end - 1}/${body.length}`,
+        })
+        .end(body.subarray(start, end));
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve)
+    );
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const signal = AbortSignal.timeout(60_000);
+      const headers = { 'x-token': 'abc' };
+      const video = await httpReader(`${base}/video.mp4`, signal, headers);
+      const audio = await httpReader(`${base}/audio.mp4`, signal, headers);
+
+      const chunks: Buffer[] = [];
+      await withLoopbackUrl(video, (videoLoop) =>
+        withLoopbackUrl(audio, async (audioLoop) => {
+          const ff = spawnFfmpegMux(videoLoop, audioLoop);
+          const done = new Promise<number | null>((resolve) =>
+            ff.on('close', resolve)
+          );
+          for await (const chunk of ff.stdout!) chunks.push(chunk as Buffer);
+          assert.equal(await done, 0);
+        })
+      );
+
+      const out = join(dir, 'out.mp4');
+      writeFileSync(out, Buffer.concat(chunks));
+      const probe = JSON.parse(
+        execFileSync('ffprobe', [
+          '-v', 'error', '-print_format', 'json', '-show_streams', out,
+        ]).toString()
+      ) as { streams: { codec_type: string }[] };
+      assert.equal(
+        probe.streams.filter((s) => s.codec_type === 'video').length,
+        1
+      );
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

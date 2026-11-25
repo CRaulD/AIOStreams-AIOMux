@@ -93,7 +93,9 @@ export async function httpReader(
   }
   const first = rewriteRequestUrl(new URL(url));
   first.hash = '';
-  if (head.url !== first.href && isOwnHostRedirect(url, head.url)) {
+  // undici builds our Response from status/headers only, so `url` is empty
+  // here; only run the error-video heuristic when a final URL is reported.
+  if (head.url && head.url !== first.href && isOwnHostRedirect(url, head.url)) {
     throw new Error('redirected to an error video');
   }
   if (size < MIN_PLAUSIBLE_FILE_SIZE) {
