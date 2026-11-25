@@ -41,6 +41,7 @@ import seanimeExtensionsRouter from './routes/seanime/extensions.js';
 import sabnzbdRouter from './routes/api/sabnzbd.js';
 import publicBlocklistRouter from './routes/blocklist.js';
 import publicCommunityRouter from './routes/community.js';
+import muxRouter from './routes/mux.js';
 import webdavRouter from './routes/webdav.js';
 import { createJellyfinRouter } from './routes/jellyfin/index.js';
 import partyRouter from './party/routes.js';
@@ -253,6 +254,7 @@ app.use('/builtins', builtinsRouter);
 
 app.use('/blocklist', publicBlocklistRouter);
 app.use('/community', publicCommunityRouter);
+app.use('/mux', muxRouter);
 app.use('/webdav', webdavRouter);
 
 const jellyfinRouter = createJellyfinRouter();

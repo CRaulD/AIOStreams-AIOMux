@@ -7,6 +7,7 @@ import {
   StremioTransformer,
   Cache,
   IdParser,
+  injectMuxStreams,
 } from '@aiostreams/core';
 import { trackResource } from '../../middlewares/analytics.js';
 
@@ -60,6 +61,21 @@ router.get(
 
       if (!streamContext) {
         throw new Error('Stream context not available');
+      }
+
+      if (process.env.MUX_ENABLED === '1' && response.data.streams) {
+        try {
+          const baseUrl = `${req.protocol}://${req.get('host')}`;
+          response.data.streams = injectMuxStreams(
+            response.data.streams,
+            baseUrl
+          );
+        } catch (error) {
+          logger.warn(
+            { err: error },
+            'MUX injection failed, continuing without mux stream'
+          );
+        }
       }
 
       res
