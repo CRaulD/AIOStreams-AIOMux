@@ -1,6 +1,6 @@
 import type { ParsedStream } from '../db/schemas.js';
 import { createLogger } from '../utils/index.js';
-import { muxRegistry, selectMuxPair } from './index.js';
+import { muxRegistry, selectMuxPairAsync } from './index.js';
 
 const logger = createLogger('mux');
 
@@ -14,11 +14,11 @@ const MUX_ADDON = {
   formatPassthrough: true,
 } as const;
 
-export function injectMuxStreams(
+export async function injectMuxStreams(
   streams: ParsedStream[],
   baseUrl: string
-): ParsedStream[] {
-  const pair = selectMuxPair(streams);
+): Promise<ParsedStream[]> {
+  const pair = await selectMuxPairAsync(streams);
   if (!pair) return streams;
 
   const sessionId = muxRegistry.create(pair.video.url!, pair.audio.url!);

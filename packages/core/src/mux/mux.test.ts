@@ -4,7 +4,12 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnFfmpegMux, selectMuxPair, MuxRegistry } from './index.js';
+import {
+  spawnFfmpegMux,
+  selectMuxPair,
+  selectMuxPairAsync,
+  MuxRegistry,
+} from './index.js';
 import type { ParsedStream } from '../db/schemas.js';
 
 function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
@@ -126,6 +131,57 @@ describe('selectMuxPair', () => {
     const a = makeStream({ url: 'https://example.com/a.mkv' });
     const b = makeStream({ url: 'https://example.com/b.mkv' });
     assert.equal(selectMuxPair([a, b]), null);
+  });
+});
+
+describe('selectMuxPairAsync', () => {
+  it('falls back to filename resolution when parsedFile.resolution is empty and probe fails', async () => {
+    // Unreachable hosts: the ffprobe probe fails, so ranking must come from
+    // the filename (2160p vs 1080p) and then size.
+    const video4k = makeStream({
+      url: 'http://127.0.0.1:1/4k.mkv',
+      filename: 'Movie.2160p.WEB-DL.mkv',
+      size: 4_000_000_000,
+      parsedFile: {
+        audioChannels: ['5.1'],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+      },
+    });
+    const video1080 = makeStream({
+      url: 'http://127.0.0.1:1/1080.mkv',
+      filename: 'Movie.1080p.BluRay.mkv',
+      size: 8_000_000_000,
+      parsedFile: {
+        audioChannels: ['5.1'],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+      },
+    });
+    const audioPt = makeStream({
+      url: 'http://127.0.0.1:1/pt.mkv',
+      filename: 'Movie.PT-BR.mkv',
+      parsedFile: {
+        audioChannels: ['5.1'],
+        visualTags: [],
+        audioTags: [],
+        languages: ['Portuguese'],
+        audioTracks: [{ lang: 'pt', channels: '5.1' }],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([video1080, audioPt, video4k]);
+    assert.ok(pair);
+    assert.equal(pair.video.url, 'http://127.0.0.1:1/4k.mkv');
+    assert.equal(pair.audio.url, 'http://127.0.0.1:1/pt.mkv');
+  });
+
+  it('returns null when no Portuguese audio is available', async () => {
+    const a = makeStream({ url: 'http://127.0.0.1:1/a.mkv' });
+    const b = makeStream({ url: 'http://127.0.0.1:1/b.mkv' });
+    assert.equal(await selectMuxPairAsync([a, b]), null);
   });
 });
 

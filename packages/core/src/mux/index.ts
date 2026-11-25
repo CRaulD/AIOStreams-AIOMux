@@ -2,10 +2,15 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { ParsedStream } from '../db/schemas.js';
 import { createLogger } from '../utils/index.js';
+import { httpReader } from '../media-info/readers.js';
+import { withLoopbackUrl } from '../media-info/loopback.js';
+import { probeMediaInfo } from '../media-info/ffprobe.js';
 
 const logger = createLogger('mux');
 
 const MUX_TTL_MS = 10 * 60 * 1000;
+const PROBE_TIMEOUT_MS = 8_000;
+const PROBE_CANDIDATES = 3;
 
 const QUALITY_ORDER = [
   'Remux',
@@ -48,6 +53,14 @@ function resolutionValue(resolution: string | undefined): number {
   return match ? Number(match[1]) : 0;
 }
 
+/** Fallback when parsedFile.resolution is empty: read the raw filename. */
+function resolutionFromFilename(filename: string | undefined): number {
+  if (!filename) return 0;
+  if (/\b(2160p|4k|uhd)\b/i.test(filename)) return 2160;
+  const match = filename.match(/\b(\d{3,4})p\b/i);
+  return match ? Number(match[1]) : 0;
+}
+
 function isPortuguese(stream: ParsedStream): boolean {
   const languages = stream.parsedFile?.languages ?? [];
   // covers both "Portuguese" and "Portuguese (Brazil)"
@@ -73,9 +86,16 @@ function audioChannelsRank(stream: ParsedStream): number {
   return score;
 }
 
+function namedResolution(stream: ParsedStream): number {
+  return (
+    resolutionValue(stream.parsedFile?.resolution) ||
+    resolutionFromFilename(stream.filename)
+  );
+}
+
 function videoScore(stream: ParsedStream): number[] {
   return [
-    resolutionValue(stream.parsedFile?.resolution),
+    namedResolution(stream),
     -rankOf(stream.parsedFile?.quality, QUALITY_ORDER),
     -rankOf(stream.parsedFile?.encode, ENCODE_ORDER),
     stream.torrent?.seeders ?? 0,
@@ -88,6 +108,108 @@ function compareScores(a: number[], b: number[]): number {
     if (diff !== 0) return diff;
   }
   return 0;
+}
+
+const probeResolutionCache = new Map<string, number | null>();
+
+/**
+ * Real vertical resolution via a partial ffprobe over Range requests:
+ * httpReader -> loopback URL -> ffprobe. Cached per url for the process.
+ * Returns null when the probe fails (403, no range support, timeout).
+ */
+async function probeRealResolution(url: string): Promise<number | null> {
+  const cached = probeResolutionCache.get(url);
+  if (cached !== undefined) return cached;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  let result: number | null = null;
+  try {
+    const reader = await httpReader(url, controller.signal);
+    result = await withLoopbackUrl(reader, (loopUrl) =>
+      probeMediaInfo('ffprobe', loopUrl, controller.signal)
+    ).then((info) => {
+      const videos = (info?.tracks ?? []).filter(
+        (t): t is Extract<NonNullable<typeof info>['tracks'][number], { type: 'video' }> =>
+          t.type === 'video'
+      );
+      const best = videos.reduce(
+        (max, t) => Math.max(max, (t.width ?? 0) * (t.height ?? 0)),
+        0
+      );
+      const track = videos.find(
+        (t) => (t.width ?? 0) * (t.height ?? 0) === best
+      );
+      return track?.height ?? null;
+    });
+  } catch (error) {
+    logger.debug(
+      { url, error: String(error) },
+      'selectMuxPair: probe failed, falling back to filename/size'
+    );
+    result = null;
+  } finally {
+    clearTimeout(timeout);
+  }
+  probeResolutionCache.set(url, result);
+  return result;
+}
+
+async function selectVideoWithProbe(
+  ranked: ParsedStream[]
+): Promise<ParsedStream | undefined> {
+  const top = ranked.filter((s) => !!s.url).slice(0, PROBE_CANDIDATES);
+  const probed = await Promise.allSettled(
+    top.map(async (s) => ({ stream: s, real: await probeRealResolution(s.url!) }))
+  );
+  const candidates = top.map((s, i) => {
+    const settled = probed[i];
+    const real =
+      settled.status === 'fulfilled' ? settled.value.real : null;
+    logger.debug(
+      {
+        filename: s.filename,
+        namedResolution: namedResolution(s),
+        probedResolution: real,
+        size: s.size,
+      },
+      'selectMuxPair: candidate'
+    );
+    return { stream: s, real: real ?? namedResolution(s) };
+  });
+  candidates.sort((a, b) => {
+    if (b.real !== a.real) return b.real - a.real;
+    const sizeA = a.stream.size ?? 0;
+    const sizeB = b.stream.size ?? 0;
+    if (sizeB !== sizeA) return sizeB - sizeA;
+    return (b.stream.torrent?.seeders ?? 0) - (a.stream.torrent?.seeders ?? 0);
+  });
+  const winner = candidates[0]?.stream;
+  if (winner) {
+    logger.debug(
+      { filename: winner.filename, url: winner.url, probedResolution: candidates[0].real },
+      'selectMuxPair: video winner after probe'
+    );
+  }
+  return winner;
+}
+
+function pickAudio(
+  videoPool: ParsedStream[],
+  video: ParsedStream
+): ParsedStream | null {
+  const audioPool = videoPool.filter(
+    (s) => s !== video && !!s.url && isPortuguese(s)
+  );
+  if (audioPool.length === 0) {
+    logger.debug(
+      { videoUrl: video.url },
+      'selectMuxPair: no Portuguese audio stream with url, no mux pair'
+    );
+    return null;
+  }
+  return [...audioPool].sort(
+    (a, b) => audioChannelsRank(b) - audioChannelsRank(a)
+  )[0];
 }
 
 export function selectMuxPair(
@@ -120,20 +242,8 @@ export function selectMuxPair(
     return null;
   }
 
-  const audioPool = videoPool.filter(
-    (s) => s !== video && !!s.url && isPortuguese(s)
-  );
-  if (audioPool.length === 0) {
-    logger.debug(
-      { videoUrl: video.url },
-      'selectMuxPair: no Portuguese audio stream with url, no mux pair'
-    );
-    return null;
-  }
-
-  const audio = [...audioPool].sort(
-    (a, b) => audioChannelsRank(b) - audioChannelsRank(a)
-  )[0];
+  const audio = pickAudio(videoPool, video);
+  if (!audio) return null;
 
   logger.debug(
     {
@@ -143,6 +253,55 @@ export function selectMuxPair(
       audioFilename: audio.filename,
     },
     'selectMuxPair: mux pair selected: video + PT audio'
+  );
+  return { video, audio };
+}
+
+/**
+ * Like {@link selectMuxPair}, but probes the top video candidates with a
+ * partial ffprobe (Range requests through the instance proxy) and re-ranks
+ * them by real resolution, falling back to filename/size on probe failure.
+ */
+export async function selectMuxPairAsync(
+  streams: ParsedStream[]
+): Promise<{ video: ParsedStream; audio: ParsedStream } | null> {
+  const withUrl = streams.filter((s) => !!s.url);
+  const ptStreams = withUrl.filter(isPortuguese);
+  logger.debug(
+    {
+      totalStreams: streams.length,
+      withUrl: withUrl.length,
+      portuguese: ptStreams.length,
+    },
+    'selectMuxPairAsync: stream pool summary'
+  );
+
+  const videoPool = streams.filter((s) => s.url || s.torrent?.infoHash);
+  if (videoPool.length === 0) {
+    logger.debug('selectMuxPairAsync: no streams with url or torrent, no mux pair');
+    return null;
+  }
+
+  const ranked = [...videoPool].sort((a, b) =>
+    compareScores(videoScore(a), videoScore(b))
+  );
+  const video = await selectVideoWithProbe(ranked);
+  if (!video) {
+    logger.debug('selectMuxPairAsync: no video stream with url, no mux pair');
+    return null;
+  }
+
+  const audio = pickAudio(videoPool, video);
+  if (!audio) return null;
+
+  logger.debug(
+    {
+      videoUrl: video.url,
+      videoFilename: video.filename,
+      audioUrl: audio.url,
+      audioFilename: audio.filename,
+    },
+    'selectMuxPairAsync: mux pair selected: video + PT audio'
   );
   return { video, audio };
 }
@@ -179,6 +338,19 @@ export class MuxRegistry {
 
 export const muxRegistry = new MuxRegistry();
 
+/** Browser-like headers so hosts that 403 plain ffmpeg let the input through. */
+function inputHeaders(url: string): string[] {
+  if (!/^https?:\/\//i.test(url)) return [];
+  let origin = '';
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    // leave Referer empty when the url has no parseable origin
+  }
+  const headers = `User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n${origin ? `Referer: ${origin}/\r\n` : ''}`;
+  return ['-headers', headers];
+}
+
 export function spawnFfmpegMux(
   videoUrl: string,
   audioUrl: string | null
@@ -187,8 +359,10 @@ export function spawnFfmpegMux(
     audioUrl !== null
       ? [
           '-y',
+          ...inputHeaders(videoUrl),
           '-i',
           videoUrl,
+          ...inputHeaders(audioUrl),
           '-i',
           audioUrl,
           '-map',
@@ -205,6 +379,7 @@ export function spawnFfmpegMux(
         ]
       : [
           '-y',
+          ...inputHeaders(videoUrl),
           '-i',
           videoUrl,
           '-map',

@@ -66,7 +66,7 @@ router.get(
       if (process.env.MUX_ENABLED === '1' && response.data.streams) {
         try {
           const baseUrl = `${req.protocol}://${req.get('host')}`;
-          response.data.streams = injectMuxStreams(
+          response.data.streams = await injectMuxStreams(
             response.data.streams,
             baseUrl
           );
