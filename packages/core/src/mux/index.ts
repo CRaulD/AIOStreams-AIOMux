@@ -193,6 +193,58 @@ async function selectVideoWithProbe(
   return winner;
 }
 
+const probeAudioTrackCache = new Map<
+  string,
+  { index: number; languages: string[] } | null
+>();
+
+function isPortugueseLanguage(lang: string | undefined): boolean {
+  const l = (lang ?? '').toLowerCase();
+  return l === 'por' || l === 'pt' || l === 'pt-br';
+}
+
+/**
+ * Probes the audio file and returns the stream index (within the container)
+ * of the first Portuguese audio track. The audio "file" is often a whole
+ * release (video + several audio tracks), and `-map 1:a:0` would grab the
+ * first one, which may be another language. Returns null on probe failure
+ * (caller falls back to `-map 1:a:0`). Cached per url for the process.
+ */
+async function probeAudioTrackIndex(
+  url: string
+): Promise<{ index: number; languages: string[] } | null> {
+  const cached = probeAudioTrackCache.get(url);
+  if (cached !== undefined) return cached;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  let result: { index: number; languages: string[] } | null = null;
+  try {
+    const reader = await httpReader(url, controller.signal);
+    result = await withLoopbackUrl(reader, (loopUrl) =>
+      probeMediaInfo('ffprobe', loopUrl, controller.signal)
+    ).then((info) => {
+      const audios = (info?.tracks ?? []).filter(
+        (t): t is Extract<NonNullable<typeof info>['tracks'][number], { type: 'audio' }> =>
+          t.type === 'audio'
+      );
+      const languages = audios.map((t) => t.language ?? '');
+      const pt = audios.find((t) => isPortugueseLanguage(t.language));
+      return pt ? { index: pt.index, languages } : { index: -1, languages };
+    });
+    if (result && result.index < 0) result = null;
+  } catch (error) {
+    logger.debug(
+      { url, error: String(error) },
+      'selectMuxPair: audio probe failed, falling back to -map 1:a:0'
+    );
+    result = null;
+  } finally {
+    clearTimeout(timeout);
+  }
+  probeAudioTrackCache.set(url, result);
+  return result;
+}
+
 function pickAudio(
   videoPool: ParsedStream[],
   video: ParsedStream
@@ -264,7 +316,11 @@ export function selectMuxPair(
  */
 export async function selectMuxPairAsync(
   streams: ParsedStream[]
-): Promise<{ video: ParsedStream; audio: ParsedStream } | null> {
+): Promise<{
+  video: ParsedStream;
+  audio: ParsedStream;
+  audioTrackIndex: number | null;
+} | null> {
   const withUrl = streams.filter((s) => !!s.url);
   const ptStreams = withUrl.filter(isPortuguese);
   logger.debug(
@@ -294,21 +350,25 @@ export async function selectMuxPairAsync(
   const audio = pickAudio(videoPool, video);
   if (!audio) return null;
 
+  const audioTrack = await probeAudioTrackIndex(audio.url!);
   logger.debug(
     {
       videoUrl: video.url,
       videoFilename: video.filename,
       audioUrl: audio.url,
       audioFilename: audio.filename,
+      audioTrackIndex: audioTrack?.index ?? null,
+      audioTrackLanguages: audioTrack?.languages ?? [],
     },
     'selectMuxPairAsync: mux pair selected: video + PT audio'
   );
-  return { video, audio };
+  return { video, audio, audioTrackIndex: audioTrack?.index ?? null };
 }
 
 interface MuxSession {
   videoUrl: string;
   audioUrl: string;
+  audioTrackIndex: number | null;
   videoHeaders?: Record<string, string>;
   audioHeaders?: Record<string, string>;
   createdAt: number;
@@ -321,12 +381,14 @@ export class MuxRegistry {
     videoUrl: string,
     audioUrl: string,
     videoHeaders?: Record<string, string>,
-    audioHeaders?: Record<string, string>
+    audioHeaders?: Record<string, string>,
+    audioTrackIndex: number | null = null
   ): string {
     const sessionId = randomUUID();
     this.sessions.set(sessionId, {
       videoUrl,
       audioUrl,
+      audioTrackIndex,
       videoHeaders,
       audioHeaders,
       createdAt: Date.now(),
@@ -385,8 +447,10 @@ export function spawnFfmpegMux(
   videoUrl: string,
   audioUrl: string | null,
   videoHeaders?: Record<string, string>,
-  audioHeaders?: Record<string, string>
+  audioHeaders?: Record<string, string>,
+  audioTrackIndex: number | null = null
 ): ChildProcess {
+  const audioMap = audioTrackIndex !== null ? `1:a:${audioTrackIndex}` : '1:a:0';
   const args =
     audioUrl !== null
       ? [
@@ -400,7 +464,7 @@ export function spawnFfmpegMux(
           '-map',
           '0:v',
           '-map',
-          '1:a:0',
+          audioMap,
           '-c',
           'copy',
           '-f',

@@ -275,6 +275,54 @@ describe('spawnFfmpegMux (integration)', () => {
     assert.equal(audio.length, 1);
     assert.equal(audio[0].tags?.language, 'por');
   });
+
+  it('maps 1:a:N when audioTrackIndex is set, picking the por track out of two', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'mux-test-'));
+    const fileA = join(dir, 'a.mp4');
+    const fileB = join(dir, 'b-2audio.mp4');
+    const out = join(dir, 'out.mp4');
+
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=duration=2:size=320x240:rate=10',
+      '-c:v', 'libx264', fileA,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+      '-f', 'lavfi', '-i', 'sine=frequency=880:duration=2',
+      '-map', '0:a', '-map', '1:a',
+      '-c:a', 'aac',
+      '-metadata:s:a:0', 'language=eng',
+      '-metadata:s:a:1', 'language=por',
+      fileB,
+    ]);
+
+    const ff = spawnFfmpegMux(fileA, fileB, undefined, undefined, 1);
+    const chunks: Buffer[] = [];
+    for await (const chunk of ff.stdout!) chunks.push(chunk as Buffer);
+    const exitCode = await new Promise<number | null>((resolve) =>
+      ff.on('close', (code) => resolve(code))
+    );
+    assert.equal(exitCode, 0);
+    writeFileSync(out, Buffer.concat(chunks));
+
+    const probe = JSON.parse(
+      execFileSync('ffprobe', [
+        '-v', 'error', '-print_format', 'json', '-show_streams', out,
+      ]).toString()
+    ) as {
+      streams: { codec_type: string; tags?: { language?: string } }[];
+    };
+    const audio = probe.streams.filter((s) => s.codec_type === 'audio');
+    assert.equal(audio.length, 1);
+    assert.equal(audio[0].tags?.language, 'por');
+  });
 });
 
 describe('httpReader + withLoopbackUrl mux input (integration)', () => {

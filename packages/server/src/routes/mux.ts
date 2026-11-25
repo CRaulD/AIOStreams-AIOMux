@@ -51,7 +51,17 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
         ...session.audioHeaders,
       }, { readCap: Infinity });
       await withLoopbackUrl(audio, (audioLoop) =>
-        pipeMux(res, spawnFfmpegMux(videoLoop, audioLoop), sessionId)
+        pipeMux(
+          res,
+          spawnFfmpegMux(
+            videoLoop,
+            audioLoop,
+            undefined,
+            undefined,
+            session.audioTrackIndex
+          ),
+          sessionId
+        )
       );
     });
   } catch (err) {

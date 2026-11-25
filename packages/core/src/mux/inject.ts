@@ -25,7 +25,8 @@ export async function injectMuxStreams(
     pair.video.url!,
     pair.audio.url!,
     pair.video.requestHeaders ?? pair.video.responseHeaders,
-    pair.audio.requestHeaders ?? pair.audio.responseHeaders
+    pair.audio.requestHeaders ?? pair.audio.responseHeaders,
+    pair.audioTrackIndex
   );
 
   logger.info(
@@ -33,6 +34,7 @@ export async function injectMuxStreams(
       sessionId,
       videoFilename: pair.video.filename,
       audioFilename: pair.audio.filename,
+      audioTrackIndex: pair.audioTrackIndex,
     },
     'injecting MUX stream: video + PT audio'
   );
