@@ -147,3 +147,46 @@ export async function httpReader(
     },
   };
 }
+
+/** Reads a whole response from the start for hosts that reject Range. */
+export async function httpSequentialReader(
+  url: string,
+  signal: AbortSignal,
+  headers: Record<string, string> = {}
+): Promise<OpenedFile> {
+  const read = (target: string, readSignal: AbortSignal) =>
+    makeRequest(target, {
+      timeout: 0,
+      signal: readSignal,
+      headers,
+      ignoreRecursion: true,
+    });
+  const initial = await read(url, signal);
+  await initial.body?.cancel().catch(() => undefined);
+  if (!initial.ok) {
+    throw new Error(`sequential read failed (${initial.status})`);
+  }
+
+  const target = initial.url || url;
+  return {
+    size: Number(initial.headers.get('content-length')) || 0,
+    name:
+      contentDispositionName(initial.headers.get('content-disposition')) ??
+      pathName(initial.url) ??
+      pathName(url),
+    open: async (start, _end, rangeSignal) => {
+      if (start !== 0) throw new Error('sequential reader cannot seek');
+      const response = await read(
+        target,
+        AbortSignal.any([signal, rangeSignal])
+      );
+      if (!response.ok || !response.body) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`sequential read failed (${response.status})`);
+      }
+      return Readable.fromWeb(
+        response.body as unknown as WebReadableStream<Uint8Array>
+      );
+    },
+  };
+}

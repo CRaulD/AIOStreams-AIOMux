@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { ParsedStream } from '../db/schemas.js';
-import { createLogger } from '../utils/index.js';
+import { createLogger, makeUrlLogSafe } from '../utils/index.js';
 import { httpReader } from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { probeMediaInfo } from '../media-info/ffprobe.js';
@@ -193,10 +193,13 @@ async function selectVideoWithProbe(
   return winner;
 }
 
-const probeAudioTrackCache = new Map<
-  string,
-  { index: number; languages: string[] } | null
->();
+interface AudioTrackProbe {
+  index: number | null;
+  languages: string[];
+  hasAudio: boolean;
+}
+
+const probeAudioTrackCache = new Map<string, AudioTrackProbe | null>();
 
 function isPortugueseLanguage(lang: string | undefined): boolean {
   const l = (lang ?? '').toLowerCase();
@@ -212,12 +215,12 @@ function isPortugueseLanguage(lang: string | undefined): boolean {
  */
 async function probeAudioTrackIndex(
   url: string
-): Promise<{ index: number; languages: string[] } | null> {
+): Promise<AudioTrackProbe | null> {
   const cached = probeAudioTrackCache.get(url);
   if (cached !== undefined) return cached;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-  let result: { index: number; languages: string[] } | null = null;
+  let result: AudioTrackProbe | null = null;
   try {
     const reader = await httpReader(url, controller.signal);
     result = await withLoopbackUrl(reader, (loopUrl) =>
@@ -229,16 +232,30 @@ async function probeAudioTrackIndex(
       );
       const languages = audios.map((t) => t.language ?? '');
       const pt = audios.find((t) => isPortugueseLanguage(t.language));
+      logger.info(
+        {
+          url: makeUrlLogSafe(url),
+          audioTracks: audios.map((t) => ({
+            index: t.index,
+            language: t.language ?? null,
+            channels: t.channels ?? null,
+            codec: t.codec ?? null,
+          })),
+          selectedTrackIndex: pt?.index ?? null,
+        },
+        'audio tracks probed'
+      );
       // `-map 1:a:N` expects the index among audio tracks, not the absolute
       // ffprobe stream index (which counts video/subtitle streams too).
-      return pt
-        ? { index: audios.findIndex((t) => t === pt), languages }
-        : { index: -1, languages };
+      return {
+        index: pt ? audios.findIndex((t) => t === pt) : null,
+        languages,
+        hasAudio: audios.length > 0,
+      };
     });
-    if (result && result.index < 0) result = null;
   } catch (error) {
-    logger.debug(
-      { url, error: String(error) },
+    logger.warn(
+      { url: makeUrlLogSafe(url), error: String(error) },
       'selectMuxPair: audio probe failed, falling back to -map 1:a:0'
     );
     result = null;
@@ -249,23 +266,28 @@ async function probeAudioTrackIndex(
   return result;
 }
 
+function audioCandidates(
+  videoPool: ParsedStream[],
+  video: ParsedStream
+): ParsedStream[] {
+  return videoPool
+    .filter((s) => s !== video && !!s.url && isPortuguese(s))
+    .sort((a, b) => audioChannelsRank(b) - audioChannelsRank(a));
+}
+
 function pickAudio(
   videoPool: ParsedStream[],
   video: ParsedStream
 ): ParsedStream | null {
-  const audioPool = videoPool.filter(
-    (s) => s !== video && !!s.url && isPortuguese(s)
-  );
-  if (audioPool.length === 0) {
+  const audio = audioCandidates(videoPool, video)[0];
+  if (!audio) {
     logger.debug(
       { videoUrl: video.url },
       'selectMuxPair: no Portuguese audio stream with url, no mux pair'
     );
     return null;
   }
-  return [...audioPool].sort(
-    (a, b) => audioChannelsRank(b) - audioChannelsRank(a)
-  )[0];
+  return audio;
 }
 
 export function selectMuxPair(
@@ -351,22 +373,34 @@ export async function selectMuxPairAsync(
     return null;
   }
 
-  const audio = pickAudio(videoPool, video);
-  if (!audio) return null;
-
-  const audioTrack = await probeAudioTrackIndex(audio.url!);
+  const audioPool = audioCandidates(videoPool, video);
+  for (const audio of audioPool.slice(0, PROBE_CANDIDATES)) {
+    const audioTrack = await probeAudioTrackIndex(audio.url!);
+    if (audioTrack?.hasAudio === false) {
+      logger.warn(
+        { url: makeUrlLogSafe(audio.url!) },
+        'audio file has no audio track'
+      );
+      continue;
+    }
+    logger.debug(
+      {
+        videoUrl: video.url,
+        videoFilename: video.filename,
+        audioUrl: audio.url,
+        audioFilename: audio.filename,
+        audioTrackIndex: audioTrack?.index ?? null,
+        audioTrackLanguages: audioTrack?.languages ?? [],
+      },
+      'selectMuxPairAsync: mux pair selected: video + PT audio'
+    );
+    return { video, audio, audioTrackIndex: audioTrack?.index ?? null };
+  }
   logger.debug(
-    {
-      videoUrl: video.url,
-      videoFilename: video.filename,
-      audioUrl: audio.url,
-      audioFilename: audio.filename,
-      audioTrackIndex: audioTrack?.index ?? null,
-      audioTrackLanguages: audioTrack?.languages ?? [],
-    },
-    'selectMuxPairAsync: mux pair selected: video + PT audio'
+    { videoUrl: video.url },
+    'selectMuxPairAsync: no usable Portuguese audio stream, no mux pair'
   );
-  return { video, audio, audioTrackIndex: audioTrack?.index ?? null };
+  return null;
 }
 
 interface MuxSession {
@@ -492,5 +526,9 @@ export function spawnFfmpegMux(
           'frag_keyframe+empty_moov',
           'pipe:1',
         ];
+  logger.info(
+    { maps: audioUrl !== null ? ['0:v', audioMap] : ['0'] },
+    'ffmpeg mux map args'
+  );
   return spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args]);
 }

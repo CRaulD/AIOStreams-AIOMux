@@ -32,9 +32,10 @@ function parseRange(
 async function serve(
   file: FileReader,
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  sequential: boolean
 ): Promise<void> {
-  const range = parseRange(req.headers.range, file.size);
+  const range = sequential ? undefined : parseRange(req.headers.range, file.size);
   if (range === null) {
     res.writeHead(416, { 'Content-Range': `bytes */${file.size}` }).end();
     return;
@@ -42,13 +43,15 @@ async function serve(
   const start = range?.start ?? 0;
   const end = range?.end ?? file.size;
   res.writeHead(range ? 206 : 200, {
-    'Accept-Ranges': 'bytes',
-    'Content-Length': String(end - start),
+    ...(sequential ? {} : { 'Accept-Ranges': 'bytes' }),
+    ...(!sequential || file.size > 0
+      ? { 'Content-Length': String(end - start) }
+      : {}),
     ...(range
       ? { 'Content-Range': `bytes ${start}-${end - 1}/${file.size}` }
       : {}),
   });
-  if (req.method === 'HEAD' || start === end) {
+  if (req.method === 'HEAD' || (!sequential && start === end)) {
     res.end();
     return;
   }
@@ -68,7 +71,8 @@ async function serve(
  */
 export async function withLoopbackUrl<T>(
   file: FileReader,
-  use: (url: string) => Promise<T>
+  use: (url: string) => Promise<T>,
+  sequential = false
 ): Promise<T> {
   const path = `/${randomBytes(16).toString('hex')}`;
   const server = createServer((req, res) => {
@@ -76,7 +80,7 @@ export async function withLoopbackUrl<T>(
       res.writeHead(404).end();
       return;
     }
-    serve(file, req, res).catch(() => {
+    serve(file, req, res, sequential).catch(() => {
       if (res.headersSent) res.destroy();
       else res.writeHead(502).end();
     });

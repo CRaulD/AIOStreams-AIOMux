@@ -27,7 +27,10 @@ export * from './sync/index.js';
 export * from './mux/index.js';
 export { injectMuxStreams } from './mux/inject.js';
 export { requestTitleMetadata } from './media-info/lookup.js';
-export { httpReader } from './media-info/readers.js';
+export {
+  httpReader,
+  httpSequentialReader,
+} from './media-info/readers.js';
 export {
   withLoopbackUrl,
   type FileReader,

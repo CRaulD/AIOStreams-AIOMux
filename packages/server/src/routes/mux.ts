@@ -4,6 +4,7 @@ import {
   muxRegistry,
   spawnFfmpegMux,
   httpReader,
+  httpSequentialReader,
   withLoopbackUrl,
 } from '@aiostreams/core';
 
@@ -22,6 +23,29 @@ function masked(url: string): string {
   }
 }
 
+async function openMuxInput(
+  url: string,
+  signal: AbortSignal,
+  headers: Record<string, string> = {}
+) {
+  try {
+    return {
+      file: await httpReader(url, signal, headers, { readCap: Infinity }),
+      sequential: false,
+    };
+  } catch (err) {
+    if (!String(err).includes('no ranged reads')) throw err;
+    logger.warn(
+      { url: masked(url) },
+      'ranged reads unavailable; using sequential input (MP4 with moov at the end may fail or take longer)'
+    );
+    return {
+      file: await httpSequentialReader(url, signal, headers),
+      sequential: true,
+    };
+  }
+}
+
 router.get('/:sessionId', async (req: Request, res: Response) => {
   const sessionId = String(req.params.sessionId);
   const session = muxRegistry.get(sessionId);
@@ -37,20 +61,22 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
   res.on('close', () => abort.abort());
 
   try {
-    // readCap: Infinity — the mux needs the whole file, unlike the probe, which only reads the ends.
-    const video = await httpReader(session.videoUrl, abort.signal, {
-      ...session.videoHeaders,
-    }, { readCap: Infinity });
-    await withLoopbackUrl(video, async (videoLoop) => {
+    const video = await openMuxInput(
+      session.videoUrl,
+      abort.signal,
+      session.videoHeaders
+    );
+    await withLoopbackUrl(video.file, async (videoLoop) => {
       if (!session.audioUrl) {
         await pipeMux(res, spawnFfmpegMux(videoLoop, null), sessionId);
         return;
       }
-      // readCap: Infinity — the mux needs the whole file, unlike the probe.
-      const audio = await httpReader(session.audioUrl, abort.signal, {
-        ...session.audioHeaders,
-      }, { readCap: Infinity });
-      await withLoopbackUrl(audio, (audioLoop) =>
+      const audio = await openMuxInput(
+        session.audioUrl,
+        abort.signal,
+        session.audioHeaders
+      );
+      await withLoopbackUrl(audio.file, (audioLoop) =>
         pipeMux(
           res,
           spawnFfmpegMux(
@@ -61,9 +87,10 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
             session.audioTrackIndex
           ),
           sessionId
-        )
+        ),
+        audio.sequential
       );
-    });
+    }, video.sequential);
   } catch (err) {
     if (res.headersSent) {
       res.destroy();
@@ -86,7 +113,9 @@ function pipeMux(
   ff: ReturnType<typeof spawnFfmpegMux>,
   sessionId: string
 ): Promise<void> {
+  let stderr = '';
   ff.stderr?.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString();
     logger.warn({ sessionId }, chunk.toString().trim());
   });
 
@@ -99,7 +128,17 @@ function pipeMux(
   res.on('close', () => {
     ff.kill('SIGKILL');
   });
-  return new Promise<void>((resolve) => ff.on('close', () => resolve()));
+  return new Promise<void>((resolve) =>
+    ff.on('close', (code) => {
+      if (code !== 0) {
+        logger.error(
+          { sessionId, code, stderr: stderr.trim() },
+          'ffmpeg mux failed'
+        );
+      }
+      resolve();
+    })
+  );
 }
 
 export default router;

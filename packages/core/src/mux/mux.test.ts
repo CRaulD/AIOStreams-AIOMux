@@ -13,7 +13,10 @@ import {
   inputHeaders,
   MuxRegistry,
 } from './index.js';
-import { httpReader } from '../media-info/readers.js';
+import {
+  httpReader,
+  httpSequentialReader,
+} from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
@@ -183,6 +186,93 @@ describe('selectMuxPairAsync', () => {
     assert.ok(pair);
     assert.equal(pair.video.url, 'http://127.0.0.1:1/4k.mkv');
     assert.equal(pair.audio.url, 'http://127.0.0.1:1/pt.mkv');
+  });
+
+  it('skips an audio file with no audio track and picks the next PT candidate', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+
+    const dir = mkdtempSync(join(tmpdir(), 'mux-no-audio-'));
+    const videoFile = join(dir, 'video.mp4');
+    const audioFile = join(dir, 'audio.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=duration=1:size=160x120:rate=5',
+      '-c:v', 'libx264', '-movflags', '+faststart', videoFile,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+      '-c:a', 'aac', '-metadata:s:a:0', 'language=por',
+      '-movflags', '+faststart', audioFile,
+    ]);
+
+    const pad = Buffer.alloc(17 * 1024 * 1024);
+    const bodies = new Map<string, Buffer>([
+      ['/no-audio.mp4', Buffer.concat([readFileSync(videoFile), pad])],
+      ['/audio.mp4', Buffer.concat([readFileSync(audioFile), pad])],
+    ]);
+    const server = createServer((req, res) => {
+      const body = bodies.get(req.url ?? '');
+      if (!body) {
+        res.writeHead(404).end();
+        return;
+      }
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (!match) {
+        res.writeHead(200, { 'content-length': body.length }).end(body);
+        return;
+      }
+      const start = match[1]
+        ? Number(match[1])
+        : body.length - Number(match[2]);
+      const end = match[2]
+        ? Math.min(body.length, Number(match[2]) + 1)
+        : body.length;
+      res.writeHead(206, {
+        'content-length': end - start,
+        'content-range': `bytes ${start}-${end - 1}/${body.length}`,
+      }).end(body.subarray(start, end));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const audioUrl = `http://127.0.0.1:${port}/audio.mp4`;
+    try {
+      const pair = await selectMuxPairAsync([
+        makeStream({ url: videoFile, filename: 'Movie.2160p.mkv' }),
+        makeStream({
+          url: `http://127.0.0.1:${port}/no-audio.mp4`,
+          filename: 'Movie.PT-BR.1080p.mkv',
+          parsedFile: {
+            audioChannels: ['7.1'],
+            visualTags: [],
+            audioTags: [],
+            languages: ['Portuguese'],
+          },
+        }),
+        makeStream({
+          url: audioUrl,
+          filename: 'Movie.PT-BR.1080p.mkv',
+          parsedFile: {
+            audioChannels: ['2.0'],
+            visualTags: [],
+            audioTags: [],
+            languages: ['Portuguese'],
+          },
+        }),
+      ]);
+      assert.ok(pair);
+      assert.equal(pair.audio.url, audioUrl);
+      assert.equal(pair.audioTrackIndex, 0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('returns null when no Portuguese audio is available', async () => {
@@ -477,6 +567,97 @@ describe('httpReader + withLoopbackUrl mux input (integration)', () => {
         1
       );
     } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('falls back to sequential readers when a host rejects Range', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+
+    const dir = mkdtempSync(join(tmpdir(), 'mux-sequential-'));
+    const videoFile = join(dir, 'video.mp4');
+    const audioFile = join(dir, 'audio.mp4');
+    const out = join(dir, 'out.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=duration=1:size=160x120:rate=5',
+      '-c:v', 'libx264', '-movflags', '+faststart', videoFile,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+      '-c:a', 'aac', '-movflags', '+faststart', audioFile,
+    ]);
+
+    const bodies = new Map<string, Buffer>([
+      ['/video.mp4', readFileSync(videoFile)],
+      ['/audio.mp4', readFileSync(audioFile)],
+    ]);
+    let rangeRejections = 0;
+    const server = createServer((req, res) => {
+      if (req.headers.range) {
+        rangeRejections++;
+        res.writeHead(404).end();
+        return;
+      }
+      const body = bodies.get(req.url ?? '');
+      if (!body) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { 'transfer-encoding': 'chunked' });
+      res.end(body);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    const controller = new AbortController();
+    try {
+      const openSequential = async (url: string) => {
+        await assert.rejects(
+          httpReader(url, controller.signal),
+          /no ranged reads/
+        );
+        return httpSequentialReader(url, controller.signal);
+      };
+      const video = await openSequential(`${base}/video.mp4`);
+      const audio = await openSequential(`${base}/audio.mp4`);
+      assert.equal(video.size, 0);
+      let exitCode: number | null = null;
+      let stderr = '';
+      await withLoopbackUrl(video, async (videoLoop) => {
+        await withLoopbackUrl(audio, async (audioLoop) => {
+          const ff = spawnFfmpegMux(videoLoop, audioLoop);
+          ff.stderr?.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString();
+          });
+          const chunks: Buffer[] = [];
+          for await (const chunk of ff.stdout!) chunks.push(chunk as Buffer);
+          exitCode = await new Promise<number | null>((resolve) =>
+            ff.on('close', (code) => resolve(code))
+          );
+          writeFileSync(out, Buffer.concat(chunks));
+        }, true);
+      }, true);
+      assert.equal(exitCode, 0, stderr);
+      assert.ok(rangeRejections >= 2);
+
+      const probe = JSON.parse(
+        execFileSync('ffprobe', [
+          '-v', 'error', '-print_format', 'json', '-show_streams', out,
+        ]).toString()
+      ) as { streams: { codec_type: string }[] };
+      assert.equal(probe.streams.filter((s) => s.codec_type === 'video').length, 1);
+      assert.equal(probe.streams.filter((s) => s.codec_type === 'audio').length, 1);
+    } finally {
+      controller.abort();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
