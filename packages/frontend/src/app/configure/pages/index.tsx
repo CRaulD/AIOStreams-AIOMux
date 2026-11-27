@@ -30,6 +30,7 @@ import { ProxyContent } from '@/components/menu/proxy';
 import { StatsContent } from '@/components/menu/stats';
 import { BackgroundOptimization } from '@/components/menu/miscellaneous/_components/background-optimization';
 import { PlaybackBehavior } from '@/components/menu/miscellaneous/_components/playback-behavior';
+import { StreamMergeCard } from '@/components/menu/miscellaneous/_components/stream-merge';
 import { DisplayDebug } from '@/components/menu/miscellaneous/_components/display-debug';
 import { ParentConfig } from '@/components/menu/miscellaneous/_components/parent-config';
 import { Variants } from '@/components/menu/miscellaneous/_components/variants';
@@ -195,6 +196,9 @@ function PlaybackPage() {
       </Group>
       <Group title="Preloading">
         <BackgroundOptimization />
+      </Group>
+      <Group title="Stream Merge">
+        <StreamMergeCard />
       </Group>
       {mode === 'pro' && (
         <>

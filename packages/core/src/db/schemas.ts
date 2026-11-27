@@ -779,6 +779,12 @@ export const UserDataSchema = z.object({
   includedLanguages: z.array(Languages).optional(),
   requiredLanguages: z.array(Languages).optional(),
   preferredLanguages: z.array(Languages).optional(),
+  streamMerge: z
+    .object({
+      enabled: z.boolean().default(false),
+      language: Languages.optional(),
+    })
+    .optional(),
   excludedSubtitles: z.array(Languages).optional(),
   includedSubtitles: z.array(Languages).optional(),
   requiredSubtitles: z.array(Languages).optional(),
@@ -2005,6 +2011,8 @@ const StatusResponseSchema = z.object({
     userAnalyticsEnabled: z.boolean(),
     /** Whether "stay signed in" is offered when loading a configuration. */
     configSessionsEnabled: z.boolean(),
+    /** Stream Merge feature availability (admin-visible boolean only). */
+    streamMerge: z.object({ available: z.boolean() }),
     forced: z.object({
       proxy: z.object({
         enabled: z.boolean().or(z.null()),
