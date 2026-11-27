@@ -1,0 +1,294 @@
+import { describe, it, mock, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import '../index.js';
+import { processStreams } from './resources.js';
+import type { AIOStreamsContext } from './types.js';
+import type { ParsedStream, UserData } from '../db/schemas.js';
+import type { StreamContext } from '../streams/index.js';
+import { settingsStore } from '../config/index.js';
+import { SettingsRepository } from '../db/repositories/settings.js';
+
+function makeStream(overrides: Partial<ParsedStream> = {}): ParsedStream {
+  return {
+    id: Math.random().toString(),
+    type: 'http',
+    url: 'http://127.0.0.1:1/video.mkv',
+    filename: 'Movie.1080p.WEB-DL.mkv',
+    size: 1_000,
+    addon: {
+      instanceId: 'video',
+      preset: { id: 'video', type: 'test', options: {} },
+      manifestUrl: 'https://example.com/video/manifest.json',
+      enabled: true,
+      name: 'Video Addon',
+      timeout: 60,
+      formatPassthrough: true,
+    },
+    parsedFile: {
+      resolution: '1080p',
+      quality: 'WEB-DL',
+      audioChannels: [],
+      visualTags: [],
+      audioTags: [],
+      languages: ['English'],
+    },
+    ...overrides,
+  };
+}
+
+function hasBinary(name: string): boolean {
+  try {
+    execFileSync('which', [name], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function setServerGate(t: TestContext, enabled: boolean): void {
+  const previous = process.env.STREAM_MERGE_ENABLED;
+  if (enabled) process.env.STREAM_MERGE_ENABLED = '1';
+  else delete process.env.STREAM_MERGE_ENABLED;
+  t.after(() => {
+    if (previous === undefined) delete process.env.STREAM_MERGE_ENABLED;
+    else process.env.STREAM_MERGE_ENABLED = previous;
+  });
+}
+
+async function runPipeline(
+  streams: ParsedStream[],
+  streamMerge?: UserData['streamMerge']
+) {
+  let sortedStreams: ParsedStream[] | undefined;
+  const ctx = {
+    userData: {
+      preferredLanguages: ['Portuguese'],
+      streamMerge,
+    } as UserData,
+    addons: [],
+    deduplicator: { deduplicate: async (value: ParsedStream[]) => value },
+    filterer: {
+      applyStreamExpressionFilters: async (value: ParsedStream[]) => value,
+      generateFilterSummary: () => undefined,
+    },
+    sorter: {
+      sort: async (value: ParsedStream[]) => {
+        sortedStreams = value;
+        return value;
+      },
+    },
+    limiter: { limit: async (value: ParsedStream[]) => value },
+    proxifier: {
+      proxify: async (value: ParsedStream[]) => ({ streams: value }),
+    },
+  } as unknown as AIOStreamsContext;
+  const context = { type: 'movie', id: 'tt1234567' } as StreamContext;
+  const result = await processStreams(ctx, streams, context);
+  assert.ok(sortedStreams);
+  return { result, sortedStreams };
+}
+
+function port1Audio(language: string, code: string): ParsedStream {
+  return makeStream({
+    url: 'http://127.0.0.1:1/audio.mkv',
+    filename: `Movie.${code}.mkv`,
+    addon: {
+      instanceId: 'audio',
+      preset: { id: 'audio', type: 'test', options: {} },
+      manifestUrl: 'https://example.com/audio/manifest.json',
+      enabled: true,
+      name: 'Audio Addon',
+      timeout: 60,
+      formatPassthrough: true,
+    },
+    parsedFile: {
+      audioChannels: ['2.0'],
+      visualTags: [],
+      audioTags: [],
+      languages: [language],
+      audioTracks: [{ lang: code, channels: '2.0' }],
+    },
+  });
+}
+
+describe('Stream Merge pipeline', () => {
+  it('leaves the baseline unchanged with both gates at their defaults', async (t) => {
+    setServerGate(t, false);
+    const streams = [makeStream(), port1Audio('Portuguese', 'por')];
+    const { result, sortedStreams } = await runPipeline(streams);
+    assert.deepEqual(sortedStreams, streams);
+    assert.deepEqual(result.streams, streams);
+  });
+
+  it('leaves the pipeline unchanged when the user gate is off', async (t) => {
+    setServerGate(t, true);
+    const streams = [makeStream(), port1Audio('Portuguese', 'por')];
+    const { result, sortedStreams } = await runPipeline(streams, {
+      enabled: false,
+    });
+    assert.deepEqual(sortedStreams, streams);
+    assert.deepEqual(result.streams, streams);
+  });
+
+  it('leaves the pipeline unchanged when the server gate is off', async (t) => {
+    setServerGate(t, false);
+    const streams = [makeStream(), port1Audio('Portuguese', 'por')];
+    const { result, sortedStreams } = await runPipeline(streams, {
+      enabled: true,
+    });
+    assert.deepEqual(sortedStreams, streams);
+    assert.deepEqual(result.streams, streams);
+  });
+
+  it('adds no merge when no valid pair exists', async (t) => {
+    setServerGate(t, true);
+    const streams = [makeStream(), port1Audio('English', 'eng')];
+    const { sortedStreams } = await runPipeline(streams, { enabled: true });
+    assert.equal(sortedStreams.length, 2);
+    assert.equal(
+      sortedStreams.some((stream) => stream.addon.name === 'Stream Merge'),
+      false
+    );
+  });
+
+  it('does not fall back when the override language has no track', async (t) => {
+    setServerGate(t, true);
+    const streams = [makeStream(), port1Audio('Portuguese', 'por')];
+    const { sortedStreams } = await runPipeline(streams, {
+      enabled: true,
+      language: 'Spanish',
+    });
+    assert.equal(sortedStreams.length, 2);
+    assert.equal(
+      sortedStreams.some((stream) => stream.addon.name === 'Stream Merge'),
+      false
+    );
+  });
+
+  it('rejects probe mismatches and inserts a valid merge before sort', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    setServerGate(t, true);
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+
+    const dir = mkdtempSync(join(tmpdir(), 'stream-merge-pipeline-'));
+    const videoFile = join(dir, 'video.mp4');
+    const audioFile = join(dir, 'audio.mp4');
+    execFileSync('ffmpeg', [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc=duration=1:size=160x120:rate=5',
+      '-c:v',
+      'libx264',
+      '-movflags',
+      '+faststart',
+      videoFile,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:duration=1',
+      '-c:a',
+      'aac',
+      '-metadata:s:a:0',
+      'language=por',
+      '-movflags',
+      '+faststart',
+      audioFile,
+    ]);
+
+    const pad = Buffer.alloc(17 * 1024 * 1024);
+    const bodies = new Map<string, Buffer>([
+      ['/video.mp4', Buffer.concat([readFileSync(videoFile), pad])],
+      ['/audio.mp4', Buffer.concat([readFileSync(audioFile), pad])],
+    ]);
+    const server = createServer((req, res) => {
+      const body = bodies.get(req.url ?? '');
+      if (!body) {
+        res.writeHead(404).end();
+        return;
+      }
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (!match) {
+        res.writeHead(200, { 'content-length': body.length }).end(body);
+        return;
+      }
+      const start = match[1]
+        ? Number(match[1])
+        : body.length - Number(match[2]);
+      const end = match[2]
+        ? Math.min(body.length, Number(match[2]) + 1)
+        : body.length;
+      res
+        .writeHead(206, {
+          'content-length': end - start,
+          'content-range': `bytes ${start}-${end - 1}/${body.length}`,
+        })
+        .end(body.subarray(start, end));
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve)
+    );
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const video = makeStream({ url: `http://127.0.0.1:${port}/video.mp4` });
+      const audio = port1Audio('Portuguese', 'por');
+      audio.url = `http://127.0.0.1:${port}/audio.mp4`;
+      audio.size = 9_000;
+      audio.service = { id: 'realdebrid' };
+
+      audio.parsedFile!.languages = ['Spanish'];
+      audio.parsedFile!.audioTracks = [{ lang: 'spa', channels: '2.0' }];
+      const mismatched = await runPipeline([video, audio], {
+        enabled: true,
+        language: 'Spanish',
+      });
+      assert.equal(mismatched.sortedStreams.length, 2);
+
+      audio.parsedFile!.languages = ['Portuguese'];
+      audio.parsedFile!.audioTracks = [{ lang: 'por', channels: '2.0' }];
+      const { result, sortedStreams } = await runPipeline([video, audio], {
+        enabled: true,
+      });
+      const merged = sortedStreams.find(
+        (stream) => stream.addon.name === 'Stream Merge'
+      );
+      assert.ok(merged);
+      assert.equal(sortedStreams.length, 3);
+      assert.equal(merged.size, video.size);
+      assert.equal(merged.parsedFile?.quality, 'WEB-DL');
+      assert.equal(merged.parsedFile?.resolution, '1080p');
+      assert.deepEqual(merged.parsedFile?.languages, ['English']);
+      assert.equal(merged.service, undefined);
+      assert.match(merged.url!, /\/mux\/[0-9a-f-]+$/);
+      assert.match(merged.originalDescription!, /Video Addon/);
+      assert.match(merged.originalDescription!, /Audio Addon \/ realdebrid/);
+      assert.ok(result.streams.includes(merged));
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

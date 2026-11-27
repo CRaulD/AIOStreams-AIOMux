@@ -19,6 +19,7 @@ import { buildPlayChain, type FailoverContentType } from './play-chain.js';
 import { resolveServiceWrappedStreams } from './serviceWrapper.js';
 import { resolveRemuxDbMediaInfo } from '../remuxdb/wrap.js';
 import { resolveStoredMediaInfo } from '../media-info/lookup.js';
+import { injectStreamMergeStreams } from '../mux/inject.js';
 import { idsFromVideoId, onPreloadRedirect } from '../media-info/play.js';
 import { PLAYBACK_PATH_PREFIX, withPlayPath } from '../debrid/utils.js';
 import type { ContributionIds } from '../media-info/contribute.js';
@@ -364,6 +365,28 @@ export async function processStreams(
       skipPerStreamIds
     );
     precomputeMs = Date.now() - precomputeStart;
+  }
+
+  if (
+    ctx.userData.streamMerge?.enabled === true &&
+    process.env.STREAM_MERGE_ENABLED === '1'
+  ) {
+    const language =
+      ctx.userData.streamMerge.language ?? ctx.userData.preferredLanguages?.[0];
+    if (language) {
+      try {
+        processedStreams = await injectStreamMergeStreams(
+          processedStreams,
+          appConfig.bootstrap.baseUrl,
+          language
+        );
+      } catch (error) {
+        logger.error(
+          { err: error instanceof Error ? error.message : String(error) },
+          'Stream Merge injection failed, continuing without merge'
+        );
+      }
+    }
   }
 
   const sortStart = Date.now();
@@ -731,7 +754,14 @@ export async function getStreams(
   ctx.streamContext = context;
 
   const pipelineTtl = appConfig.resources.cache.pipeline.ttl;
-  const usePipelineCache = !preCaching && pipelineTtl > 0;
+  // Mux sessions are in-memory and expire, so regenerate Stream Merge responses.
+  const usePipelineCache =
+    !preCaching &&
+    pipelineTtl > 0 &&
+    !(
+      ctx.userData.streamMerge?.enabled === true &&
+      process.env.STREAM_MERGE_ENABLED === '1'
+    );
   // Hash the full userData: it captures everything the pipeline output depends
   // on
   let pipelineCacheKey = '';
@@ -994,6 +1024,8 @@ export async function getStreams(
     }
   }
   for (const [presetType, list] of byPresetType) {
+    // Stream Merge is a synthetic identity, not a configurable preset.
+    if (presetType === 'streammerge') continue;
     const PresetClass = PresetManager.fromId(presetType);
     if (typeof PresetClass.onStreamsReady === 'function') {
       PresetClass.onStreamsReady(list);

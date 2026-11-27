@@ -135,7 +135,7 @@ const statusInfo = async (): Promise<StatusResponse> => {
         appConfig.analytics.userAnalyticsEnabled === true,
       configSessionsEnabled: appConfig.api.configSessionsEnabled !== false,
       streamMerge: {
-        available: process.env.STREAM_MERGE_AVAILABLE === '1',
+        available: process.env.STREAM_MERGE_ENABLED === '1',
       },
       forced: {
         proxy: {

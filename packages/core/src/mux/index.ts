@@ -1,7 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { ParsedStream } from '../db/schemas.js';
-import { createLogger, makeUrlLogSafe } from '../utils/index.js';
+import {
+  createLogger,
+  makeUrlLogSafe,
+  normaliseLanguage,
+} from '../utils/index.js';
 import { httpReader } from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { probeMediaInfo } from '../media-info/ffprobe.js';
@@ -70,6 +74,19 @@ function isPortuguese(stream: ParsedStream): boolean {
     const lang = (t.lang ?? '').toLowerCase();
     return lang === 'por' || lang === 'pt' || lang === 'pt-br';
   });
+}
+
+function hasTargetLanguage(
+  stream: ParsedStream,
+  targetLanguage: string
+): boolean {
+  if (targetLanguage === 'Portuguese') return isPortuguese(stream);
+  const target = normaliseLanguage(targetLanguage);
+  if (!target) return false;
+  return [
+    ...(stream.parsedFile?.languages ?? []),
+    ...(stream.parsedFile?.audioTracks ?? []).map((track) => track.lang ?? ''),
+  ].some((language) => normaliseLanguage(language) === target);
 }
 
 function audioChannelsRank(stream: ParsedStream): number {
@@ -206,17 +223,27 @@ function isPortugueseLanguage(lang: string | undefined): boolean {
   return l === 'por' || l === 'pt' || l === 'pt-br';
 }
 
+function isTargetLanguage(
+  lang: string | undefined,
+  targetLanguage: string
+): boolean {
+  if (targetLanguage === 'Portuguese') return isPortugueseLanguage(lang);
+  return normaliseLanguage(lang ?? '') === normaliseLanguage(targetLanguage);
+}
+
 /**
  * Probes the audio file and returns the relative index (among the audio
- * tracks, as used by `-map 1:a:N`) of the first Portuguese audio track. The audio "file" is often a whole
+ * tracks, as used by `-map 1:a:N`) of the first target-language audio track. The audio "file" is often a whole
  * release (video + several audio tracks), and `-map 1:a:0` would grab the
  * first one, which may be another language. Returns null on probe failure
- * (caller falls back to `-map 1:a:0`). Cached per url for the process.
+ * (baseline MUX falls back to `-map 1:a:0`). Cached per URL and language.
  */
 async function probeAudioTrackIndex(
-  url: string
+  url: string,
+  targetLanguage = 'Portuguese'
 ): Promise<AudioTrackProbe | null> {
-  const cached = probeAudioTrackCache.get(url);
+  const cacheKey = `${targetLanguage}:${url}`;
+  const cached = probeAudioTrackCache.get(cacheKey);
   if (cached !== undefined) return cached;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
@@ -231,7 +258,9 @@ async function probeAudioTrackIndex(
           t.type === 'audio'
       );
       const languages = audios.map((t) => t.language ?? '');
-      const pt = audios.find((t) => isPortugueseLanguage(t.language));
+      const target = audios.find((t) =>
+        isTargetLanguage(t.language, targetLanguage)
+      );
       logger.info(
         {
           url: makeUrlLogSafe(url),
@@ -241,14 +270,14 @@ async function probeAudioTrackIndex(
             channels: t.channels ?? null,
             codec: t.codec ?? null,
           })),
-          selectedTrackIndex: pt?.index ?? null,
+          selectedTrackIndex: target?.index ?? null,
         },
         'audio tracks probed'
       );
       // `-map 1:a:N` expects the index among audio tracks, not the absolute
       // ffprobe stream index (which counts video/subtitle streams too).
       return {
-        index: pt ? audios.findIndex((t) => t === pt) : null,
+        index: target ? audios.findIndex((t) => t === target) : null,
         languages,
         hasAudio: audios.length > 0,
       };
@@ -262,16 +291,19 @@ async function probeAudioTrackIndex(
   } finally {
     clearTimeout(timeout);
   }
-  probeAudioTrackCache.set(url, result);
+  probeAudioTrackCache.set(cacheKey, result);
   return result;
 }
 
 function audioCandidates(
   videoPool: ParsedStream[],
-  video: ParsedStream
+  video: ParsedStream,
+  targetLanguage = 'Portuguese'
 ): ParsedStream[] {
   return videoPool
-    .filter((s) => s !== video && !!s.url && isPortuguese(s))
+    .filter(
+      (s) => s !== video && !!s.url && hasTargetLanguage(s, targetLanguage)
+    )
     .sort((a, b) => audioChannelsRank(b) - audioChannelsRank(a));
 }
 
@@ -341,12 +373,14 @@ export function selectMuxPair(
  * them by real resolution, falling back to filename/size on probe failure.
  */
 export async function selectMuxPairAsync(
-  streams: ParsedStream[]
+  streams: ParsedStream[],
+  options: { language?: string; requireLanguageTrack?: boolean } = {}
 ): Promise<{
   video: ParsedStream;
   audio: ParsedStream;
   audioTrackIndex: number | null;
 } | null> {
+  const targetLanguage = options.language ?? 'Portuguese';
   const withUrl = streams.filter((s) => !!s.url);
   const ptStreams = withUrl.filter(isPortuguese);
   logger.debug(
@@ -373,13 +407,20 @@ export async function selectMuxPairAsync(
     return null;
   }
 
-  const audioPool = audioCandidates(videoPool, video);
+  const audioPool = audioCandidates(videoPool, video, targetLanguage);
   for (const audio of audioPool.slice(0, PROBE_CANDIDATES)) {
-    const audioTrack = await probeAudioTrackIndex(audio.url!);
+    const audioTrack = await probeAudioTrackIndex(audio.url!, targetLanguage);
     if (audioTrack?.hasAudio === false) {
       logger.warn(
         { url: makeUrlLogSafe(audio.url!) },
         'audio file has no audio track'
+      );
+      continue;
+    }
+    if (options.requireLanguageTrack && audioTrack?.index == null) {
+      logger.debug(
+        { url: makeUrlLogSafe(audio.url!), targetLanguage },
+        'required audio language was not confirmed, trying next candidate'
       );
       continue;
     }
@@ -392,7 +433,9 @@ export async function selectMuxPairAsync(
         audioTrackIndex: audioTrack?.index ?? null,
         audioTrackLanguages: audioTrack?.languages ?? [],
       },
-      'selectMuxPairAsync: mux pair selected: video + PT audio'
+      targetLanguage === 'Portuguese'
+        ? 'selectMuxPairAsync: mux pair selected: video + PT audio'
+        : 'selectMuxPairAsync: mux pair selected: video + target-language audio'
     );
     return { video, audio, audioTrackIndex: audioTrack?.index ?? null };
   }
