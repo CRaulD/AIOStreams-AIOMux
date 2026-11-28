@@ -18,7 +18,9 @@ export async function injectMuxStreams(
   streams: ParsedStream[],
   baseUrl: string
 ): Promise<ParsedStream[]> {
-  const pair = await selectMuxPairAsync(streams);
+  const pair = await selectMuxPairAsync(
+    streams.filter((stream) => stream.addon.preset.type !== 'streammerge')
+  );
   if (!pair) return streams;
 
   const sessionId = muxRegistry.create(
@@ -108,6 +110,8 @@ export async function injectStreamMergeStreams(
   );
 
   const mergeStream: ParsedStream = {
+    // Preserve every video-derived sort/SEL field, including precomputed scores.
+    ...pair.video,
     id: `stream-merge-${sessionId}`,
     type: 'http',
     indexer: 'streammerge',
@@ -118,15 +122,39 @@ export async function injectStreamMergeStreams(
       visualTags: [],
       audioTags: [],
       ...pair.video.parsedFile,
-      languages: pair.video.parsedFile?.languages ?? [],
+      languages: [
+        ...new Set([...(pair.video.parsedFile?.languages ?? []), language]),
+      ],
     },
+    addon: STREAM_MERGE_ADDON,
+    originalName: 'Stream Merge',
+    originalDescription: `Video [${describeOrigin(pair.video)}] + Audio ${language} [${describeOrigin(pair.audio)}]`,
+    // The session owns source headers/playback; do not leak donor alternatives.
+    service: undefined,
+    proxied: undefined,
+    requestHeaders: undefined,
+    responseHeaders: undefined,
+    nzbUrl: undefined,
+    infoUrl: undefined,
+    releaseKey: undefined,
+    servers: undefined,
+    rarUrls: undefined,
+    zipUrls: undefined,
+    '7zipUrls': undefined,
+    tgzUrls: undefined,
+    tarUrls: undefined,
+    ytId: undefined,
+    externalUrl: undefined,
+    failoverVariants: undefined,
+    passthrough: undefined,
+    preloading: undefined,
+    otherBehaviorHints: undefined,
+    message: undefined,
+    error: undefined,
     // Filters/sort/limit see video-only metadata; /mux does the real A/V processing.
     size: pair.video.size,
     duration: pair.video.duration,
     bitrate: pair.video.bitrate,
-    addon: STREAM_MERGE_ADDON,
-    originalName: 'Stream Merge',
-    originalDescription: `Video [${describeOrigin(pair.video)}] + Audio ${language} [${describeOrigin(pair.audio)}]`,
   };
 
   return [...streams, mergeStream];

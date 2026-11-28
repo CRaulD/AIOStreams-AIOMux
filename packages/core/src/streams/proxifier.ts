@@ -21,6 +21,8 @@ export function evaluateProxyStream(
   stream: ParsedStream,
   proxy: StreamProxyConfig | undefined
 ): ProxyStreamDecision {
+  // Stream Merge has no proxy automation in this phase.
+  if (stream.addon.preset.type === 'streammerge') return 'skip';
   const streamService = stream.service ? stream.service.id : 'none';
   if (!stream.url || !proxy?.enabled || !proxy.url) {
     return 'skip';

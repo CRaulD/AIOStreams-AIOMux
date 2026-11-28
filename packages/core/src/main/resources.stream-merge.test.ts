@@ -13,6 +13,8 @@ import type { ParsedStream, UserData } from '../db/schemas.js';
 import type { StreamContext } from '../streams/index.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
+import { injectMuxStreams } from '../mux/inject.js';
+import { evaluateProxyStream } from '../streams/proxifier.js';
 
 function makeStream(overrides: Partial<ParsedStream> = {}): ParsedStream {
   return {
@@ -63,13 +65,18 @@ function setServerGate(t: TestContext, enabled: boolean): void {
 
 async function runPipeline(
   streams: ParsedStream[],
-  streamMerge?: UserData['streamMerge']
+  streamMerge?: UserData['streamMerge'],
+  options: {
+    userData?: Partial<UserData>;
+    sort?: (streams: ParsedStream[]) => ParsedStream[];
+  } = {}
 ) {
   let sortedStreams: ParsedStream[] | undefined;
   const ctx = {
     userData: {
       preferredLanguages: ['Portuguese'],
       streamMerge,
+      ...options.userData,
     } as UserData,
     addons: [],
     deduplicator: { deduplicate: async (value: ParsedStream[]) => value },
@@ -79,8 +86,8 @@ async function runPipeline(
     },
     sorter: {
       sort: async (value: ParsedStream[]) => {
-        sortedStreams = value;
-        return value;
+        sortedStreams = options.sort?.(value) ?? value;
+        return sortedStreams;
       },
     },
     limiter: { limit: async (value: ParsedStream[]) => value },
@@ -171,6 +178,16 @@ describe('Stream Merge pipeline', () => {
     );
   });
 
+  it('keeps Stream Merge out of legacy MUX donor selection', async () => {
+    const streams = [makeStream(), port1Audio('Portuguese', 'por')];
+    for (const stream of streams) {
+      stream.addon.preset.type = 'streammerge';
+    }
+    const result = await injectMuxStreams(streams, 'http://localhost:3000');
+    assert.equal(result, streams);
+    assert.equal(result.length, 2);
+  });
+
   it('rejects probe mismatches and inserts a valid merge before sort', async (t) => {
     if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
       t.skip('ffmpeg/ffprobe not available');
@@ -252,11 +269,24 @@ describe('Stream Merge pipeline', () => {
     const { port } = server.address() as AddressInfo;
 
     try {
-      const video = makeStream({ url: `http://127.0.0.1:${port}/video.mp4` });
+      const video = makeStream({
+        url: `http://127.0.0.1:${port}/video.mp4`,
+        languages: ['English'],
+        regexMatched: { name: 'Trusted', index: 0 },
+        regexScore: 90,
+        keywordMatched: true,
+        streamExpressionMatched: { name: 'Preferred', index: 0 },
+        streamExpressionScore: 80,
+        age: 24,
+        torrent: { infoHash: 'a'.repeat(40), seeders: 42, private: true },
+        library: true,
+        seadex: { isBest: true, isSeadex: true, method: 'group' },
+      });
       const audio = port1Audio('Portuguese', 'por');
       audio.url = `http://127.0.0.1:${port}/audio.mp4`;
       audio.size = 9_000;
-      audio.service = { id: 'realdebrid' };
+      audio.regexScore = 10;
+      audio.service = { id: 'realdebrid', cached: true };
 
       audio.parsedFile!.languages = ['Spanish'];
       audio.parsedFile!.audioTracks = [{ lang: 'spa', channels: '2.0' }];
@@ -268,9 +298,17 @@ describe('Stream Merge pipeline', () => {
 
       audio.parsedFile!.languages = ['Portuguese'];
       audio.parsedFile!.audioTracks = [{ lang: 'por', channels: '2.0' }];
-      const { result, sortedStreams } = await runPipeline([video, audio], {
-        enabled: true,
-      });
+      const { result, sortedStreams } = await runPipeline(
+        [video, audio],
+        { enabled: true },
+        {
+          userData: { externalDownloads: true },
+          sort: (streams) =>
+            [...streams].sort(
+              (a, b) => (b.regexScore ?? 0) - (a.regexScore ?? 0)
+            ),
+        }
+      );
       const merged = sortedStreams.find(
         (stream) => stream.addon.name === 'Stream Merge'
       );
@@ -279,12 +317,51 @@ describe('Stream Merge pipeline', () => {
       assert.equal(merged.size, video.size);
       assert.equal(merged.parsedFile?.quality, 'WEB-DL');
       assert.equal(merged.parsedFile?.resolution, '1080p');
-      assert.deepEqual(merged.parsedFile?.languages, ['English']);
+      assert.deepEqual(merged.languages, ['English']);
+      assert.deepEqual(merged.parsedFile?.languages, [
+        'English',
+        'Portuguese',
+      ]);
+      assert.equal(merged.regexScore, 90);
+      assert.equal(merged.streamExpressionScore, 80);
+      assert.deepEqual(merged.streamExpressionMatched, {
+        name: 'Preferred',
+        index: 0,
+      });
+      assert.equal(merged.age, 24);
+      assert.equal(merged.torrent?.seeders, 42);
+      assert.equal(merged.torrent?.private, true);
+      assert.equal(merged.library, true);
+      assert.deepEqual(merged.seadex, {
+        isBest: true,
+        isSeadex: true,
+        method: 'group',
+      });
+      assert.ok(sortedStreams.indexOf(merged) < sortedStreams.indexOf(audio));
+      assert.deepEqual(
+        sortedStreams.map((stream) => stream.regexScore),
+        [90, 90, 10]
+      );
       assert.equal(merged.service, undefined);
       assert.match(merged.url!, /\/mux\/[0-9a-f-]+$/);
       assert.match(merged.originalDescription!, /Video Addon/);
       assert.match(merged.originalDescription!, /Audio Addon \/ realdebrid/);
       assert.ok(result.streams.includes(merged));
+      assert.equal(
+        result.streams.some(
+          (stream) => stream.id === `${merged.id}-external-download`
+        ),
+        false
+      );
+      assert.equal(
+        evaluateProxyStream(merged, {
+          enabled: true,
+          url: 'http://proxy.example.com',
+          addons: ['*'],
+          services: ['*'],
+        }),
+        'skip'
+      );
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -60,6 +60,10 @@ const logger = createLogger('core');
 
 const PING_TIMEOUT_MS = 10_000;
 
+function isStreamMerge(stream: ParsedStream): boolean {
+  return stream.addon.preset.type === 'streammerge';
+}
+
 /** Shape returned by getStreams */
 type StreamsResponse = AIOStreamsResponse<{
   streams: ParsedStream[];
@@ -95,7 +99,7 @@ async function pingStreamUrls(
   streams: ParsedStream[],
   play: { path: 'stremio' | 'jellyfin'; ids: ContributionIds }
 ): Promise<void> {
-  const eligible = streams.filter((s) => s.url);
+  const eligible = streams.filter((s) => s.url && !isStreamMerge(s));
   if (eligible.length === 0) {
     logger.debug('No streams to ping');
     return;
@@ -517,7 +521,7 @@ export async function processStreams(
     const streamsWithExternalDownloads: ParsedStream[] = [];
     for (const stream of finalStreams) {
       streamsWithExternalDownloads.push(stream);
-      if (stream.url) {
+      if (stream.url && !isStreamMerge(stream)) {
         streamsWithExternalDownloads.push(
           StreamUtils.createDownloadableStream(stream)
         );
@@ -610,7 +614,10 @@ async function precacheNextEpisode(
     ctx.userData.precacheSelector || constants.DEFAULT_PRECACHE_SELECTOR;
   try {
     const streamSelector = new StreamSelector(context.toExpressionContext());
-    selectedStreams = await streamSelector.select(nextStreams, selector);
+    selectedStreams = await streamSelector.select(
+      nextStreams.filter((stream) => !isStreamMerge(stream)),
+      selector
+    );
     logger.debug(
       { selector, resultCount: selectedStreams.length },
       'precache selector evaluated'
@@ -952,7 +959,10 @@ export async function getStreams(
         ctx.userData.preloadStreams?.singleStream !== false;
       try {
         streamsToPreload = (
-          await streamSelector.select(finalStreams, preloadSelector)
+          await streamSelector.select(
+            finalStreams.filter((stream) => !isStreamMerge(stream)),
+            preloadSelector
+          )
         )
           .filter((s) => s.url)
           .slice(
