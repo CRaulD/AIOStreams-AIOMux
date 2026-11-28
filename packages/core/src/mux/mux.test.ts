@@ -275,6 +275,81 @@ describe('selectMuxPairAsync', () => {
     }
   });
 
+  it('rejects an audio-only 1080p candidate as the video donor', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'mux-video-selection-'));
+    const videoFile = join(dir, 'video.mp4');
+    const audioFile = join(dir, 'audio.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=duration=1:size=160x120:rate=10',
+      '-c:v', 'libx264', '-movflags', '+faststart', videoFile,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+      '-c:a', 'aac', '-metadata:s:a:0', 'language=por',
+      '-movflags', '+faststart', audioFile,
+    ]);
+
+    const pad = Buffer.alloc(17 * 1024 * 1024);
+    const bodies = new Map([
+      ['/video.mp4', Buffer.concat([readFileSync(videoFile), pad])],
+      ['/audio.mp4', Buffer.concat([readFileSync(audioFile), pad])],
+    ]);
+    const server = createServer((req, res) => {
+      const body = bodies.get(req.url ?? '');
+      if (!body) {
+        res.writeHead(404).end();
+        return;
+      }
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (!match) {
+        res.writeHead(200, { 'content-length': body.length }).end(body);
+        return;
+      }
+      const start = match[1] ? Number(match[1]) : body.length - Number(match[2]);
+      const end = match[2] ? Math.min(body.length, Number(match[2]) + 1) : body.length;
+      res.writeHead(206, {
+        'content-length': end - start,
+        'content-range': `bytes ${start}-${end - 1}/${body.length}`,
+      }).end(body.subarray(start, end));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const realVideo = makeStream({
+        url: `${base}/video.mp4`,
+        filename: 'Movie.WEB-DL.mkv',
+        parsedFile: {
+          audioChannels: [], visualTags: [], audioTags: [], languages: ['English'],
+        },
+      });
+      const audioOnly = makeStream({
+        url: `${base}/audio.mp4`,
+        filename: 'Movie.1080p.WEB-DL.PT-BR.mkv',
+        parsedFile: {
+          audioChannels: ['2.0'], visualTags: [], audioTags: [],
+          languages: ['Portuguese'],
+        },
+      });
+
+      const pair = await selectMuxPairAsync([audioOnly, realVideo]);
+      assert.ok(pair);
+      assert.equal(pair.video, realVideo);
+      assert.equal(pair.audio, audioOnly);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('returns null when no Portuguese audio is available', async () => {
     const a = makeStream({ url: 'http://127.0.0.1:1/a.mkv' });
     const b = makeStream({ url: 'http://127.0.0.1:1/b.mkv' });

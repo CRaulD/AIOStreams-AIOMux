@@ -132,7 +132,8 @@ const probeResolutionCache = new Map<string, number | null>();
 /**
  * Real vertical resolution via a partial ffprobe over Range requests:
  * httpReader -> loopback URL -> ffprobe. Cached per url for the process.
- * Returns null when the probe fails (403, no range support, timeout).
+ * Returns 0 when the probe succeeds but finds no video track, and null when
+ * the probe fails (403, no range support, timeout).
  */
 async function probeRealResolution(url: string): Promise<number | null> {
   const cached = probeResolutionCache.get(url);
@@ -145,7 +146,8 @@ async function probeRealResolution(url: string): Promise<number | null> {
     result = await withLoopbackUrl(reader, (loopUrl) =>
       probeMediaInfo('ffprobe', loopUrl, controller.signal)
     ).then((info) => {
-      const videos = (info?.tracks ?? []).filter(
+      if (!info) return null;
+      const videos = info.tracks.filter(
         (t): t is Extract<NonNullable<typeof info>['tracks'][number], { type: 'video' }> =>
           t.type === 'video'
       );
@@ -156,7 +158,7 @@ async function probeRealResolution(url: string): Promise<number | null> {
       const track = videos.find(
         (t) => (t.width ?? 0) * (t.height ?? 0) === best
       );
-      return track?.height ?? null;
+      return videos.length === 0 ? 0 : track?.height || null;
     });
   } catch (error) {
     logger.debug(
@@ -191,8 +193,12 @@ async function selectVideoWithProbe(
       },
       'selectMuxPair: candidate'
     );
-    return { stream: s, real: real ?? namedResolution(s) };
-  });
+    return {
+      stream: s,
+      real: real ?? namedResolution(s),
+      hasVideo: real !== 0,
+    };
+  }).filter((candidate) => candidate.hasVideo);
   candidates.sort((a, b) => {
     if (b.real !== a.real) return b.real - a.real;
     const sizeA = a.stream.size ?? 0;
