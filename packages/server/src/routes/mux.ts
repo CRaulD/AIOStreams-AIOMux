@@ -7,6 +7,13 @@ import {
   httpSequentialReader,
   withLoopbackUrl,
 } from '@aiostreams/core';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { serveRangeStream } from '../utils/range-stream.js';
 
 const router: Router = Router();
 
@@ -46,6 +53,44 @@ async function openMuxInput(
   }
 }
 
+type MuxSession = NonNullable<ReturnType<typeof muxRegistry.get>>;
+type Ffmpeg = ReturnType<typeof spawnFfmpegMux>;
+
+async function withFfmpegMux(
+  session: MuxSession,
+  signal: AbortSignal,
+  consume: (ff: Ffmpeg) => Promise<void>
+): Promise<void> {
+  const video = await openMuxInput(
+    session.videoUrl,
+    signal,
+    session.videoHeaders
+  );
+  await withLoopbackUrl(video.file, async (videoLoop) => {
+    if (!session.audioUrl) {
+      await consume(spawnFfmpegMux(videoLoop, null));
+      return;
+    }
+    const audio = await openMuxInput(
+      session.audioUrl,
+      signal,
+      session.audioHeaders
+    );
+    await withLoopbackUrl(audio.file, (audioLoop) =>
+      consume(
+        spawnFfmpegMux(
+          videoLoop,
+          audioLoop,
+          undefined,
+          undefined,
+          session.audioTrackIndex
+        )
+      ),
+      audio.sequential
+    );
+  }, video.sequential);
+}
+
 router.get('/:sessionId', async (req: Request, res: Response) => {
   const sessionId = String(req.params.sessionId);
   const session = muxRegistry.get(sessionId);
@@ -61,36 +106,51 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
   res.on('close', () => abort.abort());
 
   try {
-    const video = await openMuxInput(
-      session.videoUrl,
-      abort.signal,
-      session.videoHeaders
-    );
-    await withLoopbackUrl(video.file, async (videoLoop) => {
-      if (!session.audioUrl) {
-        await pipeMux(res, spawnFfmpegMux(videoLoop, null), sessionId);
-        return;
+    if (req.headers.range) {
+      const directory = await mkdtemp(join(tmpdir(), 'aiostreams-mux-'));
+      const file = join(directory, 'combined.mp4');
+      try {
+        await withFfmpegMux(session, abort.signal, (ff) =>
+          spoolMux(res, ff, file, sessionId)
+        );
+        await serveRangeStream(req, res, {
+          disposition: 'none',
+          contentType: () => 'video/mp4',
+          open: async (range) => {
+            const info = await stat(file);
+            const size = info.size;
+            const suffix = range?.suffixLength;
+            const start =
+              suffix !== undefined
+                ? Math.max(0, size - suffix)
+                : Math.max(0, range?.start ?? 0);
+            const end =
+              suffix !== undefined
+                ? size
+                : Math.min(size, range?.endExclusive ?? size);
+            return {
+              size,
+              start,
+              end,
+              stream:
+                start < end
+                  ? createReadStream(file, { start, end: end - 1 })
+                  : Readable.from([]),
+              filename: 'combined.mp4',
+              etag: `"${sessionId}-${size}"`,
+              lastModified: info.mtime,
+            };
+          },
+        });
+      } finally {
+        await rm(directory, { recursive: true, force: true });
       }
-      const audio = await openMuxInput(
-        session.audioUrl,
-        abort.signal,
-        session.audioHeaders
-      );
-      await withLoopbackUrl(audio.file, (audioLoop) =>
-        pipeMux(
-          res,
-          spawnFfmpegMux(
-            videoLoop,
-            audioLoop,
-            undefined,
-            undefined,
-            session.audioTrackIndex
-          ),
-          sessionId
-        ),
-        audio.sequential
-      );
-    }, video.sequential);
+      return;
+    }
+
+    await withFfmpegMux(session, abort.signal, (ff) =>
+      pipeMux(res, ff, sessionId)
+    );
   } catch (err) {
     if (res.headersSent) {
       res.destroy();
@@ -106,11 +166,31 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
   }
 });
 
-// Resolves when ffmpeg exits, so the loopback servers stay up for the whole
-// stream instead of closing under a running ffmpeg.
-function pipeMux(
+async function spoolMux(
   res: Response,
-  ff: ReturnType<typeof spawnFfmpegMux>,
+  ff: Ffmpeg,
+  file: string,
+  sessionId: string
+): Promise<void> {
+  let stderr = '';
+  ff.stderr?.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString();
+    logger.warn({ sessionId }, chunk.toString().trim());
+  });
+  res.on('close', () => ff.kill('SIGKILL'));
+  const closed = new Promise<number | null>((resolve) =>
+    ff.on('close', (code) => resolve(code))
+  );
+  await pipeline(ff.stdout!, createWriteStream(file));
+  const code = await closed;
+  if (code !== 0) {
+    throw new Error(`ffmpeg mux failed (${code}): ${stderr.trim()}`);
+  }
+}
+
+async function pipeMux(
+  res: Response,
+  ff: Ffmpeg,
   sessionId: string
 ): Promise<void> {
   let stderr = '';
