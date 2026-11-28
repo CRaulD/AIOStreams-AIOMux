@@ -6,7 +6,7 @@ import {
   makeUrlLogSafe,
   normaliseLanguage,
 } from '../utils/index.js';
-import { httpReader } from '../media-info/readers.js';
+import { httpReader, httpSequentialReader } from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { probeMediaInfo } from '../media-info/ffprobe.js';
 
@@ -129,22 +129,51 @@ function compareScores(a: number[], b: number[]): number {
 
 const probeResolutionCache = new Map<string, number | null>();
 
+async function openProbedInput(
+  url: string,
+  signal: AbortSignal,
+  headers?: Record<string, string>
+) {
+  try {
+    return { file: await httpReader(url, signal, headers), sequential: false };
+  } catch (err) {
+    if (!String(err).includes('no ranged reads')) throw err;
+    return {
+      file: await httpSequentialReader(url, signal, headers),
+      sequential: true,
+    };
+  }
+}
+
 /**
- * Real vertical resolution via a partial ffprobe over Range requests:
- * httpReader -> loopback URL -> ffprobe. Cached per url for the process.
- * Returns 0 when the probe succeeds but finds no video track, and null when
- * the probe fails (403, no range support, timeout).
+ * Real vertical resolution via a partial ffprobe over Range requests. Origins
+ * are opened before consulting the cache; only ffprobe failures fall back to
+ * filename/size, while dead origins reject the candidate.
  */
-async function probeRealResolution(url: string): Promise<number | null> {
-  const cached = probeResolutionCache.get(url);
-  if (cached !== undefined) return cached;
+async function probeRealResolution(
+  stream: ParsedStream
+): Promise<number | null> {
+  const url = stream.url!;
+  const headers = stream.requestHeaders ?? stream.responseHeaders;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const input = await openProbedInput(url, controller.signal, headers).catch(
+    (error) => {
+      clearTimeout(timeout);
+      throw error;
+    }
+  );
+  const cached = probeResolutionCache.get(url);
+  if (cached !== undefined) {
+    clearTimeout(timeout);
+    return cached;
+  }
   let result: number | null = null;
   try {
-    const reader = await httpReader(url, controller.signal);
-    result = await withLoopbackUrl(reader, (loopUrl) =>
-      probeMediaInfo('ffprobe', loopUrl, controller.signal)
+    result = await withLoopbackUrl(
+      input.file,
+      (loopUrl) => probeMediaInfo('ffprobe', loopUrl, controller.signal),
+      input.sequential
     ).then((info) => {
       if (!info) return null;
       const videos = info.tracks.filter(
@@ -162,7 +191,7 @@ async function probeRealResolution(url: string): Promise<number | null> {
     });
   } catch (error) {
     logger.debug(
-      { url, error: String(error) },
+      { url: makeUrlLogSafe(url), error: String(error) },
       'selectMuxPair: probe failed, falling back to filename/size'
     );
     result = null;
@@ -178,7 +207,7 @@ async function selectVideoWithProbe(
 ): Promise<ParsedStream | undefined> {
   const top = ranked.filter((s) => !!s.url).slice(0, PROBE_CANDIDATES);
   const probed = await Promise.allSettled(
-    top.map(async (s) => ({ stream: s, real: await probeRealResolution(s.url!) }))
+    top.map(async (s) => ({ stream: s, real: await probeRealResolution(s) }))
   );
   const candidates = top.map((s, i) => {
     const settled = probed[i];
@@ -196,7 +225,7 @@ async function selectVideoWithProbe(
     return {
       stream: s,
       real: real ?? namedResolution(s),
-      hasVideo: real !== 0,
+      hasVideo: settled.status === 'fulfilled' && real !== 0,
     };
   }).filter((candidate) => candidate.hasVideo);
   candidates.sort((a, b) => {
@@ -245,19 +274,31 @@ function isTargetLanguage(
  * (baseline MUX falls back to `-map 1:a:0`). Cached per URL and language.
  */
 async function probeAudioTrackIndex(
-  url: string,
+  stream: ParsedStream,
   targetLanguage = 'Portuguese'
 ): Promise<AudioTrackProbe | null> {
+  const url = stream.url!;
+  const headers = stream.requestHeaders ?? stream.responseHeaders;
   const cacheKey = `${targetLanguage}:${url}`;
-  const cached = probeAudioTrackCache.get(cacheKey);
-  if (cached !== undefined) return cached;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const input = await openProbedInput(url, controller.signal, headers).catch(
+    (error) => {
+      clearTimeout(timeout);
+      throw error;
+    }
+  );
+  const cached = probeAudioTrackCache.get(cacheKey);
+  if (cached !== undefined) {
+    clearTimeout(timeout);
+    return cached;
+  }
   let result: AudioTrackProbe | null = null;
   try {
-    const reader = await httpReader(url, controller.signal);
-    result = await withLoopbackUrl(reader, (loopUrl) =>
-      probeMediaInfo('ffprobe', loopUrl, controller.signal)
+    result = await withLoopbackUrl(
+      input.file,
+      (loopUrl) => probeMediaInfo('ffprobe', loopUrl, controller.signal),
+      input.sequential
     ).then((info) => {
       const audios = (info?.tracks ?? []).filter(
         (t): t is Extract<NonNullable<typeof info>['tracks'][number], { type: 'audio' }> =>
@@ -415,7 +456,16 @@ export async function selectMuxPairAsync(
 
   const audioPool = audioCandidates(videoPool, video, targetLanguage);
   for (const audio of audioPool.slice(0, PROBE_CANDIDATES)) {
-    const audioTrack = await probeAudioTrackIndex(audio.url!, targetLanguage);
+    let audioTrack: AudioTrackProbe | null;
+    try {
+      audioTrack = await probeAudioTrackIndex(audio, targetLanguage);
+    } catch (error) {
+      logger.warn(
+        { url: makeUrlLogSafe(audio.url!), error: String(error) },
+        'selectMuxPairAsync: audio origin did not open, trying next candidate'
+      );
+      continue;
+    }
     if (audioTrack?.hasAudio === false) {
       logger.warn(
         { url: makeUrlLogSafe(audio.url!) },
@@ -549,15 +599,16 @@ export function spawnFfmpegMux(
           '-i',
           audioUrl,
           '-map',
-          '0:v',
+          '0:v:0',
           '-map',
           audioMap,
+          '-map_chapters',
+          '-1',
           '-c',
           'copy',
+          '-bitexact',
           '-f',
-          'mp4',
-          '-movflags',
-          'frag_keyframe+empty_moov',
+          'matroska',
           'pipe:1',
         ]
       : [
@@ -569,14 +620,13 @@ export function spawnFfmpegMux(
           '0',
           '-c',
           'copy',
+          '-bitexact',
           '-f',
-          'mp4',
-          '-movflags',
-          'frag_keyframe+empty_moov',
+          'matroska',
           'pipe:1',
         ];
   logger.info(
-    { maps: audioUrl !== null ? ['0:v', audioMap] : ['0'] },
+    { maps: audioUrl !== null ? ['0:v:0', audioMap] : ['0'] },
     'ffmpeg mux map args'
   );
   return spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args]);

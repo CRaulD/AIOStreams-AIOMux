@@ -120,6 +120,8 @@ it('serves exact initial and middle byte ranges and the unchanged full stream', 
   assert.equal(fullResponse.status, 200);
   assert.equal(fullResponse.headers.get('content-range'), null);
   assert.ok(full.length > 501_000, `full stream is only ${full.length} bytes`);
+  assert.equal(fullResponse.headers.get('content-type'), 'video/x-matroska');
+  assert.ok(full.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])));
 
   for (const [start, end] of [[0, 999], [500_000, 500_999]]) {
     const response = await fetch(muxUrl, {
@@ -142,4 +144,19 @@ it('serves exact initial and middle byte ranges and the unchanged full stream', 
     await delay(10);
   }
   assert.deepEqual(spools(), []);
+});
+
+it('returns 410 with a refresh instruction when a signed origin dies before playback', async () => {
+  const { muxRegistry } = await import('@aiostreams/core');
+  const sourcePort = (sourceServer.address() as AddressInfo).port;
+  const id = muxRegistry.create(
+    `http://127.0.0.1:${sourcePort}/expired-video.mp4`,
+    `http://127.0.0.1:${sourcePort}/expired-audio.mp4`
+  );
+  const appPort = (appServer.address() as AddressInfo).port;
+  const response = await fetch(`http://127.0.0.1:${appPort}/mux/${id}`);
+  assert.equal(response.status, 410);
+  const body = await response.json() as { error: string };
+  assert.match(body.error, /HTTP 404/);
+  assert.match(body.error, /refresh addon streams/);
 });

@@ -108,14 +108,14 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
   try {
     if (req.headers.range) {
       const directory = await mkdtemp(join(tmpdir(), 'aiostreams-mux-'));
-      const file = join(directory, 'combined.mp4');
+      const file = join(directory, 'combined.mkv');
       try {
         await withFfmpegMux(session, abort.signal, (ff) =>
           spoolMux(res, ff, file, sessionId)
         );
         await serveRangeStream(req, res, {
           disposition: 'none',
-          contentType: () => 'video/mp4',
+          contentType: () => 'video/x-matroska',
           open: async (range) => {
             const info = await stat(file);
             const size = info.size;
@@ -136,7 +136,7 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
                 start < end
                   ? createReadStream(file, { start, end: end - 1 })
                   : Readable.from([]),
-              filename: 'combined.mp4',
+              filename: 'combined.mkv',
               etag: `"${sessionId}-${size}"`,
               lastModified: info.mtime,
             };
@@ -160,8 +160,13 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
       { sessionId, err: String(err) },
       `mux input fetch failed for ${masked(session.videoUrl)}`
     );
-    res.status(502).json({
-      error: 'Failed to fetch mux input from addon (upstream refused the request)',
+    const originStatus = /read failed \((401|403|404|410)\)/.exec(
+      String(err)
+    )?.[1];
+    res.status(originStatus ? 410 : 502).json({
+      error: originStatus
+        ? `Media origin returned HTTP ${originStatus}; refresh addon streams to renew an expired URL or replace a dead origin`
+        : 'Failed to fetch mux input from addon (upstream refused the request)',
     });
   }
 });
@@ -200,7 +205,7 @@ async function pipeMux(
   });
 
   res.writeHead(200, {
-    'content-type': 'video/mp4',
+    'content-type': 'video/x-matroska',
     'cache-control': 'no-store',
   });
   ff.stdout?.pipe(res);

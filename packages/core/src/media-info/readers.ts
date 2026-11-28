@@ -58,9 +58,10 @@ function pathName(url: string): string | undefined {
   }
 }
 
-function totalSize(range: string | null): number | undefined {
-  const total = range?.match(/\/\s*(\d+)\s*$/)?.[1];
-  return total ? Number(total) : undefined;
+function contentRange(value: string | null) {
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/.exec(value ?? '');
+  if (!match) return undefined;
+  return { start: Number(match[1]), end: Number(match[2]), size: Number(match[3]) };
 }
 
 /**
@@ -88,9 +89,13 @@ export async function httpReader(
     });
   const head = await read(url, 'bytes=0-0', signal);
   await head.body?.cancel().catch(() => undefined);
-  const size =
+  const headRange =
     head.status === 206
-      ? totalSize(head.headers.get('content-range'))
+      ? contentRange(head.headers.get('content-range'))
+      : undefined;
+  const size =
+    headRange?.start === 0 && headRange.end === 0
+      ? headRange.size
       : undefined;
   if (!size) {
     throw new Error(
@@ -122,9 +127,16 @@ export async function httpReader(
         `bytes=${start}-${end - 1}`,
         AbortSignal.any([signal, rangeSignal])
       );
-      if (response.status !== 206 || !response.body) {
+      const range = contentRange(response.headers.get('content-range'));
+      const validRange =
+        range?.start === start && range.end === end - 1 && range.size === size;
+      if (response.status !== 206 || !response.body || !validRange) {
         await response.body?.cancel().catch(() => undefined);
-        throw new Error(`range read failed (${response.status})`);
+        throw new Error(
+          response.status === 206
+            ? 'range read failed (invalid Content-Range)'
+            : `range read failed (${response.status})`
+        );
       }
       // Counted in a stage rather than a 'data' listener, which would start
       // the flow before the loopback pipes it and drop the first chunks.
