@@ -129,7 +129,10 @@ export async function httpReader(
       );
       const range = contentRange(response.headers.get('content-range'));
       const validRange =
-        range?.start === start && range.end === end - 1 && range.size === size;
+        range?.start === start &&
+        range.end >= start &&
+        range.end < end &&
+        range.size === size;
       if (response.status !== 206 || !response.body || !validRange) {
         await response.body?.cancel().catch(() => undefined);
         throw new Error(
@@ -155,7 +158,9 @@ export async function httpReader(
         counted,
         () => undefined
       );
-      return counted;
+      return Object.assign(counted, {
+        actualRange: { start, end: range.end + 1 },
+      });
     },
   };
 }

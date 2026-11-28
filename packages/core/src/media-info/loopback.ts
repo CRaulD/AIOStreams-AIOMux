@@ -10,7 +10,13 @@ import type { Readable } from 'node:stream';
 export interface FileReader {
   size: number;
   /** Bytes `[start, end)`. */
-  open(start: number, end: number, signal: AbortSignal): Promise<Readable>;
+  open(
+    start: number,
+    end: number,
+    signal: AbortSignal
+  ): Promise<
+    Readable & { actualRange?: { start: number; end: number } }
+  >;
   onRead?(bytes: number): void;
 }
 
@@ -42,22 +48,28 @@ async function serve(
   }
   const start = range?.start ?? 0;
   const end = range?.end ?? file.size;
+  const abort = new AbortController();
+  res.on('close', () => abort.abort());
+  const stream =
+    req.method === 'HEAD' || (!sequential && start === end)
+      ? undefined
+      : await file.open(start, end, abort.signal);
+  const actual = stream?.actualRange ?? { start, end };
   res.writeHead(range ? 206 : 200, {
     ...(sequential ? {} : { 'Accept-Ranges': 'bytes' }),
     ...(!sequential || file.size > 0
-      ? { 'Content-Length': String(end - start) }
+      ? { 'Content-Length': String(actual.end - actual.start) }
       : {}),
     ...(range
-      ? { 'Content-Range': `bytes ${start}-${end - 1}/${file.size}` }
+      ? {
+          'Content-Range': `bytes ${actual.start}-${actual.end - 1}/${file.size}`,
+        }
       : {}),
   });
-  if (req.method === 'HEAD' || (!sequential && start === end)) {
+  if (!stream) {
     res.end();
     return;
   }
-  const abort = new AbortController();
-  res.on('close', () => abort.abort());
-  const stream = await file.open(start, end, abort.signal);
   stream.on('error', () => res.destroy());
   stream.pipe(res);
   if (file.onRead) {

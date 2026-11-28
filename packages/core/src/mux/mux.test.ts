@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -962,7 +963,88 @@ describe('httpReader + withLoopbackUrl mux input (integration)', () => {
     }
   });
 
-  it('rejects a 206 response whose Content-Range has the wrong offset', async () => {
+  it('serves the real range when the origin shortens its response', async () => {
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+    const size = 17 * 1024 * 1024;
+    const server = createServer((req, res) => {
+      const match = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+      if (!match) {
+        res.writeHead(400).end();
+        return;
+      }
+      const start = Number(match[1]);
+      const requestedEnd = Number(match[2]);
+      const end = start === 0 && requestedEnd === 0
+        ? 0
+        : Math.min(requestedEnd, start + 255);
+      const body = Buffer.alloc(end - start + 1, 0x61);
+      res.writeHead(206, {
+        'content-length': String(body.length),
+        'content-range': `bytes ${start}-${end}/${size}`,
+      }).end(body);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const controller = new AbortController();
+    try {
+      const reader = await httpReader(
+        `http://127.0.0.1:${port}/short-range.mkv`,
+        controller.signal
+      );
+      await withLoopbackUrl(reader, async (url) => {
+        const response = await fetch(url, {
+          headers: { Range: 'bytes=0-1000' },
+          signal: controller.signal,
+        });
+        assert.equal(response.status, 206);
+        assert.equal(response.headers.get('content-length'), '256');
+        assert.equal(
+          response.headers.get('content-range'),
+          `bytes 0-255/${size}`
+        );
+        assert.deepEqual(
+          Buffer.from(await response.arrayBuffer()),
+          Buffer.alloc(256, 0x61)
+        );
+      });
+    } finally {
+      controller.abort();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('keeps exact 200 and 206 responses for readers without a real range', async () => {
+    const body = Buffer.from('0123456789');
+    await withLoopbackUrl(
+      {
+        size: body.length,
+        open: async (start, end) => Readable.from([body.subarray(start, end)]),
+      },
+      async (url) => {
+        const full = await fetch(url);
+        assert.equal(full.status, 200);
+        assert.equal(full.headers.get('content-length'), String(body.length));
+        assert.deepEqual(Buffer.from(await full.arrayBuffer()), body);
+
+        const ranged = await fetch(url, { headers: { Range: 'bytes=2-5' } });
+        assert.equal(ranged.status, 206);
+        assert.equal(ranged.headers.get('content-length'), '4');
+        assert.equal(
+          ranged.headers.get('content-range'),
+          `bytes 2-5/${body.length}`
+        );
+        assert.deepEqual(
+          Buffer.from(await ranged.arrayBuffer()),
+          body.subarray(2, 6)
+        );
+      }
+    );
+  });
+
+  it('rejects a 206 response with the wrong offset or no Content-Range', async () => {
     mock.method(SettingsRepository, 'getAll', async () => []);
     mock.method(SettingsRepository, 'getVersion', async () => 0);
     await settingsStore.initialise();
@@ -976,23 +1058,28 @@ describe('httpReader + withLoopbackUrl mux input (integration)', () => {
       const start = Number(match[1]);
       const end = Number(match[2]);
       const reportedEnd = start === 0 ? end : end - start;
+      const omitRange = req.url === '/missing-range.mkv' && start !== 0;
       res.writeHead(206, {
         'content-length': String(end - start + 1),
-        'content-range': `bytes 0-${reportedEnd}/${body.length}`,
+        ...(omitRange
+          ? {}
+          : { 'content-range': `bytes 0-${reportedEnd}/${body.length}` }),
       }).end(body.subarray(start, end + 1));
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address() as AddressInfo;
     const controller = new AbortController();
     try {
-      const reader = await httpReader(
-        `http://127.0.0.1:${port}/bad-range.mkv`,
-        controller.signal
-      );
-      await assert.rejects(async () => {
-        const stream = await reader.open(100, 200, controller.signal);
-        for await (const _chunk of stream) void _chunk;
-      }, /invalid Content-Range/);
+      for (const name of ['bad-range', 'missing-range']) {
+        const reader = await httpReader(
+          `http://127.0.0.1:${port}/${name}.mkv`,
+          controller.signal
+        );
+        await assert.rejects(async () => {
+          const stream = await reader.open(100, 200, controller.signal);
+          for await (const _chunk of stream) void _chunk;
+        }, /invalid Content-Range/);
+      }
     } finally {
       controller.abort();
       server.closeAllConnections();
