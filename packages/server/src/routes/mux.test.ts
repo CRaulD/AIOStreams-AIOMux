@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import { execFileSync } from 'node:child_process';
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,6 +26,16 @@ let sourceServer: Server;
 let appServer: Server;
 let muxUrl: string;
 let originalTmpdir: string | undefined;
+let createRouteSession: (
+  videoPath: string,
+  audioPath: string,
+  videoHeaders?: Record<string, string>,
+  audioHeaders?: Record<string, string>
+) => string;
+const sourceRequests: {
+  path: string;
+  headers: IncomingMessage['headers'];
+}[] = [];
 
 function listen(server: Server): Promise<void> {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -32,6 +44,23 @@ function listen(server: Server): Promise<void> {
 async function close(server: Server): Promise<void> {
   server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+async function fetchAndProbe(name: string, url: string) {
+  const response = await fetch(url);
+  const body = Buffer.from(await response.arrayBuffer());
+  assert.equal(response.status, 200);
+  assert.ok(
+    body.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])),
+    `route returned ${body.length} bytes without an MKV header`
+  );
+  const output = join(root, name);
+  writeFileSync(output, body);
+  return JSON.parse(
+    execFileSync('ffprobe', [
+      '-v', 'error', '-print_format', 'json', '-show_streams', output,
+    ]).toString()
+  ) as { streams: { codec_type: string; codec_name?: string }[] };
 }
 
 before(async () => {
@@ -57,13 +86,36 @@ before(async () => {
     '-vn', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', audioFile,
   ]);
 
-  // httpReader rejects files under 16 MiB; ffmpeg ignores trailing MP4 padding.
+  // A valid attachment makes the AAC-in-MKV origin large enough for httpReader.
   const pad = Buffer.alloc(17 * 1024 * 1024);
+  const paddingFile = join(root, 'padding.bin');
+  const audioMkv = join(root, 'audio.mkv');
+  writeFileSync(paddingFile, pad);
+  execFileSync('ffmpeg', [
+    '-y', '-hide_banner', '-loglevel', 'error', '-i', audioFile,
+    '-attach', paddingFile, '-metadata:s:t:0', 'mimetype=application/octet-stream',
+    '-c', 'copy', audioMkv,
+  ]);
+
   const bodies: Record<string, Buffer> = {
     '/video.mp4': Buffer.concat([readFileSync(videoFile), pad]),
     '/audio.mp4': Buffer.concat([readFileSync(audioFile), pad]),
+    '/audio.mkv': readFileSync(audioMkv),
   };
+  for (const [kind, input] of [['video', videoFile], ['audio', audioFile]]) {
+    const directory = join(root, `${kind}-hls`);
+    mkdirSync(directory);
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error', '-i', input,
+      ...(kind === 'video' ? ['-c:v', 'libx264', '-g', '30'] : ['-c:a', 'ac3']),
+      '-hls_time', '1', '-hls_playlist_type', 'vod', join(directory, 'index.m3u8'),
+    ]);
+    for (const name of readdirSync(directory)) {
+      bodies[`/hls/${kind}/${name}`] = readFileSync(join(directory, name));
+    }
+  }
   sourceServer = createServer((req, res) => {
+    sourceRequests.push({ path: req.url ?? '', headers: req.headers });
     const body = bodies[req.url ?? ''];
     if (!body) {
       res.writeHead(404).end();
@@ -97,11 +149,16 @@ before(async () => {
   appServer = createServer(app);
   await listen(appServer);
   const appPort = (appServer.address() as AddressInfo).port;
-  const sessionId = muxRegistry.create(
-    `http://127.0.0.1:${sourcePort}/video.mp4`,
-    `http://127.0.0.1:${sourcePort}/audio.mp4`
-  );
-  muxUrl = `http://127.0.0.1:${appPort}/mux/${sessionId}`;
+  createRouteSession = (videoPath, audioPath, videoHeaders, audioHeaders) => {
+    const sessionId = muxRegistry.create(
+      `http://127.0.0.1:${sourcePort}${videoPath}`,
+      `http://127.0.0.1:${sourcePort}${audioPath}`,
+      videoHeaders,
+      audioHeaders
+    );
+    return `http://127.0.0.1:${appPort}/mux/${sessionId}`;
+  };
+  muxUrl = createRouteSession('/video.mp4', '/audio.mp4');
 });
 
 after(async () => {
@@ -144,6 +201,70 @@ it('serves exact initial and middle byte ranges and the unchanged full stream', 
     await delay(10);
   }
   assert.deepEqual(spools(), []);
+});
+
+it('plays HLS video with a local MKV/AAC audio input through the route', { timeout: 60_000 }, async () => {
+  const firstRequest = sourceRequests.length;
+  const url = createRouteSession(
+    '/hls/video/index.m3u8',
+    '/audio.mkv',
+    { 'x-video-session': 'video-token' },
+    { 'x-audio-session': 'audio-token' }
+  );
+  const probe = await fetchAndProbe('hls-video-route.mkv', url);
+  assert.deepEqual(probe.streams.map((s) => s.codec_type).sort(), ['audio', 'video']);
+  assert.equal(probe.streams.find((s) => s.codec_type === 'audio')?.codec_name, 'aac');
+
+  const requests = sourceRequests.slice(firstRequest);
+  const hlsRequests = requests.filter((r) => r.path.startsWith('/hls/video/'));
+  assert.ok(
+    hlsRequests.some(
+      (r) =>
+        r.path === '/hls/video/index.m3u8' &&
+        (r.headers.range === undefined || r.headers.range === 'bytes=0-')
+    ),
+    `ffmpeg should fetch the .m3u8 URL directly: ${JSON.stringify(
+      hlsRequests.map((r) => ({ path: r.path, range: r.headers.range }))
+    )}`
+  );
+  assert.ok(hlsRequests.every((r) => r.headers['x-video-session'] === 'video-token'));
+  assert.ok(
+    requests.some(
+      (r) => r.path === '/audio.mkv' && r.headers['x-audio-session'] === 'audio-token'
+    ),
+    'the file input should keep using its session headers'
+  );
+});
+
+it('plays file video with direct HLS audio through the route', { timeout: 60_000 }, async () => {
+  const firstRequest = sourceRequests.length;
+  const url = createRouteSession(
+    '/video.mp4',
+    '/hls/audio/index.m3u8',
+    { 'x-video-session': 'video-token' },
+    { 'x-audio-session': 'audio-token' }
+  );
+  const probe = await fetchAndProbe('hls-audio-route.mkv', url);
+  assert.deepEqual(probe.streams.map((s) => s.codec_type).sort(), ['audio', 'video']);
+  assert.equal(probe.streams.find((s) => s.codec_type === 'audio')?.codec_name, 'ac3');
+
+  const requests = sourceRequests.slice(firstRequest);
+  const hlsRequests = requests.filter((r) => r.path.startsWith('/hls/audio/'));
+  assert.ok(
+    hlsRequests.some(
+      (r) =>
+        r.path === '/hls/audio/index.m3u8' &&
+        (r.headers.range === undefined || r.headers.range === 'bytes=0-')
+    ),
+    'ffmpeg should fetch the .m3u8 URL directly'
+  );
+  assert.ok(hlsRequests.every((r) => r.headers['x-audio-session'] === 'audio-token'));
+  assert.ok(
+    requests.some(
+      (r) => r.path === '/video.mp4' && r.headers['x-video-session'] === 'video-token'
+    ),
+    'the file input should keep using its session headers'
+  );
 });
 
 it('returns 410 with a refresh instruction when a signed origin dies before playback', async () => {

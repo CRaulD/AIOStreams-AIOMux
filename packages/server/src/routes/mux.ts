@@ -3,8 +3,7 @@ import {
   createLogger,
   muxRegistry,
   spawnFfmpegMux,
-  httpReader,
-  httpSequentialReader,
+  openProbedInput,
   withLoopbackUrl,
 } from '@aiostreams/core';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -35,22 +34,14 @@ async function openMuxInput(
   signal: AbortSignal,
   headers: Record<string, string> = {}
 ) {
-  try {
-    return {
-      file: await httpReader(url, signal, headers, { readCap: Infinity }),
-      sequential: false,
-    };
-  } catch (err) {
-    if (!String(err).includes('no ranged reads')) throw err;
+  const input = await openProbedInput(url, signal, headers, Infinity);
+  if (input.sequential) {
     logger.warn(
       { url: masked(url) },
       'ranged reads unavailable; using sequential input (MP4 with moov at the end may fail or take longer)'
     );
-    return {
-      file: await httpSequentialReader(url, signal, headers),
-      sequential: true,
-    };
   }
+  return input;
 }
 
 type MuxSession = NonNullable<ReturnType<typeof muxRegistry.get>>;
@@ -99,9 +90,9 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
     return;
   }
 
-  // ffmpeg can't fetch signed addon URLs itself (403), so this server reads
-  // them via httpReader (instance proxy/host rules) and re-serves the bytes
-  // to ffmpeg on a loopback URL.
+  // For file inputs, ffmpeg can't fetch signed addon URLs itself (403), so
+  // this server reads them via httpReader (instance proxy/host rules) and
+  // re-serves the bytes on a loopback URL. HLS uses its playlist directly.
   const abort = new AbortController();
   res.on('close', () => abort.abort());
 

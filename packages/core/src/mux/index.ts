@@ -135,13 +135,17 @@ function compareScores(a: number[], b: number[]): number {
 
 const probeResolutionCache = new Map<string, number | null>();
 
-async function openProbedInput(
+export async function openProbedInput(
   url: string,
   signal: AbortSignal,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  readCap?: number
 ) {
   try {
-    return { file: await httpReader(url, signal, headers), sequential: false };
+    return {
+      file: await httpReader(url, signal, headers, { readCap }),
+      sequential: false,
+    };
   } catch (err) {
     if (!String(err).includes('no ranged reads')) throw err;
     return {
