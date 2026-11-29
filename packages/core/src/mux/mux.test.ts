@@ -1,7 +1,11 @@
 import { describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createServer } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -672,6 +676,44 @@ describe('selectMuxPairAsync', () => {
     const a = makeStream({ url: 'http://127.0.0.1:1/a.mkv' });
     const b = makeStream({ url: 'http://127.0.0.1:1/b.mkv' });
     assert.equal(await selectMuxPairAsync([a, b]), null);
+  });
+
+  it('confirms video when the origin answers ranged reads slowly (Fase 32)', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+
+    // The live origin answered ranged reads in 6-22s, which the old code spent
+    // out of ffprobe's own timeout: replaying it with the shared timer first
+    // showed the default rejected.
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(
+      new Map([
+        ['/video.mp4', media.video],
+        ['/audio.mp4', media.audio],
+      ])
+    );
+    const respond = server.listeners('request')[0] as (
+      req: IncomingMessage,
+      res: ServerResponse
+    ) => void;
+    server.removeAllListeners('request');
+    server.on('request', (req, res) => {
+      setTimeout(() => respond(req, res), 100);
+    });
+    try {
+      const video = selectionProbeStream(`${base}/video.mp4`, '2160p');
+      const audio = selectionProbeStream(`${base}/audio.mp4`, undefined, true);
+      const pair = await selectMuxPairAsync([video, audio]);
+      assert.equal(pair?.video, video);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

@@ -54,6 +54,23 @@ export function StreamMergeCard() {
           }}
         />
       )}
+      {userData.streamMerge?.enabled && (
+        <Switch
+          label="Pin merged streams to the top"
+          help="Lists the merged stream above the others, ahead of your sort criteria."
+          side="right"
+          value={userData.streamMerge?.pinToTop ?? false}
+          onValueChange={(value) => {
+            setUserData((prev) => ({
+              ...prev,
+              streamMerge: {
+                ...prev.streamMerge,
+                pinToTop: value,
+              },
+            }));
+          }}
+        />
+      )}
     </SettingsCard>
   );
 }

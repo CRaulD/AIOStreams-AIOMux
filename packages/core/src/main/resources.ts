@@ -384,7 +384,8 @@ export async function processStreams(
         explicitLanguage,
         explicitLanguage !== undefined
           ? undefined
-          : [...new Set([...preferredLanguages, 'Portuguese' as const])]
+          : [...new Set([...preferredLanguages, 'Portuguese' as const])],
+        ctx.userData.streamMerge.pinToTop === true
       );
     } catch (error) {
       logger.error(

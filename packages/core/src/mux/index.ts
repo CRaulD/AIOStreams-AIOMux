@@ -19,6 +19,8 @@ const logger = createLogger('mux');
 
 const MUX_TTL_MS = 10 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 8_000;
+/** Opening only learns size/range; it must not eat the probe's budget. */
+const OPEN_TIMEOUT_MS = 60_000;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
 
@@ -176,13 +178,13 @@ async function probeRealResolution(
   const cached = probeResolutionCache.get(url);
   if (cached !== undefined && cached > 0) return cached;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-  const input = await openProbedInput(url, controller.signal, headers).catch(
-    (error) => {
-      clearTimeout(timeout);
-      throw error;
-    }
+  // A cold CDN spent the old shared 8s opening the file, so ffprobe started
+  // already aborted; only the probe is on that clock now.
+  const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
+  const input = await openProbedInput(url, controller.signal, headers).finally(
+    () => clearTimeout(openTimeout)
   );
+  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   let result: number | null = null;
   try {
     result = await withLoopbackUrl(
@@ -356,13 +358,13 @@ async function probeAudioTrackIndex(
   const cached = probeAudioTrackCache.get(cacheKey);
   if (cached !== undefined) return cached;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-  const input = await openProbedInput(url, controller.signal, headers).catch(
-    (error) => {
-      clearTimeout(timeout);
+  const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
+  const input = await openProbedInput(url, controller.signal, headers)
+    .catch((error) => {
       throw new AudioTrackProbeError(error);
-    }
-  );
+    })
+    .finally(() => clearTimeout(openTimeout));
+  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   try {
     return await withLoopbackUrl(
       input.file,

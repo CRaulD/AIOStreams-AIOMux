@@ -379,4 +379,114 @@ describe('Stream Merge pipeline', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('pins the merge to the top only when streamMerge.pinToTop is set (Fase 32)', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    setServerGate(t, true);
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+
+    const dir = mkdtempSync(join(tmpdir(), 'stream-merge-pin-'));
+    const videoFile = join(dir, 'video.mp4');
+    const audioFile = join(dir, 'audio.mp4');
+    execFileSync('ffmpeg', [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc=duration=15:size=320x240:rate=10',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      videoFile,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=duration=15',
+      '-c:a',
+      'mp3',
+      '-metadata:s:a:0',
+      'language=por',
+      audioFile,
+    ]);
+
+    const pad = Buffer.alloc(17 * 1024 * 1024);
+    const bodies = new Map([
+      ['/video.mp4', Buffer.concat([readFileSync(videoFile), pad])],
+      ['/audio.mp4', Buffer.concat([readFileSync(audioFile), pad])],
+    ]);
+    const server = createServer((req, res) => {
+      const body = bodies.get(req.url ?? '');
+      if (!body) {
+        res.writeHead(404).end();
+        return;
+      }
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (!match) {
+        res.writeHead(200, { 'content-length': body.length }).end(body);
+        return;
+      }
+      const start = match[1]
+        ? Number(match[1])
+        : body.length - Number(match[2]);
+      const end = match[2]
+        ? Math.min(body.length, Number(match[2]) + 1)
+        : body.length;
+      res
+        .writeHead(206, {
+          'content-length': end - start,
+          'content-range': `bytes ${start}-${end - 1}/${body.length}`,
+        })
+        .end(body.subarray(start, end));
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve)
+    );
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const video = makeStream({ url: `http://127.0.0.1:${port}/video.mp4` });
+      const audio = port1Audio('Portuguese', 'por');
+      audio.url = `http://127.0.0.1:${port}/audio.mp4`;
+      audio.size = 18_000;
+
+      const off = await runPipeline([video, audio], { enabled: true });
+      const offMerged = off.sortedStreams.find(
+        (stream) => stream.addon.name === 'Stream Merge'
+      );
+      assert.ok(offMerged, 'a merge was inserted');
+      assert.equal(offMerged.addon.pinPosition, undefined);
+
+      const on = await runPipeline(
+        [video, audio],
+        { enabled: true, pinToTop: true },
+        {}
+      );
+      const onMerged = on.sortedStreams.find(
+        (stream) => stream.addon.name === 'Stream Merge'
+      );
+      assert.ok(onMerged, 'a merge was inserted');
+      assert.equal(onMerged.addon.pinPosition, 'top');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

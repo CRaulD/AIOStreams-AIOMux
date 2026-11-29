@@ -83,7 +83,8 @@ export async function injectStreamMergeStreams(
   streams: ParsedStream[],
   baseUrl: string,
   language?: StreamMergeLanguage,
-  languages?: string[]
+  languages?: string[],
+  pinToTop = false
 ): Promise<ParsedStream[]> {
   const preferred = language
     ? [language]
@@ -132,7 +133,9 @@ export async function injectStreamMergeStreams(
         ...new Set([...(pair.video.parsedFile?.languages ?? []), label]),
       ],
     },
-    addon: STREAM_MERGE_ADDON,
+    addon: pinToTop
+      ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
+      : STREAM_MERGE_ADDON,
     originalName: 'Stream Merge',
     originalDescription: `Video [${describeOrigin(pair.video)}] + Audio ${label} [${describeOrigin(pair.audio)}]`,
     // The session owns source headers/playback; do not leak donor alternatives.

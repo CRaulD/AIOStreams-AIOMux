@@ -783,6 +783,7 @@ export const UserDataSchema = z.object({
     .object({
       enabled: z.boolean().default(false),
       language: Languages.optional(),
+      pinToTop: z.boolean().default(false),
     })
     .optional(),
   excludedSubtitles: z.array(Languages).optional(),

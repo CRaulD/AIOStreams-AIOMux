@@ -272,11 +272,23 @@ export async function probeMediaInfo(
         ]
       : []),
   ];
-  const output = await run(
-    path,
-    ['-show_format', '-show_streams', '-show_chapters', ...inputArgs, url],
-    signal
-  );
+  let output: FfprobeOutput;
+  try {
+    output = await run(
+      path,
+      ['-show_format', '-show_streams', '-show_chapters', ...inputArgs, url],
+      signal
+    );
+  } catch (err) {
+    // Chapters never decide the tracks; a chapter/seek read the origin drops
+    // must not turn a file with real video into a failed probe.
+    if (err instanceof FfprobeMissingError || signal?.aborted) throw err;
+    output = await run(
+      path,
+      ['-show_format', '-show_streams', ...inputArgs, url],
+      signal
+    );
+  }
   const streams = output.streams ?? [];
   const frames = streams.some((s) => s.codec_type === 'video')
     ? await probeFrames(path, url, signal, inputArgs).catch((err) => {
