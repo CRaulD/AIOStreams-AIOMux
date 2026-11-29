@@ -62,6 +62,9 @@ async function withFfmpegMux(
       await consume(spawnFfmpegMux(videoLoop, null));
       return;
     }
+    if (session.audioTrackIndex === null) {
+      throw new Error('Mux session has no confirmed audio track');
+    }
     const audio = await openMuxInput(
       session.audioUrl,
       signal,

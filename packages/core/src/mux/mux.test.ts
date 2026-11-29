@@ -223,7 +223,96 @@ describe('selectMuxPair', () => {
 });
 
 describe('selectMuxPairAsync', () => {
-  it('falls back to filename resolution when parsedFile.resolution is empty and probe fails', async () => {
+  it('probes audio candidates in the global ranking, crossing sources, and confirms the language by ffprobe', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(new Map([
+      ['/video.mp4', media.video],
+      ['/audio-pt.mp4', media.audio],
+    ]));
+    try {
+      const deadAudio = selectionProbeStream(`${base}/dead-audio.mkv`, '2160p', true);
+      const video = selectionProbeStream(`${base}/video.mp4`, '1080p');
+      const ptAudio = selectionProbeStream(`${base}/audio-pt.mp4`, '576p', true);
+      deadAudio.addon.name = 'Source A';
+      video.addon.name = 'Source A';
+      ptAudio.addon.name = 'Source B';
+      // Global ranking: dead audio outranks the live files; ffprobe must
+      // reject it for both roles and the selector must move down the list.
+      const pair = await selectMuxPairAsync([deadAudio, video, ptAudio]);
+      assert.ok(pair);
+      assert.equal(pair.video, video);
+      assert.equal(pair.audio, ptAudio);
+      assert.equal(pair.audioTrackIndex, 0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('returns null instead of mapping 1:a:0 when no audio language is confirmed', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(new Map([
+      ['/video.mp4', media.video],
+      ['/audio-eng.mp4', media.audio],
+    ]));
+    try {
+      const video = selectionProbeStream(`${base}/video.mp4`, '1080p');
+      const engAudio = selectionProbeStream(`${base}/audio-eng.mp4`, '720p', true);
+      const pair = await selectMuxPairAsync([video, engAudio], {
+        language: 'Spanish',
+      });
+      assert.equal(pair, null);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('reprobes an audio candidate after a failure instead of caching it', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+    const media = getSelectionProbeMedia();
+    const bodies = new Map([
+      ['/video.mp4', media.video],
+      ['/audio.mp4', Buffer.alloc(17 * 1024 * 1024)],
+    ]);
+    const { server, base } = await startSelectionProbeServer(bodies);
+    try {
+      const video = selectionProbeStream(`${base}/video.mp4`, '1080p');
+      const audio = selectionProbeStream(`${base}/audio.mp4`, undefined, true);
+      assert.equal(await selectMuxPairAsync([video, audio]), null);
+
+      bodies.set('/audio.mp4', media.audio);
+      const pair = await selectMuxPairAsync([video, audio]);
+      assert.ok(pair);
+      assert.equal(pair.audioTrackIndex, 0);
+      assert.equal(pair.audioLanguage, 'Portuguese');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects candidates when ffprobe fails instead of trusting the filename', async () => {
     mock.method(SettingsRepository, 'getAll', async () => []);
     mock.method(SettingsRepository, 'getVersion', async () => 0);
     await settingsStore.initialise();
@@ -269,9 +358,7 @@ describe('selectMuxPairAsync', () => {
     });
     try {
       const pair = await selectMuxPairAsync([video1080, audioPt, video4k]);
-      assert.ok(pair);
-      assert.equal(pair.video.url, `${base}/4k.mkv`);
-      assert.equal(pair.audio.url, `${base}/pt.mkv`);
+      assert.equal(pair, null);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -440,56 +527,34 @@ describe('selectMuxPairAsync', () => {
     }
   });
 
-  it('skips dead video and audio origins before creating a pair', async () => {
-    mock.method(SettingsRepository, 'getAll', async () => []);
-    mock.method(SettingsRepository, 'getVersion', async () => 0);
-    await settingsStore.initialise();
-    const size = 17 * 1024 * 1024;
-    const sources: Record<string, number> = {
-      '/dead-video.mkv': 404,
-      '/video.mkv': 206,
-      '/dead-audio.mkv': 404,
-      '/audio.mkv': 206,
-    };
-    const server = createServer((req, res) => {
-      const status = sources[req.url ?? ''] ?? 404;
-      if (status !== 206) {
-        res.writeHead(status).end();
-        return;
-      }
-      const match = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
-      if (!match) {
-        res.writeHead(400).end();
-        return;
-      }
-      const start = Number(match[1]);
-      res.writeHead(206, {
-        'content-length': '1',
-        'content-range': `bytes ${start}-${start}/${size}`,
-        'accept-ranges': 'bytes',
-      }).end(Buffer.alloc(1));
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const { port } = server.address() as AddressInfo;
-    const base = `http://127.0.0.1:${port}`;
-    const media = {
+  it('skips dead video and audio origins before creating a pair', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(new Map([
+      ['/video.mp4', media.video],
+      ['/audio.mp4', media.audio],
+    ]));
+    const parsed = {
       audioChannels: ['5.1'], visualTags: [], audioTags: [],
     };
     const deadVideo = makeStream({
       url: `${base}/dead-video.mkv`, filename: 'Movie.2160p.Remux.mkv',
-      parsedFile: { ...media, languages: ['English'], resolution: '2160p', quality: 'Remux' },
+      parsedFile: { ...parsed, languages: ['English'], resolution: '2160p', quality: 'Remux' },
     });
     const video = makeStream({
-      url: `${base}/video.mkv`, filename: 'Movie.1080p.WEB-DL.mkv',
-      parsedFile: { ...media, languages: ['English'], resolution: '1080p', quality: 'WEB-DL' },
+      url: `${base}/video.mp4`, filename: 'Movie.1080p.WEB-DL.mkv',
+      parsedFile: { ...parsed, languages: ['English'], resolution: '1080p', quality: 'WEB-DL' },
     });
     const deadAudio = makeStream({
       url: `${base}/dead-audio.mkv`, filename: 'Movie.PT-BR.7.1.mkv',
-      parsedFile: { ...media, audioChannels: ['7.1'], languages: ['Portuguese'] },
+      parsedFile: { ...parsed, audioChannels: ['7.1'], languages: ['Portuguese'] },
     });
     const audio = makeStream({
-      url: `${base}/audio.mkv`, filename: 'Movie.PT-BR.2.0.mkv',
-      parsedFile: { ...media, audioChannels: ['2.0'], languages: ['Portuguese'] },
+      url: `${base}/audio.mp4`, filename: 'Movie.PT-BR.2.0.mkv',
+      parsedFile: { ...parsed, audioChannels: ['2.0'], languages: ['Portuguese'] },
     });
     try {
       const pair = await selectMuxPairAsync([deadVideo, video, deadAudio, audio]);
@@ -518,9 +583,7 @@ describe('selectMuxPairAsync', () => {
       );
       const video = selectionProbeStream(`${base}/video.mp4`, '720p');
       const audio = selectionProbeStream(`${base}/audio.mp4`, undefined, true);
-      const pair = await selectMuxPairAsync([...dead, video, audio], {
-        requireLanguageTrack: true,
-      });
+      const pair = await selectMuxPairAsync([...dead, video, audio]);
       assert.ok(pair);
       assert.equal(pair.video, video);
       assert.equal(pair.audio, audio);
@@ -547,9 +610,7 @@ describe('selectMuxPairAsync', () => {
         selectionProbeStream(`${base}/dead-audio-${index}.mkv`, undefined, true)
       );
       const audio = selectionProbeStream(`${base}/audio.mp4`, undefined, true);
-      const pair = await selectMuxPairAsync([video, ...dead, audio], {
-        requireLanguageTrack: true,
-      });
+      const pair = await selectMuxPairAsync([video, ...dead, audio]);
       assert.ok(pair);
       assert.equal(pair.video, video);
       assert.equal(pair.audio, audio);
@@ -576,9 +637,7 @@ describe('selectMuxPairAsync', () => {
       );
       const audioOnly = selectionProbeStream(`${base}/audio-only.mp4`, '720p', true);
       const video = selectionProbeStream(`${base}/video.mp4`, '480p');
-      const pair = await selectMuxPairAsync([...dead, audioOnly, video], {
-        requireLanguageTrack: true,
-      });
+      const pair = await selectMuxPairAsync([...dead, audioOnly, video]);
       assert.ok(pair);
       assert.equal(pair.video, video);
       assert.equal(pair.audio, audioOnly);
@@ -650,6 +709,13 @@ function hasBinary(name: string): boolean {
 }
 
 describe('spawnFfmpegMux (integration)', () => {
+  it('refuses to guess an audio map without a confirmed index', () => {
+    assert.throws(
+      () => spawnFfmpegMux('video.mkv', 'audio.mkv'),
+      /audio track index not confirmed/
+    );
+  });
+
   it('muxes video from A with PT audio from B', async (t) => {
     if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
       t.skip('ffmpeg/ffprobe not available');
@@ -676,7 +742,7 @@ describe('spawnFfmpegMux (integration)', () => {
       fileB,
     ]);
 
-    const ff = spawnFfmpegMux(fileA, fileB);
+    const ff = spawnFfmpegMux(fileA, fileB, undefined, undefined, 0);
     const chunks: Buffer[] = [];
     for await (const chunk of ff.stdout!) chunks.push(chunk as Buffer);
     const exitCode = await new Promise<number | null>((resolve) =>
@@ -731,7 +797,7 @@ describe('spawnFfmpegMux (integration)', () => {
       '-c:a', 'eac3', '-metadata:s:a:0', 'language=por', fileB,
     ]);
 
-    const ff = spawnFfmpegMux(fileA, fileB);
+    const ff = spawnFfmpegMux(fileA, fileB, undefined, undefined, 0);
     let stderr = '';
     ff.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
     const chunks: Buffer[] = [];
@@ -837,7 +903,7 @@ describe('spawnFfmpegMux (integration)', () => {
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const audioUrl = `${base}/b.mp4`;
     try {
-      const pair = await selectMuxPairAsync([
+      const streams = [
         makeStream({ url: `${base}/a.mp4`, filename: 'Movie.1080p.mkv' }),
         makeStream({
           url: audioUrl,
@@ -849,9 +915,18 @@ describe('spawnFfmpegMux (integration)', () => {
             languages: ['Portuguese'],
           },
         }),
-      ]);
+      ];
+      const pair = await selectMuxPairAsync(streams);
       assert.ok(pair);
       assert.equal(pair.audioTrackIndex, 1);
+      assert.equal(pair.audioLanguage, 'Portuguese');
+
+      const englishPreferred = await selectMuxPairAsync(streams, {
+        languages: ['English', 'Portuguese'],
+      });
+      assert.ok(englishPreferred);
+      assert.equal(englishPreferred.audioTrackIndex, 0);
+      assert.equal(englishPreferred.audioLanguage, 'English');
 
       const ff = spawnFfmpegMux(
         fileA,
@@ -961,7 +1036,7 @@ describe('httpReader + withLoopbackUrl mux input (integration)', () => {
       const chunks: Buffer[] = [];
       await withLoopbackUrl(video, (videoLoop) =>
         withLoopbackUrl(audio, async (audioLoop) => {
-          const ff = spawnFfmpegMux(videoLoop, audioLoop);
+          const ff = spawnFfmpegMux(videoLoop, audioLoop, undefined, undefined, 0);
           const done = new Promise<number | null>((resolve) =>
             ff.on('close', resolve)
           );
@@ -1049,7 +1124,7 @@ describe('httpReader + withLoopbackUrl mux input (integration)', () => {
       let stderr = '';
       await withLoopbackUrl(video, async (videoLoop) => {
         await withLoopbackUrl(audio, async (audioLoop) => {
-          const ff = spawnFfmpegMux(videoLoop, audioLoop);
+          const ff = spawnFfmpegMux(videoLoop, audioLoop, undefined, undefined, 0);
           ff.stderr?.on('data', (chunk: Buffer) => {
             stderr += chunk.toString();
           });

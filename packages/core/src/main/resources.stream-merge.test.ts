@@ -296,6 +296,17 @@ describe('Stream Merge pipeline', () => {
       });
       assert.equal(mismatched.sortedStreams.length, 2);
 
+      const fallback = await runPipeline(
+        [video, audio],
+        { enabled: true },
+        { userData: { preferredLanguages: ['Spanish'] } }
+      );
+      const fallbackMerged = fallback.sortedStreams.find(
+        (stream) => stream.addon.name === 'Stream Merge'
+      );
+      assert.ok(fallbackMerged);
+      assert.match(fallbackMerged.originalDescription!, /Audio Portuguese/);
+
       audio.parsedFile!.languages = ['Portuguese'];
       audio.parsedFile!.audioTracks = [{ lang: 'por', channels: '2.0' }];
       const { result, sortedStreams } = await runPipeline(

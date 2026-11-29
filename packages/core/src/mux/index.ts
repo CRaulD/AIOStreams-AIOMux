@@ -22,6 +22,15 @@ const PROBE_TIMEOUT_MS = 8_000;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
 
+class AudioTrackProbeError extends Error {
+  readonly reason = 'probe_failed' as const;
+
+  constructor(readonly cause?: unknown) {
+    super('Audio track probe failed');
+    this.name = 'AudioTrackProbeError';
+  }
+}
+
 const QUALITY_ORDER = [
   'Remux',
   'BluRay',
@@ -133,7 +142,7 @@ function compareScores(a: number[], b: number[]): number {
   return 0;
 }
 
-const probeResolutionCache = new Map<string, number | null>();
+const probeResolutionCache = new Map<string, number>();
 
 export async function openProbedInput(
   url: string,
@@ -156,15 +165,16 @@ export async function openProbedInput(
 }
 
 /**
- * Real vertical resolution via a partial ffprobe over Range requests. Origins
- * are opened before consulting the cache; only ffprobe failures fall back to
- * filename/size, while dead origins reject the candidate.
+ * Real vertical resolution via a partial ffprobe over Range requests. Only a
+ * positive probed height confirms a video; failures are never cached.
  */
 async function probeRealResolution(
   stream: ParsedStream
 ): Promise<number | null> {
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
+  const cached = probeResolutionCache.get(url);
+  if (cached !== undefined && cached > 0) return cached;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   const input = await openProbedInput(url, controller.signal, headers).catch(
@@ -173,11 +183,6 @@ async function probeRealResolution(
       throw error;
     }
   );
-  const cached = probeResolutionCache.get(url);
-  if (cached !== undefined) {
-    clearTimeout(timeout);
-    return cached;
-  }
   let result: number | null = null;
   try {
     result = await withLoopbackUrl(
@@ -207,22 +212,28 @@ async function probeRealResolution(
     });
   } catch (error) {
     logger.debug(
-      { url: makeUrlLogSafe(url), error: String(error) },
-      'selectMuxPair: probe failed, falling back to filename/size'
+      { url: makeUrlLogSafe(url), reason: 'probe_failed' },
+      'selectMuxPair: video probe failed, candidate rejected'
     );
-    result = null;
+    throw error;
   } finally {
     clearTimeout(timeout);
   }
-  probeResolutionCache.set(url, result);
+  // Cache only confirmed resolutions; failures must be re-probed next time.
+  if (result !== null && result > 0) probeResolutionCache.set(url, result);
   return result;
 }
 
 async function selectVideoWithProbe(
   ranked: ParsedStream[]
-): Promise<{ video: ParsedStream | undefined; attempted: number }> {
+): Promise<{
+  video: ParsedStream | undefined;
+  attempted: number;
+  failures: CandidateFailure[];
+}> {
   const pool = ranked.filter((s) => !!s.url).slice(0, MAX_PROBE_CANDIDATES);
   let attempted = 0;
+  const failures: CandidateFailure[] = [];
   for (let offset = 0; offset < pool.length; offset += PROBE_CANDIDATES) {
     const batch = pool.slice(offset, offset + PROBE_CANDIDATES);
     attempted += batch.length;
@@ -233,19 +244,38 @@ async function selectVideoWithProbe(
       const settled = probed[i];
       const real =
         settled.status === 'fulfilled' ? settled.value.real : null;
+      const reason =
+        real !== null && real > 0
+          ? null
+          : settled.status === 'rejected' || real === null
+            ? 'probe_failed'
+            : 'no_video_track';
+      if (reason) {
+        failures.push({
+          filename: s.filename,
+          url: makeUrlLogSafe(s.url!),
+          reason,
+        });
+      }
       logger.debug(
         {
           filename: s.filename,
+          url: makeUrlLogSafe(s.url!),
           namedResolution: namedResolution(s),
           probedResolution: real,
           size: s.size,
+          reason,
         },
-        'selectMuxPair: candidate'
+        reason
+          ? 'selectMuxPair: video candidate rejected'
+          : 'selectMuxPair: video candidate confirmed'
       );
+      // Only a confirmed ffprobe resolution accepts the candidate; the
+      // filename is never proof of a playable video track.
       return {
         stream: s,
-        real: real ?? namedResolution(s),
-        hasVideo: settled.status === 'fulfilled' && real !== 0,
+        real: real ?? 0,
+        hasVideo: reason === null,
       };
     }).filter((candidate) => candidate.hasVideo);
     candidates.sort((a, b) => {
@@ -258,66 +288,83 @@ async function selectVideoWithProbe(
     const winner = candidates[0]?.stream;
     if (winner) {
       logger.debug(
-        { filename: winner.filename, url: winner.url, probedResolution: candidates[0].real },
+        {
+          filename: winner.filename,
+          url: makeUrlLogSafe(winner.url!),
+          probedResolution: candidates[0].real,
+        },
         'selectMuxPair: video winner after probe'
       );
-      return { video: winner, attempted };
+      return { video: winner, attempted, failures };
     }
   }
-  return { video: undefined, attempted };
+  return { video: undefined, attempted, failures };
 }
 
 interface AudioTrackProbe {
   index: number | null;
+  language: string | null;
   languages: string[];
   hasAudio: boolean;
 }
 
-const probeAudioTrackCache = new Map<string, AudioTrackProbe | null>();
+const probeAudioTrackCache = new Map<string, AudioTrackProbe>();
 
 function isPortugueseLanguage(lang: string | undefined): boolean {
   const l = (lang ?? '').toLowerCase();
   return l === 'por' || l === 'pt' || l === 'pt-br';
 }
 
-function isTargetLanguage(
-  lang: string | undefined,
-  targetLanguage: string
-): boolean {
-  if (targetLanguage === 'Portuguese') return isPortugueseLanguage(lang);
-  return normaliseLanguage(lang ?? '') === normaliseLanguage(targetLanguage);
+function languageMatches(lang: string | undefined, language: string): boolean {
+  if (language === 'Portuguese' && isPortugueseLanguage(lang)) return true;
+  const trackLanguage = normaliseLanguage(lang ?? '');
+  const preferredLanguage = normaliseLanguage(language);
+  return (
+    trackLanguage === preferredLanguage ||
+    (preferredLanguage === 'Portuguese' &&
+      trackLanguage === 'Portuguese (Brazil)')
+  );
+}
+
+function preferredLanguagesOf(
+  languages: string[] | undefined,
+  language: string | undefined
+): string[] {
+  if (language) return [language];
+  const list = (languages ?? []).filter(Boolean);
+  return list.length > 0 ? list : ['Portuguese'];
 }
 
 /**
  * Probes the audio file and returns the relative index (among the audio
- * tracks, as used by `-map 1:a:N`) of the first target-language audio track. The audio "file" is often a whole
- * release (video + several audio tracks), and `-map 1:a:0` would grab the
- * first one, which may be another language. Returns null on probe failure
- * (baseline MUX falls back to `-map 1:a:0`). Cached per URL and language.
+ * tracks, as used by `-map 1:a:N`) of the first audio track whose language
+ * matches one of the preferred languages (in order). The audio "file" is
+ * often a whole release (video + several audio tracks), and `-map 1:a:0`
+ * would grab the first one, which may be another language. Throws on probe
+ * failure; returns a probe with hasAudio=false/index=null when the file has
+ * no matching track. Only successful probes are cached, per URL + languages.
  */
 async function probeAudioTrackIndex(
   stream: ParsedStream,
-  targetLanguage = 'Portuguese'
-): Promise<AudioTrackProbe | null> {
+  languages?: string[],
+  language?: string
+): Promise<AudioTrackProbe> {
+  const preferred = preferredLanguagesOf(languages, language);
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
-  const cacheKey = `${targetLanguage}:${url}`;
+  const cacheKey = JSON.stringify([preferred, url]);
+  const cached = probeAudioTrackCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   const input = await openProbedInput(url, controller.signal, headers).catch(
     (error) => {
       clearTimeout(timeout);
-      throw error;
+      throw new AudioTrackProbeError(error);
     }
   );
-  const cached = probeAudioTrackCache.get(cacheKey);
-  if (cached !== undefined) {
-    clearTimeout(timeout);
-    return cached;
-  }
-  let result: AudioTrackProbe | null = null;
   try {
-    result = await withLoopbackUrl(
+    return await withLoopbackUrl(
       input.file,
       (loopUrl) =>
         probeMediaInfo(
@@ -333,10 +380,14 @@ async function probeAudioTrackIndex(
           t.type === 'audio'
       );
       const languages = audios.map((t) => t.language ?? '');
-      const target = audios.find((t) =>
-        isTargetLanguage(t.language, targetLanguage)
-      );
-      const selectedCodec = (target ?? audios[0])?.codec;
+      const language =
+        preferred.find((lang) =>
+          audios.some((track) => languageMatches(track.language, lang))
+        ) ?? null;
+      const target = language
+        ? audios.find((track) => languageMatches(track.language, language))
+        : undefined;
+      const selectedCodec = target?.codec;
       if (input.file.hlsUrl && selectedCodec) {
         setHlsAudioCodec(input.file.hlsUrl, selectedCodec);
       }
@@ -355,23 +406,23 @@ async function probeAudioTrackIndex(
       );
       // `-map 1:a:N` expects the index among audio tracks, not the absolute
       // ffprobe stream index (which counts video/subtitle streams too).
-      return {
+      const result: AudioTrackProbe = {
         index: target ? audios.findIndex((t) => t === target) : null,
+        language,
         languages,
         hasAudio: audios.length > 0,
       };
+      // Cache only confirmed results; failures are re-probed next time.
+      if (result.hasAudio && result.index !== null) {
+        probeAudioTrackCache.set(cacheKey, result);
+      }
+      return result;
     });
   } catch (error) {
-    logger.warn(
-      { url: makeUrlLogSafe(url), error: String(error) },
-      'selectMuxPair: audio probe failed, falling back to -map 1:a:0'
-    );
-    result = null;
+    throw new AudioTrackProbeError(error);
   } finally {
     clearTimeout(timeout);
   }
-  probeAudioTrackCache.set(cacheKey, result);
-  return result;
 }
 
 function audioCandidates(
@@ -446,20 +497,32 @@ export function selectMuxPair(
   return { video, audio };
 }
 
+interface CandidateFailure {
+  filename: string | undefined;
+  url: string;
+  reason: string;
+}
+
 /**
- * Like {@link selectMuxPair}, but probes the top video candidates with a
- * partial ffprobe (Range requests through the instance proxy) and re-ranks
- * them by real resolution, falling back to filename/size on probe failure.
+ * Like {@link selectMuxPair}, but probes the top candidates (video and audio
+ * share one global score ranking) with ffprobe and only accepts files whose
+ * tracks are actually confirmed: video needs a real probed resolution, audio
+ * needs a probed track in one of the preferred languages.
  */
 export async function selectMuxPairAsync(
   streams: ParsedStream[],
-  options: { language?: string; requireLanguageTrack?: boolean } = {}
+  options: {
+    languages?: string[];
+    language?: string;
+    requireLanguageTrack?: boolean;
+  } = {}
 ): Promise<{
   video: ParsedStream;
   audio: ParsedStream;
-  audioTrackIndex: number | null;
+  audioTrackIndex: number;
+  audioLanguage: string;
 } | null> {
-  const targetLanguage = options.language ?? 'Portuguese';
+  const preferred = preferredLanguagesOf(options.languages, options.language);
   const withUrl = streams.filter((s) => !!s.url);
   const ptStreams = withUrl.filter(isPortuguese);
   logger.debug(
@@ -472,12 +535,15 @@ export async function selectMuxPairAsync(
   );
 
   const videoPool = streams.filter((s) => s.url || s.torrent?.infoHash);
-  if (videoPool.length === 0) {
+  if (withUrl.length === 0) {
     logger.warn(
       {
-        reason: 'no streams with url or torrent',
+        reason: 'no_streams',
+        preferred,
         videoCandidatesAttempted: 0,
         audioCandidatesAttempted: 0,
+        videoFailures: [],
+        audioFailures: [],
       },
       'selectMuxPairAsync: no mux pair'
     );
@@ -487,74 +553,134 @@ export async function selectMuxPairAsync(
   const ranked = [...videoPool].sort((a, b) =>
     compareScores(videoScore(a), videoScore(b))
   );
-  const { video, attempted: videoCandidatesAttempted } =
-    await selectVideoWithProbe(ranked);
+  const {
+    video,
+    attempted: videoCandidatesAttempted,
+    failures: videoFailures,
+  } = await selectVideoWithProbe(ranked);
   if (!video) {
     logger.warn(
       {
-        reason: 'no usable video stream',
+        reason:
+          videoFailures.length > 0 &&
+          videoFailures.every((failure) => failure.reason === 'no_video_track')
+            ? 'no_video_track'
+            : 'all_candidates_failed',
+        preferred,
         videoCandidatesAttempted,
         audioCandidatesAttempted: 0,
+        videoFailures,
+        audioFailures: [],
       },
       'selectMuxPairAsync: no mux pair'
     );
     return null;
   }
 
-  const audioPool = audioCandidates(videoPool, video, targetLanguage)
+  // Audio candidates follow the same global ranking as video: the next best
+  // unselected file comes first regardless of which source the video used.
+  const audioPool = ranked
+    .filter((s) => s !== video && !!s.url)
     .slice(0, MAX_PROBE_CANDIDATES);
   let audioCandidatesAttempted = 0;
-  for (const audio of audioPool) {
-    audioCandidatesAttempted++;
-    let audioTrack: AudioTrackProbe | null;
-    try {
-      audioTrack = await probeAudioTrackIndex(audio, targetLanguage);
-    } catch (error) {
-      logger.warn(
-        { url: makeUrlLogSafe(audio.url!), error: String(error) },
-        'selectMuxPairAsync: audio origin did not open, trying next candidate'
-      );
-      continue;
-    }
-    if (audioTrack?.hasAudio === false) {
-      logger.warn(
-        { url: makeUrlLogSafe(audio.url!) },
-        'audio file has no audio track'
-      );
-      continue;
-    }
-    if (options.requireLanguageTrack && audioTrack?.index == null) {
-      logger.debug(
-        { url: makeUrlLogSafe(audio.url!), targetLanguage },
-        'required audio language was not confirmed, trying next candidate'
-      );
-      continue;
-    }
-    logger.debug(
-      {
-        videoUrl: video.url,
-        videoFilename: video.filename,
-        audioUrl: audio.url,
-        audioFilename: audio.filename,
-        audioTrackIndex: audioTrack?.index ?? null,
-        audioTrackLanguages: audioTrack?.languages ?? [],
-      },
-      targetLanguage === 'Portuguese'
-        ? 'selectMuxPairAsync: mux pair selected: video + PT audio'
-        : 'selectMuxPairAsync: mux pair selected: video + target-language audio'
+  const audioFailures: CandidateFailure[] = [];
+  for (let offset = 0; offset < audioPool.length; offset += PROBE_CANDIDATES) {
+    const batch = audioPool.slice(offset, offset + PROBE_CANDIDATES);
+    audioCandidatesAttempted += batch.length;
+    const probed = await Promise.allSettled(
+      batch.map((audio) => probeAudioTrackIndex(audio, preferred))
     );
-    return {
-      video,
-      audio,
-      audioTrackIndex: audioTrack?.index ?? null,
-    };
+    for (let i = 0; i < batch.length; i++) {
+      const audio = batch[i];
+      const settled = probed[i];
+      if (settled.status === 'rejected') {
+        const reason =
+          settled.reason instanceof AudioTrackProbeError
+            ? settled.reason.reason
+            : 'probe_failed';
+        audioFailures.push({
+          filename: audio.filename,
+          url: makeUrlLogSafe(audio.url!),
+          reason,
+        });
+        logger.warn(
+          { filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason },
+          'selectMuxPairAsync: audio candidate rejected'
+        );
+        continue;
+      }
+      const audioTrack = settled.value;
+      if (!audioTrack.hasAudio) {
+        audioFailures.push({
+          filename: audio.filename,
+          url: makeUrlLogSafe(audio.url!),
+          reason: 'no_audio_track',
+        });
+        logger.warn(
+          {
+            filename: audio.filename,
+            url: makeUrlLogSafe(audio.url!),
+            reason: 'no_audio_track',
+          },
+          'selectMuxPairAsync: audio candidate rejected'
+        );
+        continue;
+      }
+      if (audioTrack.index === null || audioTrack.language === null) {
+        audioFailures.push({
+          filename: audio.filename,
+          url: makeUrlLogSafe(audio.url!),
+          reason: 'no_matching_language',
+        });
+        logger.warn(
+          {
+            filename: audio.filename,
+            url: makeUrlLogSafe(audio.url!),
+            preferred,
+            reason: 'no_matching_language',
+          },
+          'selectMuxPairAsync: audio candidate rejected'
+        );
+        continue;
+      }
+      logger.debug(
+        {
+          videoUrl: makeUrlLogSafe(video.url!),
+          videoFilename: video.filename,
+          audioUrl: makeUrlLogSafe(audio.url!),
+          audioFilename: audio.filename,
+          audioTrackIndex: audioTrack.index,
+          audioLanguage: audioTrack.language,
+          audioTrackLanguages: audioTrack.languages,
+        },
+        'selectMuxPairAsync: mux pair selected: video + confirmed audio track'
+      );
+      return {
+        video,
+        audio,
+        audioTrackIndex: audioTrack.index,
+        audioLanguage: audioTrack.language,
+      };
+    }
   }
+  const reason =
+    audioFailures.length === 0
+      ? 'no_audio_track'
+      : audioFailures.some((failure) => failure.reason === 'probe_failed')
+        ? 'all_candidates_failed'
+        : audioFailures.some(
+              (failure) => failure.reason === 'no_matching_language'
+            )
+          ? 'no_matching_language'
+          : 'no_audio_track';
   logger.warn(
     {
-      reason: 'no usable target-language audio stream',
-      targetLanguage,
+      reason,
+      preferred,
       videoCandidatesAttempted,
       audioCandidatesAttempted,
+      videoFailures,
+      audioFailures,
     },
     'selectMuxPairAsync: no mux pair'
   );
@@ -653,7 +779,12 @@ export function spawnFfmpegMux(
   audioHeaders?: Record<string, string>,
   audioTrackIndex: number | null = null
 ): ChildProcess {
-  const audioMap = audioTrackIndex !== null ? `1:a:${audioTrackIndex}` : '1:a:0';
+  // Never guess an audio map: without an ffprobe-confirmed index the pair is
+  // invalid and ffmpeg would hang on an unconfirmed track.
+  if (audioUrl !== null && audioTrackIndex === null) {
+    throw new Error('mux: audio track index not confirmed by ffprobe');
+  }
+  const audioMap = `1:a:${audioTrackIndex}`;
   const reencodeAac =
     audioUrl !== null && hlsAudioCodec(audioUrl) === 'aac';
   const args =

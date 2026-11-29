@@ -375,21 +375,22 @@ export async function processStreams(
     ctx.userData.streamMerge?.enabled === true &&
     process.env.STREAM_MERGE_ENABLED === '1'
   ) {
-    const language =
-      ctx.userData.streamMerge.language ?? ctx.userData.preferredLanguages?.[0];
-    if (language) {
-      try {
-        processedStreams = await injectStreamMergeStreams(
-          processedStreams,
-          appConfig.bootstrap.baseUrl,
-          language
-        );
-      } catch (error) {
-        logger.error(
-          { err: error instanceof Error ? error.message : String(error) },
-          'Stream Merge injection failed, continuing without merge'
-        );
-      }
+    const explicitLanguage = ctx.userData.streamMerge.language;
+    const preferredLanguages = ctx.userData.preferredLanguages ?? [];
+    try {
+      processedStreams = await injectStreamMergeStreams(
+        processedStreams,
+        appConfig.bootstrap.baseUrl,
+        explicitLanguage,
+        explicitLanguage !== undefined
+          ? undefined
+          : [...new Set([...preferredLanguages, 'Portuguese' as const])]
+      );
+    } catch (error) {
+      logger.error(
+        { err: error instanceof Error ? error.message : String(error) },
+        'Stream Merge injection failed, continuing without merge'
+      );
     }
   }
 

@@ -82,13 +82,18 @@ function describeOrigin(stream: ParsedStream): string {
 export async function injectStreamMergeStreams(
   streams: ParsedStream[],
   baseUrl: string,
-  language: StreamMergeLanguage
+  language?: StreamMergeLanguage,
+  languages?: string[]
 ): Promise<ParsedStream[]> {
+  const preferred = language
+    ? [language]
+    : languages?.filter(Boolean) ?? [];
   const pair = await selectMuxPairAsync(streams, {
     language,
-    requireLanguageTrack: true,
+    languages: preferred.length > 0 ? preferred : undefined,
   });
   if (!pair) return streams;
+  const label = pair.audioLanguage;
 
   const sessionId = muxRegistry.create(
     pair.video.url!,
@@ -101,7 +106,8 @@ export async function injectStreamMergeStreams(
   logger.info(
     {
       sessionId,
-      language,
+      language: label,
+      languages: preferred,
       videoFilename: pair.video.filename,
       audioFilename: pair.audio.filename,
       audioTrackIndex: pair.audioTrackIndex,
@@ -116,19 +122,19 @@ export async function injectStreamMergeStreams(
     type: 'http',
     indexer: 'streammerge',
     url: `${baseUrl}/mux/${sessionId}`,
-    filename: pair.video.filename ?? `Stream Merge ${language}`,
+    filename: pair.video.filename ?? `Stream Merge ${label}`,
     parsedFile: {
       audioChannels: [],
       visualTags: [],
       audioTags: [],
       ...pair.video.parsedFile,
       languages: [
-        ...new Set([...(pair.video.parsedFile?.languages ?? []), language]),
+        ...new Set([...(pair.video.parsedFile?.languages ?? []), label]),
       ],
     },
     addon: STREAM_MERGE_ADDON,
     originalName: 'Stream Merge',
-    originalDescription: `Video [${describeOrigin(pair.video)}] + Audio ${language} [${describeOrigin(pair.audio)}]`,
+    originalDescription: `Video [${describeOrigin(pair.video)}] + Audio ${label} [${describeOrigin(pair.audio)}]`,
     // The session owns source headers/playback; do not leak donor alternatives.
     service: undefined,
     proxied: undefined,

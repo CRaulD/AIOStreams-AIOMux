@@ -154,7 +154,8 @@ before(async () => {
       `http://127.0.0.1:${sourcePort}${videoPath}`,
       `http://127.0.0.1:${sourcePort}${audioPath}`,
       videoHeaders,
-      audioHeaders
+      audioHeaders,
+      0
     );
     return `http://127.0.0.1:${appPort}/mux/${sessionId}`;
   };
@@ -280,4 +281,20 @@ it('returns 410 with a refresh instruction when a signed origin dies before play
   const body = await response.json() as { error: string };
   assert.match(body.error, /HTTP 404/);
   assert.match(body.error, /refresh addon streams/);
+});
+
+it('rejects a mux session without a confirmed audio track index', async () => {
+  const { muxRegistry } = await import('@aiostreams/core');
+  const currentId = new URL(muxUrl).pathname.split('/').pop()!;
+  const current = muxRegistry.get(currentId)!;
+  const id = muxRegistry.create(
+    current.videoUrl,
+    current.audioUrl,
+    current.videoHeaders,
+    current.audioHeaders
+  );
+  const response = await fetch(new URL(`/mux/${id}`, muxUrl));
+  assert.equal(response.status, 502);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /Failed to fetch mux input from addon/);
 });
