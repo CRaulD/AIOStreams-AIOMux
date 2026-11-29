@@ -8,6 +8,7 @@ import {
   MIN_PLAUSIBLE_FILE_SIZE,
 } from '../main/failover.js';
 import type { OpenedFile } from './probe.js';
+import { detectHlsSource } from './hls.js';
 
 /** No probe reads more than this from a remote file, however it seeks. */
 const HTTP_READ_CAP = 96 * 1024 * 1024;
@@ -79,6 +80,16 @@ export async function httpReader(
   headers: Record<string, string> = {},
   opts: HttpReaderOptions = {}
 ): Promise<OpenedFile> {
+  const hls = await detectHlsSource(url, signal, headers);
+  if (hls) {
+    return {
+      size: 0,
+      hlsUrl: hls.playlistUrl,
+      open: async () => {
+        throw new Error('HLS inputs must be opened directly');
+      },
+    };
+  }
   // Through makeRequest, so reads take the instance's proxy and host rules.
   const read = (target: string, range: string, readSignal: AbortSignal) =>
     makeRequest(target, {

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import type { MediaInfoRecord, MediaTrack, VideoTrack } from './record.js';
+import { hlsHeaders } from './hls.js';
 
 const PROBE_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -217,7 +218,8 @@ function toTrack(
 async function probeFrames(
   path: string,
   url: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  headerArgs: string[] = []
 ): Promise<FrameFacts> {
   const output = await run(
     path,
@@ -228,6 +230,7 @@ async function probeFrames(
       '-show_frames',
       '-read_intervals',
       `%+#${VIDEO_FRAME_SAMPLE}`,
+      ...headerArgs,
       url,
     ],
     signal
@@ -254,16 +257,29 @@ async function probeFrames(
 export async function probeMediaInfo(
   path: string,
   url: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  headers?: Record<string, string>
 ): Promise<MediaInfoRecord | undefined> {
+  const inputArgs = [
+    // Detection proved HLS even when the final URL has no extension/MIME.
+    ...(hlsHeaders(url) ? ['-f', 'hls'] : []),
+    ...(Object.keys(headers ?? {}).length
+      ? [
+          '-headers',
+          Object.entries(headers!)
+            .map(([key, value]) => `${key}: ${value}\r\n`)
+            .join(''),
+        ]
+      : []),
+  ];
   const output = await run(
     path,
-    ['-show_format', '-show_streams', '-show_chapters', url],
+    ['-show_format', '-show_streams', '-show_chapters', ...inputArgs, url],
     signal
   );
   const streams = output.streams ?? [];
   const frames = streams.some((s) => s.codec_type === 'video')
-    ? await probeFrames(path, url, signal).catch((err) => {
+    ? await probeFrames(path, url, signal, inputArgs).catch((err) => {
         if (err instanceof FfprobeMissingError || signal?.aborted) throw err;
         return undefined;
       })

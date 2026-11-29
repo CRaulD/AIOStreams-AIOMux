@@ -9,6 +9,11 @@ import {
 import { httpReader, httpSequentialReader } from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { probeMediaInfo } from '../media-info/ffprobe.js';
+import {
+  hlsAudioCodec,
+  hlsHeaders,
+  setHlsAudioCodec,
+} from '../media-info/hls.js';
 
 const logger = createLogger('mux');
 
@@ -172,7 +177,13 @@ async function probeRealResolution(
   try {
     result = await withLoopbackUrl(
       input.file,
-      (loopUrl) => probeMediaInfo('ffprobe', loopUrl, controller.signal),
+      (loopUrl) =>
+        probeMediaInfo(
+          'ffprobe',
+          loopUrl,
+          controller.signal,
+          input.file.hlsUrl ? headers : undefined
+        ),
       input.sequential
     ).then((info) => {
       if (!info) return null;
@@ -297,7 +308,13 @@ async function probeAudioTrackIndex(
   try {
     result = await withLoopbackUrl(
       input.file,
-      (loopUrl) => probeMediaInfo('ffprobe', loopUrl, controller.signal),
+      (loopUrl) =>
+        probeMediaInfo(
+          'ffprobe',
+          loopUrl,
+          controller.signal,
+          input.file.hlsUrl ? headers : undefined
+        ),
       input.sequential
     ).then((info) => {
       const audios = (info?.tracks ?? []).filter(
@@ -308,6 +325,10 @@ async function probeAudioTrackIndex(
       const target = audios.find((t) =>
         isTargetLanguage(t.language, targetLanguage)
       );
+      const selectedCodec = (target ?? audios[0])?.codec;
+      if (input.file.hlsUrl && selectedCodec) {
+        setHlsAudioCodec(input.file.hlsUrl, selectedCodec);
+      }
       logger.info(
         {
           url: makeUrlLogSafe(url),
@@ -493,7 +514,11 @@ export async function selectMuxPairAsync(
         ? 'selectMuxPairAsync: mux pair selected: video + PT audio'
         : 'selectMuxPairAsync: mux pair selected: video + target-language audio'
     );
-    return { video, audio, audioTrackIndex: audioTrack?.index ?? null };
+    return {
+      video,
+      audio,
+      audioTrackIndex: audioTrack?.index ?? null,
+    };
   }
   logger.debug(
     { videoUrl: video.url },
@@ -555,6 +580,8 @@ export function inputHeaders(
   extra?: Record<string, string>
 ): string[] {
   if (!/^https?:\/\//i.test(url)) return [];
+  const detectedHls = hlsHeaders(url);
+  extra ??= detectedHls;
   const seen = new Set<string>();
   const lines: string[] = [];
   for (const [key, value] of Object.entries(extra ?? {})) {
@@ -577,7 +604,12 @@ export function inputHeaders(
     }
     if (origin) lines.push(`Referer: ${origin}/`);
   }
-  return ['-headers', lines.map((line) => `${line}\r\n`).join('')];
+  return [
+    // Body-sniffed playlists can have neither a .m3u8 path nor an HLS MIME.
+    ...(detectedHls ? ['-f', 'hls'] : []),
+    '-headers',
+    lines.map((line) => `${line}\r\n`).join(''),
+  ];
 }
 
 export function spawnFfmpegMux(
@@ -588,6 +620,8 @@ export function spawnFfmpegMux(
   audioTrackIndex: number | null = null
 ): ChildProcess {
   const audioMap = audioTrackIndex !== null ? `1:a:${audioTrackIndex}` : '1:a:0';
+  const reencodeAac =
+    audioUrl !== null && hlsAudioCodec(audioUrl) === 'aac';
   const args =
     audioUrl !== null
       ? [
@@ -604,8 +638,11 @@ export function spawnFfmpegMux(
           audioMap,
           '-map_chapters',
           '-1',
-          '-c',
-          'copy',
+          // MPEG-TS AAC gets its extradata from packets, but non-seekable
+          // Matroska writes codec parameters before those packets arrive.
+          ...(reencodeAac
+            ? ['-c:v', 'copy', '-c:a', 'aac']
+            : ['-c', 'copy']),
           '-bitexact',
           '-f',
           'matroska',

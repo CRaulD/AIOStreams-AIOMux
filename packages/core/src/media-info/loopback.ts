@@ -9,6 +9,8 @@ import type { Readable } from 'node:stream';
 
 export interface FileReader {
   size: number;
+  /** HLS is consumed by ffmpeg directly instead of through this reader. */
+  hlsUrl?: string;
   /** Bytes `[start, end)`. */
   open(
     start: number,
@@ -86,6 +88,8 @@ export async function withLoopbackUrl<T>(
   use: (url: string) => Promise<T>,
   sequential = false
 ): Promise<T> {
+  // Keep the playlist extension, final URL and relative segment resolution.
+  if (file.hlsUrl) return use(file.hlsUrl);
   const path = `/${randomBytes(16).toString('hex')}`;
   const server = createServer((req, res) => {
     if (req.url !== path || (req.method !== 'GET' && req.method !== 'HEAD')) {
