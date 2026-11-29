@@ -46,6 +46,82 @@ function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
   } as unknown as ParsedStream;
 }
 
+function selectionProbeStream(
+  url: string,
+  resolution?: string,
+  portuguese = false
+): ParsedStream {
+  return makeStream({
+    url,
+    filename: resolution ? `Movie.${resolution}.mkv` : 'Movie.PT-BR.mkv',
+    parsedFile: {
+      audioChannels: ['2.0'],
+      visualTags: [],
+      audioTags: [],
+      languages: [portuguese ? 'Portuguese' : 'English'],
+      resolution,
+      audioTracks: portuguese ? [{ lang: 'por', channels: '2.0' }] : [],
+    },
+  });
+}
+
+let selectionProbeMedia: { video: Buffer; audio: Buffer } | undefined;
+
+function getSelectionProbeMedia() {
+  if (selectionProbeMedia) return selectionProbeMedia;
+  const dir = mkdtempSync(join(tmpdir(), 'mux-selection-retry-'));
+  const videoFile = join(dir, 'video.mp4');
+  const audioFile = join(dir, 'audio.mp4');
+  execFileSync('ffmpeg', [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'testsrc=duration=1:size=160x120:rate=5',
+    '-c:v', 'libx264', '-movflags', '+faststart', videoFile,
+  ]);
+  execFileSync('ffmpeg', [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+    '-c:a', 'aac', '-metadata:s:a:0', 'language=por',
+    '-movflags', '+faststart', audioFile,
+  ]);
+  const pad = Buffer.alloc(17 * 1024 * 1024);
+  selectionProbeMedia = {
+    video: Buffer.concat([readFileSync(videoFile), pad]),
+    audio: Buffer.concat([readFileSync(audioFile), pad]),
+  };
+  return selectionProbeMedia;
+}
+
+async function startSelectionProbeServer(bodies: Map<string, Buffer>) {
+  const requests = new Map<string, number>();
+  const server = createServer((req, res) => {
+    const path = req.url ?? '';
+    requests.set(path, (requests.get(path) ?? 0) + 1);
+    const body = bodies.get(path);
+    if (!body) {
+      res.writeHead(404).end();
+      return;
+    }
+    const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+    if (!match) {
+      res.writeHead(200, { 'content-length': body.length }).end(body);
+      return;
+    }
+    const start = match[1]
+      ? Number(match[1])
+      : body.length - Number(match[2]);
+    const end = match[1] && match[2]
+      ? Math.min(body.length, Number(match[2]) + 1)
+      : body.length;
+    res.writeHead(206, {
+      'content-length': end - start,
+      'content-range': `bytes ${start}-${end - 1}/${body.length}`,
+    }).end(body.subarray(start, end));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return { server, base: `http://127.0.0.1:${port}`, requests };
+}
+
 describe('selectMuxPair', () => {
   it('picks the best video and the Portuguese (Brazil) audio stream', () => {
     const video4k = makeStream({
@@ -420,6 +496,113 @@ describe('selectMuxPairAsync', () => {
       assert.ok(pair);
       assert.equal(pair.video, video);
       assert.equal(pair.audio, audio);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('tries the fourth video origin after the first three fail to open', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(new Map([
+      ['/video.mp4', media.video],
+      ['/audio.mp4', media.audio],
+    ]));
+    try {
+      const dead = ['2160p', '1440p', '1080p'].map((resolution, index) =>
+        selectionProbeStream(`${base}/dead-video-${index}.mkv`, resolution)
+      );
+      const video = selectionProbeStream(`${base}/video.mp4`, '720p');
+      const audio = selectionProbeStream(`${base}/audio.mp4`, undefined, true);
+      const pair = await selectMuxPairAsync([...dead, video, audio], {
+        requireLanguageTrack: true,
+      });
+      assert.ok(pair);
+      assert.equal(pair.video, video);
+      assert.equal(pair.audio, audio);
+      assert.equal(pair.audioTrackIndex, 0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('tries the fourth audio origin after the first three abort', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(new Map([
+      ['/video.mp4', media.video],
+      ['/audio.mp4', media.audio],
+    ]));
+    try {
+      const video = selectionProbeStream(`${base}/video.mp4`, '2160p');
+      const dead = Array.from({ length: 3 }, (_, index) =>
+        selectionProbeStream(`${base}/dead-audio-${index}.mkv`, undefined, true)
+      );
+      const audio = selectionProbeStream(`${base}/audio.mp4`, undefined, true);
+      const pair = await selectMuxPairAsync([video, ...dead, audio], {
+        requireLanguageTrack: true,
+      });
+      assert.ok(pair);
+      assert.equal(pair.video, video);
+      assert.equal(pair.audio, audio);
+      assert.equal(pair.audioTrackIndex, 0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects a proven audio-only fourth video candidate and keeps trying', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(new Map([
+      ['/video.mp4', media.video],
+      ['/audio-only.mp4', media.audio],
+    ]));
+    try {
+      const dead = ['2160p', '1440p', '1080p'].map((resolution, index) =>
+        selectionProbeStream(`${base}/dead-video-${index}.mkv`, resolution)
+      );
+      const audioOnly = selectionProbeStream(`${base}/audio-only.mp4`, '720p', true);
+      const video = selectionProbeStream(`${base}/video.mp4`, '480p');
+      const pair = await selectMuxPairAsync([...dead, audioOnly, video], {
+        requireLanguageTrack: true,
+      });
+      assert.ok(pair);
+      assert.equal(pair.video, video);
+      assert.equal(pair.audio, audioOnly);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('stops after nine failed video candidates without opening the tenth', async () => {
+    const { server, base, requests } = await startSelectionProbeServer(new Map());
+    try {
+      const resolutions = [
+        '2160p', '1440p', '1080p', '900p', '720p',
+        '576p', '480p', '360p', '240p', '144p',
+      ];
+      const videos = resolutions.map((resolution, index) =>
+        selectionProbeStream(`${base}/dead-video-${index}.mkv`, resolution)
+      );
+      const audio = selectionProbeStream(`${base}/audio.mkv`, undefined, true);
+      assert.equal(await selectMuxPairAsync([...videos, audio]), null);
+      assert.equal(requests.size, 9);
+      assert.ok(requests.has('/dead-video-8.mkv'));
+      assert.equal(requests.get('/dead-video-9.mkv'), undefined);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

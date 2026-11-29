@@ -20,6 +20,7 @@ const logger = createLogger('mux');
 const MUX_TTL_MS = 10 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 8_000;
 const PROBE_CANDIDATES = 3;
+const MAX_PROBE_CANDIDATES = 9;
 
 const QUALITY_ORDER = [
   'Remux',
@@ -215,45 +216,51 @@ async function probeRealResolution(
 
 async function selectVideoWithProbe(
   ranked: ParsedStream[]
-): Promise<ParsedStream | undefined> {
-  const top = ranked.filter((s) => !!s.url).slice(0, PROBE_CANDIDATES);
-  const probed = await Promise.allSettled(
-    top.map(async (s) => ({ stream: s, real: await probeRealResolution(s) }))
-  );
-  const candidates = top.map((s, i) => {
-    const settled = probed[i];
-    const real =
-      settled.status === 'fulfilled' ? settled.value.real : null;
-    logger.debug(
-      {
-        filename: s.filename,
-        namedResolution: namedResolution(s),
-        probedResolution: real,
-        size: s.size,
-      },
-      'selectMuxPair: candidate'
+): Promise<{ video: ParsedStream | undefined; attempted: number }> {
+  const pool = ranked.filter((s) => !!s.url).slice(0, MAX_PROBE_CANDIDATES);
+  let attempted = 0;
+  for (let offset = 0; offset < pool.length; offset += PROBE_CANDIDATES) {
+    const batch = pool.slice(offset, offset + PROBE_CANDIDATES);
+    attempted += batch.length;
+    const probed = await Promise.allSettled(
+      batch.map(async (s) => ({ stream: s, real: await probeRealResolution(s) }))
     );
-    return {
-      stream: s,
-      real: real ?? namedResolution(s),
-      hasVideo: settled.status === 'fulfilled' && real !== 0,
-    };
-  }).filter((candidate) => candidate.hasVideo);
-  candidates.sort((a, b) => {
-    if (b.real !== a.real) return b.real - a.real;
-    const sizeA = a.stream.size ?? 0;
-    const sizeB = b.stream.size ?? 0;
-    if (sizeB !== sizeA) return sizeB - sizeA;
-    return (b.stream.torrent?.seeders ?? 0) - (a.stream.torrent?.seeders ?? 0);
-  });
-  const winner = candidates[0]?.stream;
-  if (winner) {
-    logger.debug(
-      { filename: winner.filename, url: winner.url, probedResolution: candidates[0].real },
-      'selectMuxPair: video winner after probe'
-    );
+    const candidates = batch.map((s, i) => {
+      const settled = probed[i];
+      const real =
+        settled.status === 'fulfilled' ? settled.value.real : null;
+      logger.debug(
+        {
+          filename: s.filename,
+          namedResolution: namedResolution(s),
+          probedResolution: real,
+          size: s.size,
+        },
+        'selectMuxPair: candidate'
+      );
+      return {
+        stream: s,
+        real: real ?? namedResolution(s),
+        hasVideo: settled.status === 'fulfilled' && real !== 0,
+      };
+    }).filter((candidate) => candidate.hasVideo);
+    candidates.sort((a, b) => {
+      if (b.real !== a.real) return b.real - a.real;
+      const sizeA = a.stream.size ?? 0;
+      const sizeB = b.stream.size ?? 0;
+      if (sizeB !== sizeA) return sizeB - sizeA;
+      return (b.stream.torrent?.seeders ?? 0) - (a.stream.torrent?.seeders ?? 0);
+    });
+    const winner = candidates[0]?.stream;
+    if (winner) {
+      logger.debug(
+        { filename: winner.filename, url: winner.url, probedResolution: candidates[0].real },
+        'selectMuxPair: video winner after probe'
+      );
+      return { video: winner, attempted };
+    }
   }
-  return winner;
+  return { video: undefined, attempted };
 }
 
 interface AudioTrackProbe {
@@ -462,21 +469,39 @@ export async function selectMuxPairAsync(
 
   const videoPool = streams.filter((s) => s.url || s.torrent?.infoHash);
   if (videoPool.length === 0) {
-    logger.debug('selectMuxPairAsync: no streams with url or torrent, no mux pair');
+    logger.warn(
+      {
+        reason: 'no streams with url or torrent',
+        videoCandidatesAttempted: 0,
+        audioCandidatesAttempted: 0,
+      },
+      'selectMuxPairAsync: no mux pair'
+    );
     return null;
   }
 
   const ranked = [...videoPool].sort((a, b) =>
     compareScores(videoScore(a), videoScore(b))
   );
-  const video = await selectVideoWithProbe(ranked);
+  const { video, attempted: videoCandidatesAttempted } =
+    await selectVideoWithProbe(ranked);
   if (!video) {
-    logger.debug('selectMuxPairAsync: no video stream with url, no mux pair');
+    logger.warn(
+      {
+        reason: 'no usable video stream',
+        videoCandidatesAttempted,
+        audioCandidatesAttempted: 0,
+      },
+      'selectMuxPairAsync: no mux pair'
+    );
     return null;
   }
 
-  const audioPool = audioCandidates(videoPool, video, targetLanguage);
-  for (const audio of audioPool.slice(0, PROBE_CANDIDATES)) {
+  const audioPool = audioCandidates(videoPool, video, targetLanguage)
+    .slice(0, MAX_PROBE_CANDIDATES);
+  let audioCandidatesAttempted = 0;
+  for (const audio of audioPool) {
+    audioCandidatesAttempted++;
     let audioTrack: AudioTrackProbe | null;
     try {
       audioTrack = await probeAudioTrackIndex(audio, targetLanguage);
@@ -520,9 +545,14 @@ export async function selectMuxPairAsync(
       audioTrackIndex: audioTrack?.index ?? null,
     };
   }
-  logger.debug(
-    { videoUrl: video.url },
-    'selectMuxPairAsync: no usable Portuguese audio stream, no mux pair'
+  logger.warn(
+    {
+      reason: 'no usable target-language audio stream',
+      targetLanguage,
+      videoCandidatesAttempted,
+      audioCandidatesAttempted,
+    },
+    'selectMuxPairAsync: no mux pair'
   );
   return null;
 }
