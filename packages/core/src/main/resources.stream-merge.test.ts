@@ -16,6 +16,7 @@ import { SettingsRepository } from '../db/repositories/settings.js';
 import {
   injectMuxStreams,
   injectStreamMergeStreams,
+  shouldInjectLegacyMux,
 } from '../mux/inject.js';
 import { muxRegistry } from '../mux/index.js';
 import { evaluateProxyStream } from '../streams/proxifier.js';
@@ -131,6 +132,38 @@ function port1Audio(language: string, code: string): ParsedStream {
     },
   });
 }
+
+describe('shouldInjectLegacyMux', () => {
+  it('suppresses the legacy scan only when both features and the user option are enabled', () => {
+    const enabled = { streamMerge: { enabled: true } } as UserData;
+    assert.equal(shouldInjectLegacyMux(enabled, { MUX_ENABLED: '1' }), true);
+    assert.equal(
+      shouldInjectLegacyMux(enabled, { STREAM_MERGE_ENABLED: '1' }),
+      true
+    );
+    assert.equal(
+      shouldInjectLegacyMux(enabled, {
+        MUX_ENABLED: '1',
+        STREAM_MERGE_ENABLED: '1',
+      }),
+      false
+    );
+    assert.equal(
+      shouldInjectLegacyMux(
+        { streamMerge: { enabled: false } } as UserData,
+        { MUX_ENABLED: '1', STREAM_MERGE_ENABLED: '1' }
+      ),
+      true
+    );
+    assert.equal(
+      shouldInjectLegacyMux({} as UserData, {
+        MUX_ENABLED: '1',
+        STREAM_MERGE_ENABLED: '1',
+      }),
+      true
+    );
+  });
+});
 
 describe('Stream Merge pipeline', () => {
   it('leaves the baseline unchanged with both gates at their defaults', async (t) => {

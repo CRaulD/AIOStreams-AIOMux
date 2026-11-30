@@ -33,7 +33,8 @@ type MuxDiagnosticStatus =
   | 'audio_present_unlabelled'
   | 'no_matching_language'
   | 'no_audio_track'
-  | 'confirmed';
+  | 'confirmed'
+  | 'assumed_unlabelled';
 
 /** One audio track of an audio candidate, as ffprobe reported it. */
 interface AudioTrackSummary {
@@ -523,17 +524,18 @@ class MuxDiagnostics {
     const snapshot = stream.url ? probeSnapshots.get(stream.url) : undefined;
     const fromCache = snapshot?.cached === true;
     const list = snapshot?.audioTrackInfo ?? null;
-    // ffprobe labels a track with no real language metadata "und".
     const unlabelled =
       list !== null &&
-      list.every((track) => !track.language || track.language === 'und');
+      list.every((track) => isUnlabelledLanguage(track.language));
     const status: MuxDiagnosticStatus =
       probe === undefined
         ? 'probe_failed'
         : !probe.hasAudio
           ? 'no_audio_track'
           : probe.index !== null && probe.language !== null
-            ? 'confirmed'
+            ? probe.assumed
+              ? 'assumed_unlabelled'
+              : 'confirmed'
             : unlabelled
               ? 'audio_present_unlabelled'
               : 'no_matching_language';
@@ -688,6 +690,7 @@ interface AudioTrackProbe {
   language: string | null;
   languages: string[];
   hasAudio: boolean;
+  assumed: boolean;
 }
 
 const probeAudioTrackCache = new Map<string, AudioTrackProbe>();
@@ -717,6 +720,31 @@ function preferredLanguagesOf(
   return list.length > 0 ? list : ['Portuguese'];
 }
 
+function isUnlabelledLanguage(language: string | null | undefined): boolean {
+  return ['', 'und', 'unknown'].includes(
+    (language ?? '').trim().toLowerCase()
+  );
+}
+
+function isTrustedAudioAddon(
+  stream: ParsedStream,
+  trustedAudioAddons: string[]
+): boolean {
+  const trusted = new Set(
+    trustedAudioAddons
+      .map((addon) => addon.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  return [
+    stream.addon.instanceId,
+    stream.addon.name,
+    stream.addon.preset.id,
+    stream.addon.preset.type,
+  ].some(
+    (value) => value !== undefined && trusted.has(value.trim().toLowerCase())
+  );
+}
+
 /**
  * Probes the audio file and returns the relative index (among the audio
  * tracks, as used by `-map 1:a:N`) of the first audio track whose language
@@ -730,12 +758,14 @@ async function probeAudioTrackIndex(
   stream: ParsedStream,
   languages?: string[],
   language?: string,
+  trustedAudioAddons: string[] = [],
   parentSignal?: AbortSignal
 ): Promise<AudioTrackProbe> {
   const preferred = preferredLanguagesOf(languages, language);
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
-  const cacheKey = JSON.stringify([preferred, url]);
+  const trusted = isTrustedAudioAddon(stream, trustedAudioAddons);
+  const cacheKey = JSON.stringify([preferred, url, trusted]);
   const cached = probeAudioTrackCache.get(cacheKey);
   if (cached !== undefined) {
     mergeSnapshot(url, { cached: true });
@@ -774,13 +804,26 @@ async function probeAudioTrackIndex(
             t.type === 'audio'
       );
       const languages = audios.map((t) => t.language ?? '');
-      const language =
+      let language =
         preferred.find((lang) =>
           audios.some((track) => languageMatches(track.language, lang))
         ) ?? null;
-      const target = language
-        ? audios.find((track) => languageMatches(track.language, language))
+      const matchedLanguage = language;
+      let target = matchedLanguage
+        ? audios.find((track) =>
+            languageMatches(track.language, matchedLanguage)
+          )
         : undefined;
+      const assumed = Boolean(
+        !target &&
+          trusted &&
+          audios.length === 1 &&
+          isUnlabelledLanguage(audios[0].language)
+      );
+      if (assumed) {
+        target = audios[0];
+        language = preferred[0];
+      }
       const selectedCodec = target?.codec;
       if (input.file.hlsUrl && selectedCodec) {
         setHlsAudioCodec(input.file.hlsUrl, selectedCodec);
@@ -809,6 +852,11 @@ async function probeAudioTrackIndex(
             codec: t.codec ?? null,
           })),
           selectedTrackIndex: target?.index ?? null,
+          audioDiagnostic: target
+            ? assumed
+              ? 'assumed_unlabelled'
+              : 'confirmed'
+            : null,
         },
         'audio tracks probed'
       );
@@ -819,8 +867,9 @@ async function probeAudioTrackIndex(
         language,
         languages,
         hasAudio: audios.length > 0,
+        assumed,
       };
-      // Cache only confirmed results; failures are re-probed next time.
+      // Cache only selected tracks; failures are re-probed next time.
       if (result.hasAudio && result.index !== null) {
         probeAudioTrackCache.set(cacheKey, result);
       }
@@ -924,14 +973,48 @@ export interface MuxPair {
   audioLanguage: string;
 }
 
+export interface StreamMergeOptions {
+  languages?: string[];
+  language?: string;
+  requireLanguageTrack?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  trustedAudioAddons?: string[];
+}
+
 export async function selectMuxPairAsync(
   streams: ParsedStream[],
-  options: {
-    languages?: string[];
-    language?: string;
-    requireLanguageTrack?: boolean;
-    signal?: AbortSignal;
-  } = {}
+  options: StreamMergeOptions = {}
+): Promise<MuxPair | null> {
+  if (options.timeoutMs === undefined) {
+    return selectMuxPairWithProbe(streams, options);
+  }
+
+  const controller = new AbortController();
+  const signal = options.signal
+    ? AbortSignal.any([controller.signal, options.signal])
+    : controller.signal;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    deadline = setTimeout(() => {
+      const error = new Error('deadline_exceeded');
+      controller.abort(error);
+      reject(error);
+    }, options.timeoutMs);
+    deadline.unref();
+  });
+  const selection = selectMuxPairWithProbe(streams, { ...options, signal });
+  selection.catch(() => {});
+  try {
+    return await Promise.race([selection, timeout]);
+  } finally {
+    if (deadline) clearTimeout(deadline);
+  }
+}
+
+async function selectMuxPairWithProbe(
+  streams: ParsedStream[],
+  options: StreamMergeOptions
 ): Promise<MuxPair | null> {
   const preferred = preferredLanguagesOf(options.languages, options.language);
   const withUrl = streams.filter((s) => !!s.url);
@@ -1006,7 +1089,13 @@ export async function selectMuxPairAsync(
       diag.add(audio, 'audio', ranked.indexOf(audio) + 1);
     const probed = await Promise.allSettled(
       batch.map((audio) =>
-        probeAudioTrackIndex(audio, preferred, undefined, options.signal)
+        probeAudioTrackIndex(
+          audio,
+          preferred,
+          undefined,
+          options.trustedAudioAddons,
+          options.signal
+        )
       )
     );
     throwIfSelectionAborted(options.signal, diag);
@@ -1078,8 +1167,11 @@ export async function selectMuxPairAsync(
           audioTrackIndex: audioTrack.index,
           audioLanguage: audioTrack.language,
           audioTrackLanguages: audioTrack.languages,
+          audioDiagnostic: audioTrack.assumed
+            ? 'assumed_unlabelled'
+            : 'confirmed',
         },
-        'selectMuxPairAsync: mux pair selected: video + confirmed audio track'
+        'selectMuxPairAsync: mux pair selected: video + audio track'
       );
       return {
         video,

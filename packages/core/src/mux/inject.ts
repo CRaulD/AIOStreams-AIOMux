@@ -15,6 +15,17 @@ const MUX_ADDON = {
   formatPassthrough: true,
 } as const;
 
+export function shouldInjectLegacyMux(
+  userData: UserData,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return !(
+    env.STREAM_MERGE_ENABLED === '1' &&
+    env.MUX_ENABLED === '1' &&
+    userData.streamMerge?.enabled === true
+  );
+}
+
 export async function injectMuxStreams(
   streams: ParsedStream[],
   baseUrl: string
@@ -85,7 +96,8 @@ export async function injectStreamMergeStreams(
   baseUrl: string,
   language?: StreamMergeLanguage,
   languages?: string[],
-  pinToTop = false
+  pinToTop = false,
+  trustedAudioAddons?: string[]
 ): Promise<ParsedStream[]> {
   const preferred = language
     ? [language]
@@ -99,17 +111,12 @@ export async function injectStreamMergeStreams(
   if (!video) return streams;
   const label = language ?? preferred[0] ?? 'Portuguese';
 
-  const selectionAbort = new AbortController();
-  const deadline = setTimeout(
-    () => selectionAbort.abort(new Error('deadline_exceeded')),
-    STREAM_MERGE_SELECTION_TIMEOUT_MS
-  );
-  deadline.unref();
   const selection = selectMuxPairAsync(candidates, {
     language,
     languages: preferred.length > 0 ? preferred : undefined,
-    signal: selectionAbort.signal,
-  }).finally(() => clearTimeout(deadline));
+    timeoutMs: STREAM_MERGE_SELECTION_TIMEOUT_MS,
+    trustedAudioAddons,
+  });
   const sessionId = muxRegistry.createPending(selection);
 
   logger.info(

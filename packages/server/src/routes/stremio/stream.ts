@@ -8,6 +8,7 @@ import {
   Cache,
   IdParser,
   injectMuxStreams,
+  shouldInjectLegacyMux,
 } from '@aiostreams/core';
 import { trackResource } from '../../middlewares/analytics.js';
 
@@ -63,7 +64,11 @@ router.get(
         throw new Error('Stream context not available');
       }
 
-      if (process.env.MUX_ENABLED === '1' && response.data.streams) {
+      if (
+        process.env.MUX_ENABLED === '1' &&
+        shouldInjectLegacyMux(req.userData) &&
+        response.data.streams
+      ) {
         try {
           const baseUrl = `${req.protocol}://${req.get('host')}`;
           response.data.streams = await injectMuxStreams(

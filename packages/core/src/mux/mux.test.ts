@@ -639,6 +639,89 @@ describe('selectMuxPairAsync', () => {
     }
   });
 
+  it('accepts one untagged audio track only for a trusted addon', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'mux-trusted-unlabelled-'));
+    const singleFile = join(dir, 'single.mp4');
+    const doubleFile = join(dir, 'double.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=300:duration=1',
+      '-c:a', 'aac', '-movflags', '+faststart', singleFile,
+    ]);
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=300:duration=1',
+      '-f', 'lavfi', '-i', 'sine=frequency=600:duration=1',
+      '-map', '0:a', '-map', '1:a', '-c:a', 'aac',
+      '-movflags', '+faststart', doubleFile,
+    ]);
+    const media = getSelectionProbeMedia();
+    const pad = Buffer.alloc(17 * 1024 * 1024);
+    const { server, base } = await startSelectionProbeServer(
+      new Map([
+        ['/video.mp4', media.video],
+        ['/single.mp4', Buffer.concat([readFileSync(singleFile), pad])],
+        ['/double.mp4', Buffer.concat([readFileSync(doubleFile), pad])],
+      ])
+    );
+    const capture = collectDiagnostics();
+    try {
+      const video = selectionProbeStream(`${base}/video.mp4`, '1080p');
+      const single = selectionProbeStream(`${base}/single.mp4`, '720p', true);
+      assert.equal(
+        await selectMuxPairAsync([video, single]),
+        null,
+        'an absent trust list keeps rejecting und'
+      );
+      assert.equal(
+        await selectMuxPairAsync([video, single], { trustedAudioAddons: [] }),
+        null,
+        'an empty trust list keeps rejecting und'
+      );
+      assert.equal(
+        await selectMuxPairAsync([video, single], {
+          trustedAudioAddons: ['another-addon'],
+        }),
+        null,
+        'an unlisted addon cannot assume the language'
+      );
+
+      const pair = await selectMuxPairAsync([video, single], {
+        trustedAudioAddons: ['test'],
+      });
+      assert.ok(pair);
+      assert.equal(pair.audio, single);
+      assert.equal(pair.audioTrackIndex, 0);
+      const summary = capture.lines.at(-1);
+      assert.ok(summary);
+      assert.equal(summary.outcome, 'pair');
+      const candidates = summary.candidates as Record<string, unknown>[];
+      const row = candidates.find(
+        (candidate) =>
+          candidate.path === '/single.mp4' && candidate.role === 'audio'
+      );
+      assert.ok(row);
+      assert.equal(row.status, 'assumed_unlabelled');
+
+      const double = selectionProbeStream(`${base}/double.mp4`, '720p', true);
+      assert.equal(
+        await selectMuxPairAsync([video, double], {
+          trustedAudioAddons: ['test'],
+        }),
+        null,
+        'two untagged tracks are ambiguous even for a trusted addon'
+      );
+    } finally {
+      capture.stop();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('never leaks the query string, psig or credentials of a sensitive host', async (t) => {
     if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
       t.skip('ffmpeg/ffprobe not available');
@@ -912,6 +995,81 @@ describe('selectMuxPairAsync', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('rejects a hanging probe at the real timeoutMs deadline without an unhandled rejection', async () => {
+    let requestStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      requestStarted = resolve;
+    });
+    let closed = 0;
+    const server = createServer((_req, res) => {
+      res.on('close', () => {
+        if (!res.writableEnded) closed++;
+      });
+      requestStarted();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve)
+    );
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const selection = selectMuxPairAsync(
+        [
+          selectionProbeStream(`${base}/video.mkv`, '1080p'),
+          selectionProbeStream(`${base}/audio.mkv`, undefined, true),
+        ],
+        { timeoutMs: 80 }
+      );
+      await started;
+      await assert.rejects(selection, (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, 'deadline_exceeded');
+        return true;
+      });
+      for (let attempt = 0; closed === 0 && attempt < 50; attempt++) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      }
+      assert.ok(closed > 0, 'the deadline aborted the origin request');
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('returns a confirmed pair when selection finishes before timeoutMs', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(
+      new Map([
+        ['/video.mp4', media.video],
+        ['/audio.mp4', media.audio],
+      ])
+    );
+    try {
+      const video = selectionProbeStream(`${base}/video.mp4`, '1080p');
+      const audio = selectionProbeStream(`${base}/audio.mp4`, undefined, true);
+      const pair = await selectMuxPairAsync([video, audio], {
+        timeoutMs: 5_000,
+      });
+      assert.ok(pair);
+      assert.equal(pair.video, video);
+      assert.equal(pair.audio, audio);
+      assert.equal(pair.audioTrackIndex, 0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe('MuxRegistry', () => {
@@ -981,6 +1139,37 @@ describe('MuxRegistry', () => {
     assert.equal(await registry.resolve(id), null);
     assert.equal(runs, 1);
     assert.ok(registry.get(id)?.pending, 'session remains pending, not ready');
+  });
+
+  it('resolves a pending session with the selection deadline error', async () => {
+    const registry = new MuxRegistry();
+    const server = createServer(() => {});
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve)
+    );
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const id = registry.createPending(
+        selectMuxPairAsync(
+          [
+            selectionProbeStream(`${base}/video.mkv`, '1080p'),
+            selectionProbeStream(`${base}/audio.mkv`, undefined, true),
+          ],
+          { timeoutMs: 60 }
+        )
+      );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await assert.rejects(registry.resolve(id), (error) => {
+          assert.ok(error instanceof Error);
+          assert.equal(error.message, 'deadline_exceeded');
+          return true;
+        });
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('memoizes selection failures without an unhandled rejection', async () => {
