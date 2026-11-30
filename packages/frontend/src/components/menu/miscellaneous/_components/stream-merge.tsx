@@ -1,45 +1,12 @@
-import { useEffect, useState } from 'react';
 import { useUserData } from '@/context/userData';
 import { SettingsCard } from '../../../shared/settings-card';
 import { Switch } from '@aiostreams/ui/switch';
 import { Select } from '@aiostreams/ui/select';
-import { TextInput } from '@aiostreams/ui/text-input';
+import { Combobox } from '@aiostreams/ui/combobox';
 import { LANGUAGES } from '../../../../../../core/src/utils/constants';
 
 export function StreamMergeCard() {
   const { userData, setUserData } = useUserData();
-  const savedTrustedAudioAddons =
-    userData.streamMerge?.trustedAudioAddons?.join(', ') ?? '';
-  const [trustedAudioInput, setTrustedAudioInput] = useState(
-    savedTrustedAudioAddons
-  );
-  useEffect(() => {
-    setTrustedAudioInput(savedTrustedAudioAddons);
-  }, [savedTrustedAudioAddons]);
-
-  const updateTrustedAudioAddons = (value: string) => {
-    setTrustedAudioInput(value);
-    const seen = new Set<string>();
-    const trustedAudioAddons = value
-      .split(',')
-      .map((addon) => addon.trim())
-      .filter((addon) => {
-        const key = addon.toLowerCase();
-        if (!key || seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-    setUserData((prev) => {
-      const streamMerge = { ...prev.streamMerge };
-      if (trustedAudioAddons.length > 0) {
-        streamMerge.trustedAudioAddons = trustedAudioAddons;
-      } else {
-        delete streamMerge.trustedAudioAddons;
-      }
-      return { ...prev, streamMerge };
-    });
-  };
-
   return (
     <SettingsCard
       title="Stream Merge"
@@ -89,13 +56,29 @@ export function StreamMergeCard() {
         />
       )}
       {userData.streamMerge?.enabled && (
-        <TextInput
+        <Combobox
           label="Trusted addons for untagged audio"
           help="Accept a single unlabelled audio track as the selected language only from these addons. Multiple unlabelled tracks are always rejected."
-          placeholder="FrostStream, Sootio"
-          value={trustedAudioInput}
-          onValueChange={updateTrustedAudioAddons}
-          onBlur={() => setTrustedAudioInput(savedTrustedAudioAddons)}
+          value={userData.streamMerge?.trustedAudioAddons ?? []}
+          onValueChange={(value) => {
+            setUserData((prev) => {
+              const streamMerge = { ...prev.streamMerge };
+              if (value.length > 0) {
+                streamMerge.trustedAudioAddons = value;
+              } else {
+                delete streamMerge.trustedAudioAddons;
+              }
+              return { ...prev, streamMerge };
+            });
+          }}
+          options={userData.presets.map((preset) => ({
+            label: preset.options.name || preset.type,
+            value: preset.instanceId,
+            textValue: preset.options.name || preset.type,
+          }))}
+          emptyMessage="You haven't installed any addons..."
+          multiple
+          placeholder="Select trusted addons..."
         />
       )}
       {userData.streamMerge?.enabled && (
