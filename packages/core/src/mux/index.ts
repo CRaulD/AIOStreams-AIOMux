@@ -24,6 +24,183 @@ const OPEN_TIMEOUT_MS = 60_000;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
 
+/** The candidate's terminal state in a selection summary; naming it never re-ranks. */
+type MuxDiagnosticStatus =
+  | 'open_failed'
+  | 'open_timeout'
+  | 'probe_failed'
+  | 'no_video_track'
+  | 'audio_present_unlabelled'
+  | 'no_matching_language'
+  | 'no_audio_track'
+  | 'confirmed';
+
+/** One audio track of an audio candidate, as ffprobe reported it. */
+interface AudioTrackSummary {
+  index: number;
+  language: string | null;
+  codec: string | null;
+  channels: number | null;
+  default: boolean | null;
+  forced: boolean | null;
+  /** This is the track the probe would map (its target). */
+  selected: boolean;
+}
+
+/** What one probe recorded; written after it decided, never logged on its own. */
+interface ProbeSnapshot {
+  openMs: number | null;
+  openFailed: 'open_failed' | 'open_timeout' | null;
+  probeMs: number | null;
+  videoTracks: number | null;
+  audioTracks: number | null;
+  audioTrackInfo: AudioTrackSummary[] | null;
+  selectedAudioTrack: {
+    index: number;
+    language: string | null;
+    audioTrackCount: number | null;
+  } | null;
+  cached: boolean | null;
+}
+
+const MAX_PROBE_SNAPSHOTS = 1_000;
+const EMPTY_SNAPSHOT: ProbeSnapshot = {
+  openMs: null,
+  openFailed: null,
+  probeMs: null,
+  videoTracks: null,
+  audioTracks: null,
+  audioTrackInfo: null,
+  selectedAudioTrack: null,
+  cached: null,
+};
+
+/** Last video or audio probe per URL. Bounded, and never logged on its own. */
+const probeSnapshots = new Map<string, ProbeSnapshot>();
+
+/** Insert keeping the newest last, and drop the oldest past the bound. */
+function rememberBounded<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  max: number
+): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function mergeSnapshot(url: string, patch: Partial<ProbeSnapshot>): void {
+  rememberBounded(
+    probeSnapshots,
+    url,
+    { ...EMPTY_SNAPSHOT, ...probeSnapshots.get(url), ...patch },
+    MAX_PROBE_SNAPSHOTS
+  );
+}
+
+function isAbortError(reason: unknown): boolean {
+  return (
+    (reason instanceof Error && reason.name === 'AbortError') ||
+    (reason as { signal?: { aborted?: boolean } })?.signal?.aborted === true
+  );
+}
+
+/**
+ * Name a failed video probe without re-deciding it: the open records its own
+ * timing, so an abort before the probe started is `open_timeout`, another open
+ * throw `open_failed`, and a fulfilled-but-thrown probe stays `probe_failed`.
+ */
+function videoFailureKind(
+  url: string,
+  settled: PromiseSettledResult<unknown>
+): NonNullable<CandidateFailure['kind']> {
+  if (settled.status !== 'rejected') return 'no_video_track';
+  const failed = probeSnapshots.get(url)?.openFailed;
+  return failed ?? 'probe_failed';
+}
+
+function addonFields(stream: ParsedStream): MuxDiagnosticCandidate['addon'] {
+  return {
+    name: stream.addon?.name ?? null,
+    presetId: stream.addon?.preset?.id ?? null,
+    instanceId: stream.addon?.instanceId ?? null,
+    serviceId: stream.service?.id ?? null,
+  };
+}
+
+function urlHost(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).hostname || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The existing safe-URL form over the path alone: no query, userinfo or fragment. */
+function sanitizeLogUrl(url: string | undefined): string | null {
+  if (!url) return null;
+  let path: string;
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    path = url.split(/[?#]/)[0];
+  }
+  const safe = makeUrlLogSafe(path);
+  return safe.length > 160 ? `${safe.slice(0, 160)}...` : safe;
+}
+
+function urlType(url: string | undefined): 'hls' | 'file' | 'unknown' | null {
+  if (!url) return null;
+  // The HLS reader remembers the playlists it sniffed and the codec it picked
+  // for their audio; that is the existing classification, not a guess.
+  if (hlsHeaders(url) !== undefined || hlsAudioCodec(url) !== undefined) {
+    return 'hls';
+  }
+  try {
+    return /\.[a-z0-9]{2,5}$/i.test(new URL(url).pathname) ? 'file' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** A candidate as the last {@link selectMuxPairAsync} saw it. */
+interface MuxDiagnosticCandidate {
+  /** Position in the global ranking (1-based), or null when never probed. */
+  position: number | null;
+  role: 'video' | 'audio';
+  filename: string | null;
+  quality: string | null;
+  urlType: 'hls' | 'file' | 'unknown' | null;
+  host: string | null;
+  path: string | null;
+  openMs: number | null;
+  probeMs: number | null;
+  totalMs: number | null;
+  status: MuxDiagnosticStatus;
+  videoTracks: number | null;
+  audioTracks: number | null;
+  audioTrackInfo: AudioTrackSummary[] | null;
+  selectedAudioTrack: {
+    index: number;
+    language: string | null;
+    audioTrackCount: number | null;
+  } | null;
+  addon: {
+    name: string | null;
+    presetId: string | null;
+    instanceId: string | null;
+    serviceId: string | null;
+  };
+  /** Audio candidates only: the probe was answered from the audio probe cache. */
+  cacheHit: boolean | null;
+}
+
 class AudioTrackProbeError extends Error {
   readonly reason = 'probe_failed' as const;
 
@@ -175,16 +352,28 @@ async function probeRealResolution(
 ): Promise<number | null> {
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
+  let input: Awaited<ReturnType<typeof openProbedInput>>;
   const cached = probeResolutionCache.get(url);
   if (cached !== undefined && cached > 0) return cached;
   const controller = new AbortController();
   // A cold CDN spent the old shared 8s opening the file, so ffprobe started
   // already aborted; only the probe is on that clock now.
   const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
-  const input = await openProbedInput(url, controller.signal, headers).finally(
-    () => clearTimeout(openTimeout)
-  );
+  const openStarted = Date.now();
+  try {
+    input = await openProbedInput(url, controller.signal, headers);
+  } catch (error) {
+    mergeSnapshot(url, {
+      openMs: Date.now() - openStarted,
+      openFailed: isAbortError(error) ? 'open_timeout' : 'open_failed',
+    });
+    throw error;
+  } finally {
+    clearTimeout(openTimeout);
+  }
+  mergeSnapshot(url, { openMs: Date.now() - openStarted });
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const probeStarted = Date.now();
   let result: number | null = null;
   try {
     result = await withLoopbackUrl(
@@ -201,8 +390,13 @@ async function probeRealResolution(
       if (!info) return null;
       const videos = info.tracks.filter(
         (t): t is Extract<NonNullable<typeof info>['tracks'][number], { type: 'video' }> =>
-          t.type === 'video'
+            t.type === 'video'
       );
+      mergeSnapshot(url, {
+        probeMs: Date.now() - probeStarted,
+        videoTracks: videos.length,
+        audioTracks: info.tracks.filter((t) => t.type === 'audio').length,
+      });
       const best = videos.reduce(
         (max, t) => Math.max(max, (t.width ?? 0) * (t.height ?? 0)),
         0
@@ -226,8 +420,158 @@ async function probeRealResolution(
   return result;
 }
 
+const MAX_DIAGNOSTIC_RECORDS = 64;
+
+function rowKey(url: string, role: MuxDiagnosticCandidate['role']): string {
+  return `${role}\u0000${url}`;
+}
+
+/** Candidate rows of one {@link selectMuxPairAsync} run. Observation only. */
+class MuxDiagnostics {
+  readonly attempted = { video: 0, audio: 0 };
+  private readonly startedAt = Date.now();
+  private readonly rows = new Map<string, MuxDiagnosticCandidate>();
+
+  /** Reserve a row as the selector is about to try the candidate. */
+  add(
+    stream: ParsedStream,
+    role: MuxDiagnosticCandidate['role'],
+    position: number
+  ): void {
+    if (!stream.url) return;
+    const key = rowKey(stream.url, role);
+    if (this.rows.has(key) || this.rows.size >= MAX_DIAGNOSTIC_RECORDS) return;
+    this.attempted[role]++;
+    this.rows.set(key, {
+      position,
+      role,
+      filename: stream.filename ?? null,
+      quality: stream.parsedFile?.quality ?? null,
+      urlType: null,
+      host: urlHost(stream.url),
+      path: sanitizeLogUrl(stream.url),
+      openMs: null,
+      probeMs: null,
+      totalMs: null,
+      status: 'probe_failed',
+      videoTracks: null,
+      audioTracks: null,
+      audioTrackInfo: null,
+      selectedAudioTrack: null,
+      addon: addonFields(stream),
+      cacheHit: null,
+    });
+  }
+
+  /** Last write wins: the summary shows the candidate's terminal state. */
+  set(
+    stream: ParsedStream | undefined,
+    role: MuxDiagnosticCandidate['role'],
+    patch: Partial<MuxDiagnosticCandidate>
+  ): void {
+    if (!stream?.url) return;
+    const row = this.rows.get(rowKey(stream.url, role));
+    if (row) Object.assign(row, patch);
+  }
+
+  /** What the video probe recorded, named as {@link selectVideoWithProbe} names it. */
+  video(stream: ParsedStream): void {
+    const snapshot = stream.url ? probeSnapshots.get(stream.url) : undefined;
+    if (!snapshot) return;
+    const status: MuxDiagnosticStatus =
+      snapshot.openFailed !== null
+        ? snapshot.openFailed
+        : snapshot.videoTracks === 0
+          ? 'no_video_track'
+          : snapshot.probeMs === null
+            ? 'probe_failed'
+            : 'confirmed';
+    this.set(stream, 'video', {
+      urlType: urlType(stream.url),
+      openMs: snapshot.openMs,
+      probeMs: snapshot.probeMs,
+      totalMs:
+        snapshot.openMs !== null && snapshot.probeMs !== null
+          ? snapshot.openMs + snapshot.probeMs
+          : null,
+      videoTracks: snapshot.videoTracks,
+      audioTracks: snapshot.audioTracks,
+      status,
+    });
+  }
+
+  /**
+   * What an audio probe answered. `probe` is undefined when it threw; `how`
+   * records whether it was answered from {@link probeAudioTrackCache}.
+   */
+  audio(stream: ParsedStream, probe: AudioTrackProbe | undefined): void {
+    const snapshot = stream.url ? probeSnapshots.get(stream.url) : undefined;
+    const fromCache = snapshot?.cached === true;
+    const list = snapshot?.audioTrackInfo ?? null;
+    // ffprobe labels a track with no real language metadata "und".
+    const unlabelled =
+      list !== null &&
+      list.every((track) => !track.language || track.language === 'und');
+    const status: MuxDiagnosticStatus =
+      probe === undefined
+        ? 'probe_failed'
+        : !probe.hasAudio
+          ? 'no_audio_track'
+          : probe.index !== null && probe.language !== null
+            ? 'confirmed'
+            : unlabelled
+              ? 'audio_present_unlabelled'
+              : 'no_matching_language';
+    this.set(stream, 'audio', {
+      urlType: urlType(stream.url),
+      openMs: snapshot?.openMs ?? null,
+      probeMs: snapshot?.probeMs ?? null,
+      totalMs:
+        snapshot?.openMs != null && snapshot?.probeMs != null
+          ? snapshot.openMs + snapshot.probeMs
+          : null,
+      status,
+      audioTrackInfo: list,
+      audioTracks: list ? list.length : null,
+      cacheHit: probe === undefined ? false : fromCache,
+    });
+  }
+
+  /** The audio track the confirmed video maps in, as far as this selection knows. */
+  selected(
+    video: ParsedStream,
+    audio: ParsedStream,
+    index: number,
+    language: string | null
+  ): void {
+    const list = audio.url
+      ? probeSnapshots.get(audio.url)?.audioTrackInfo
+      : null;
+    const count = Array.isArray(list) ? list.length : null;
+    this.set(video, 'video', {
+      selectedAudioTrack: { index, language, audioTrackCount: count },
+    });
+  }
+
+  /** One event per selection, not one per candidate. */
+  emit(outcome: string): void {
+    logger.info(
+      {
+        selectionMs: Date.now() - this.startedAt,
+        attempted: { ...this.attempted },
+        outcome,
+        candidates: [...this.rows.values()],
+      },
+      'selectMuxPairAsync: diagnostics'
+    );
+    // Track lists are kept for the last selection only.
+    this.rows.clear();
+  }
+}
+
 async function selectVideoWithProbe(
-  ranked: ParsedStream[]
+  ranked: ParsedStream[],
+  diag?: MuxDiagnostics
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -239,47 +583,54 @@ async function selectVideoWithProbe(
   for (let offset = 0; offset < pool.length; offset += PROBE_CANDIDATES) {
     const batch = pool.slice(offset, offset + PROBE_CANDIDATES);
     attempted += batch.length;
+    batch.forEach((s, index) => diag?.add(s, 'video', offset + index + 1));
     const probed = await Promise.allSettled(
-      batch.map(async (s) => ({ stream: s, real: await probeRealResolution(s) }))
-    );
-    const candidates = batch.map((s, i) => {
-      const settled = probed[i];
-      const real =
-        settled.status === 'fulfilled' ? settled.value.real : null;
-      const reason =
-        real !== null && real > 0
-          ? null
-          : settled.status === 'rejected' || real === null
-            ? 'probe_failed'
-            : 'no_video_track';
-      if (reason) {
-        failures.push({
-          filename: s.filename,
-          url: makeUrlLogSafe(s.url!),
-          reason,
-        });
-      }
-      logger.debug(
-        {
-          filename: s.filename,
-          url: makeUrlLogSafe(s.url!),
-          namedResolution: namedResolution(s),
-          probedResolution: real,
-          size: s.size,
-          reason,
-        },
-        reason
-          ? 'selectMuxPair: video candidate rejected'
-          : 'selectMuxPair: video candidate confirmed'
-      );
-      // Only a confirmed ffprobe resolution accepts the candidate; the
-      // filename is never proof of a playable video track.
-      return {
+      batch.map(async (s) => ({
         stream: s,
-        real: real ?? 0,
-        hasVideo: reason === null,
-      };
-    }).filter((candidate) => candidate.hasVideo);
+        real: await probeRealResolution(s),
+      }))
+    );
+    const candidates = batch
+      .map((s, i) => {
+        const settled = probed[i];
+        const real = settled.status === 'fulfilled' ? settled.value.real : null;
+        const reason =
+          real !== null && real > 0
+            ? null
+            : settled.status === 'rejected' || real === null
+              ? 'probe_failed'
+              : 'no_video_track';
+        if (reason) {
+          failures.push({
+            filename: s.filename,
+            url: makeUrlLogSafe(s.url!),
+            reason,
+            kind: videoFailureKind(s.url!, settled),
+          });
+        }
+        logger.debug(
+          {
+            filename: s.filename,
+            url: makeUrlLogSafe(s.url!),
+            namedResolution: namedResolution(s),
+            probedResolution: real,
+            size: s.size,
+            reason,
+          },
+          reason
+            ? 'selectMuxPair: video candidate rejected'
+            : 'selectMuxPair: video candidate confirmed'
+        );
+        diag?.video(s);
+        // Only a confirmed ffprobe resolution accepts the candidate; the
+        // filename is never proof of a playable video track.
+        return {
+          stream: s,
+          real: real ?? 0,
+          hasVideo: reason === null,
+        };
+      })
+      .filter((candidate) => candidate.hasVideo);
     candidates.sort((a, b) => {
       if (b.real !== a.real) return b.real - a.real;
       const sizeA = a.stream.size ?? 0;
@@ -356,15 +707,23 @@ async function probeAudioTrackIndex(
   const headers = stream.requestHeaders ?? stream.responseHeaders;
   const cacheKey = JSON.stringify([preferred, url]);
   const cached = probeAudioTrackCache.get(cacheKey);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    mergeSnapshot(url, { cached: true });
+    return cached;
+  }
   const controller = new AbortController();
   const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
+  const openStarted = Date.now();
   const input = await openProbedInput(url, controller.signal, headers)
     .catch((error) => {
       throw new AudioTrackProbeError(error);
     })
-    .finally(() => clearTimeout(openTimeout));
+    .finally(() => {
+      clearTimeout(openTimeout);
+      mergeSnapshot(url, { openMs: Date.now() - openStarted });
+    });
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const probeStarted = Date.now();
   try {
     return await withLoopbackUrl(
       input.file,
@@ -379,7 +738,7 @@ async function probeAudioTrackIndex(
     ).then((info) => {
       const audios = (info?.tracks ?? []).filter(
         (t): t is Extract<NonNullable<typeof info>['tracks'][number], { type: 'audio' }> =>
-          t.type === 'audio'
+            t.type === 'audio'
       );
       const languages = audios.map((t) => t.language ?? '');
       const language =
@@ -393,6 +752,20 @@ async function probeAudioTrackIndex(
       if (input.file.hlsUrl && selectedCodec) {
         setHlsAudioCodec(input.file.hlsUrl, selectedCodec);
       }
+      mergeSnapshot(url, {
+        probeMs: Date.now() - probeStarted,
+        cached: false,
+        audioTracks: audios.length,
+        audioTrackInfo: audios.map((t) => ({
+          index: t.index,
+          language: t.language ?? null,
+          codec: t.codec ?? null,
+          channels: t.channels ?? null,
+          default: t.default ?? null,
+          forced: t.forced ?? null,
+          selected: t === target,
+        })),
+      });
       logger.info(
         {
           url: makeUrlLogSafe(url),
@@ -503,6 +876,8 @@ interface CandidateFailure {
   filename: string | undefined;
   url: string;
   reason: string;
+  /** Observed terminal state, when more is known than `reason` says. */
+  kind?: 'open_failed' | 'open_timeout' | 'probe_failed' | 'no_video_track';
 }
 
 /**
@@ -536,6 +911,7 @@ export async function selectMuxPairAsync(
     'selectMuxPairAsync: stream pool summary'
   );
 
+  const diag = new MuxDiagnostics();
   const videoPool = streams.filter((s) => s.url || s.torrent?.infoHash);
   if (withUrl.length === 0) {
     logger.warn(
@@ -549,6 +925,7 @@ export async function selectMuxPairAsync(
       },
       'selectMuxPairAsync: no mux pair'
     );
+    diag.emit('no_streams');
     return null;
   }
 
@@ -559,8 +936,9 @@ export async function selectMuxPairAsync(
     video,
     attempted: videoCandidatesAttempted,
     failures: videoFailures,
-  } = await selectVideoWithProbe(ranked);
+  } = await selectVideoWithProbe(ranked, diag);
   if (!video) {
+    diag.emit('no_video');
     logger.warn(
       {
         reason:
@@ -581,6 +959,7 @@ export async function selectMuxPairAsync(
 
   // Audio candidates follow the same global ranking as video: the next best
   // unselected file comes first regardless of which source the video used.
+  diag.video(video);
   const audioPool = ranked
     .filter((s) => s !== video && !!s.url)
     .slice(0, MAX_PROBE_CANDIDATES);
@@ -589,6 +968,8 @@ export async function selectMuxPairAsync(
   for (let offset = 0; offset < audioPool.length; offset += PROBE_CANDIDATES) {
     const batch = audioPool.slice(offset, offset + PROBE_CANDIDATES);
     audioCandidatesAttempted += batch.length;
+    for (const audio of batch)
+      diag.add(audio, 'audio', ranked.indexOf(audio) + 1);
     const probed = await Promise.allSettled(
       batch.map((audio) => probeAudioTrackIndex(audio, preferred))
     );
@@ -605,6 +986,7 @@ export async function selectMuxPairAsync(
           url: makeUrlLogSafe(audio.url!),
           reason,
         });
+        diag.audio(audio, undefined);
         logger.warn(
           { filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason },
           'selectMuxPairAsync: audio candidate rejected'
@@ -618,6 +1000,7 @@ export async function selectMuxPairAsync(
           url: makeUrlLogSafe(audio.url!),
           reason: 'no_audio_track',
         });
+        diag.audio(audio, audioTrack);
         logger.warn(
           {
             filename: audio.filename,
@@ -634,6 +1017,7 @@ export async function selectMuxPairAsync(
           url: makeUrlLogSafe(audio.url!),
           reason: 'no_matching_language',
         });
+        diag.audio(audio, audioTrack);
         logger.warn(
           {
             filename: audio.filename,
@@ -645,6 +1029,9 @@ export async function selectMuxPairAsync(
         );
         continue;
       }
+      diag.audio(audio, audioTrack);
+      diag.selected(video, audio, audioTrack.index, audioTrack.language);
+      diag.emit('pair');
       logger.debug(
         {
           videoUrl: makeUrlLogSafe(video.url!),
@@ -686,6 +1073,7 @@ export async function selectMuxPairAsync(
     },
     'selectMuxPairAsync: no mux pair'
   );
+  diag.emit('no_audio');
   return null;
 }
 

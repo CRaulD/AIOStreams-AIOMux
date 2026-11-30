@@ -27,6 +27,8 @@ import { withLoopbackUrl } from '../media-info/loopback.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
 import type { ParsedStream } from '../db/schemas.js';
+import { logRingBuffer } from '../logging/ring-buffer.js';
+import { setLogLevel } from '../logging/logger.js';
 
 function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
   return {
@@ -526,6 +528,157 @@ describe('selectMuxPairAsync', () => {
       assert.equal(pair.video, realVideo);
       assert.equal(pair.audio, audioOnly);
     } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+  /** Capture the per-selection diagnostics event from the shared log ring. */
+  function collectDiagnostics(): {
+    lines: Record<string, unknown>[];
+    stop: () => void;
+  } {
+    const previous = process.env.LOG_LEVEL;
+    setLogLevel('info');
+    const lines: Record<string, unknown>[] = [];
+    const onLine = (rec: { line: string }) => {
+      if (rec.line.includes('selectMuxPairAsync: diagnostics')) {
+        lines.push(JSON.parse(rec.line) as Record<string, unknown>);
+      }
+    };
+    logRingBuffer.bus.on('line', onLine);
+    return {
+      lines,
+      stop: () => {
+        logRingBuffer.bus.removeListener('line', onLine);
+        setLogLevel(previous ?? 'error');
+      },
+    };
+  }
+
+  it('reports a candidate without a video track as no_video_track', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startSelectionProbeServer(new Map([
+      ['/video.mp4', media.video],
+      ['/audio-only.mp4', media.audio],
+    ]));
+    const capture = collectDiagnostics();
+    try {
+      const audioOnly = selectionProbeStream(`${base}/audio-only.mp4`, '2160p');
+      const video = selectionProbeStream(`${base}/video.mp4`, '1080p');
+      const pair = await selectMuxPairAsync([audioOnly, video]);
+      assert.ok(pair);
+      assert.equal(pair.video, video);
+
+      const summary = capture.lines.at(-1);
+      assert.ok(summary, 'one diagnostics event expected');
+      const candidates = summary.candidates as Record<string, unknown>[];
+      const rejected = candidates.find(
+        (c) => c.path === '/audio-only.mp4' && c.role === 'video'
+      );
+      assert.ok(rejected);
+      assert.equal(rejected.status, 'no_video_track');
+      assert.equal(rejected.videoTracks, 0);
+    } finally {
+      capture.stop();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('reports an untagged audio track as audio_present_unlabelled', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'mux-unlabelled-'));
+    const untaggedFile = join(dir, 'untagged.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=300:duration=1',
+      '-c:a', 'aac', '-movflags', '+faststart', untaggedFile,
+    ]);
+    const media = getSelectionProbeMedia();
+    const padded = Buffer.concat([
+      readFileSync(untaggedFile),
+      Buffer.alloc(17 * 1024 * 1024),
+    ]);
+    const { server, base } = await startSelectionProbeServer(new Map([
+      ['/audio-pt.mp4', media.audio],
+      ['/video.mp4', media.video],
+      ['/untagged.mp4', padded],
+    ]));
+    const capture = collectDiagnostics();
+    try {
+      const video = selectionProbeStream(`${base}/video.mp4`, '1080p');
+      const ptAudio = selectionProbeStream(`${base}/audio-pt.mp4`, '576p', true);
+      const untagged = selectionProbeStream(`${base}/untagged.mp4`, '720p', true);
+      const pair = await selectMuxPairAsync([video, untagged, ptAudio]);
+      assert.ok(pair);
+      assert.equal(pair.audio, ptAudio);
+
+      const summary = capture.lines.at(-1);
+      assert.ok(summary, 'one diagnostics event expected');
+      const candidates = summary.candidates as Record<string, unknown>[];
+      const row = candidates.find(
+        (c) => c.path === '/untagged.mp4' && c.role === 'audio'
+      );
+      assert.ok(row);
+      assert.equal(row.status, 'audio_present_unlabelled');
+      assert.equal(row.audioTracks, 1);
+      const info = row.audioTrackInfo as { language: string | null }[];
+      assert.equal(info.length, 1);
+      assert.equal(info[0].language, 'und');
+    } finally {
+      capture.stop();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('never leaks the query string, psig or credentials of a sensitive host', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const SECRET = 'psig-super-secret-signature';
+    const TOKEN = 'token-do-not-log';
+    const USER = 'user-name-here';
+    const PASS = 'pass-sup3r-s3cret';
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const auth = Buffer.from(`${USER}:${PASS}`).toString('base64');
+    const base = `http://127.0.0.1:${port}`;
+    const capture = collectDiagnostics();
+    try {
+      const sensitive = {
+        ...selectionProbeStream(`${base}/dead`, '2160p', true),
+        url: `${base}/dead/movie.mkv?token=${TOKEN}&psig=${SECRET}`,
+        requestHeaders: { authorization: `Basic ${auth}` },
+      } as ParsedStream;
+      const video = selectionProbeStream(`${base}/dead-video.mp4`, '1080p');
+      const pair = await selectMuxPairAsync([sensitive, video]);
+      assert.equal(pair, null);
+
+      const summary = capture.lines.at(-1);
+      assert.ok(summary, 'one diagnostics event expected');
+      const serialized = JSON.stringify(summary);
+      for (const secret of [SECRET, TOKEN, USER, PASS, auth]) {
+        assert.ok(!serialized.includes(secret), `leaked ${secret}`);
+      }
+      const candidates = summary.candidates as Record<string, unknown>[];
+      const row = candidates.find((c) => c.path === '/dead/movie.mkv');
+      assert.ok(row, 'host and path are kept');
+      assert.equal(row.host, '127.0.0.1');
+    } finally {
+      capture.stop();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
