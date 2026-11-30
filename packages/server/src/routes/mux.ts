@@ -87,10 +87,36 @@ async function withFfmpegMux(
 
 router.get('/:sessionId', async (req: Request, res: Response) => {
   const sessionId = String(req.params.sessionId);
-  const session = muxRegistry.get(sessionId);
+  let session = muxRegistry.get(sessionId);
   if (!session) {
     res.status(404).json({ error: 'Mux session not found or expired' });
     return;
+  }
+
+  if (session.pending) {
+    try {
+      session = await muxRegistry.resolve(sessionId);
+    } catch (error) {
+      const deadline =
+        error instanceof Error && error.message === 'deadline_exceeded';
+      logger.warn(
+        { sessionId, outcome: deadline ? 'deadline_exceeded' : 'failed' },
+        'Stream Merge pending selection failed'
+      );
+      res.status(deadline ? 504 : 502).json({
+        error: deadline
+          ? 'Stream Merge selection exceeded the 45 second deadline'
+          : 'Stream Merge could not confirm a playable video and audio pair',
+      });
+      return;
+    }
+    if (!session) {
+      res.status(502).json({
+        error: 'Stream Merge could not confirm a playable video and audio pair',
+      });
+      return;
+    }
+    if (res.destroyed) return;
   }
 
   // For file inputs, ffmpeg can't fetch signed addon URLs itself (403), so

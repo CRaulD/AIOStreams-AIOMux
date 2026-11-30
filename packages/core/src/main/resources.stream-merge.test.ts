@@ -13,7 +13,11 @@ import type { ParsedStream, UserData } from '../db/schemas.js';
 import type { StreamContext } from '../streams/index.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
-import { injectMuxStreams } from '../mux/inject.js';
+import {
+  injectMuxStreams,
+  injectStreamMergeStreams,
+} from '../mux/inject.js';
+import { muxRegistry } from '../mux/index.js';
 import { evaluateProxyStream } from '../streams/proxifier.js';
 
 function makeStream(overrides: Partial<ParsedStream> = {}): ParsedStream {
@@ -42,6 +46,10 @@ function makeStream(overrides: Partial<ParsedStream> = {}): ParsedStream {
     },
     ...overrides,
   };
+}
+
+function resolveMerge(stream: ParsedStream) {
+  return muxRegistry.resolve(stream.id.replace('stream-merge-', ''));
 }
 
 function hasBinary(name: string): boolean {
@@ -153,15 +161,16 @@ describe('Stream Merge pipeline', () => {
     assert.deepEqual(result.streams, streams);
   });
 
-  it('adds no merge when no valid pair exists', async (t) => {
+  it('keeps the merge pending when no valid pair exists', async (t) => {
     setServerGate(t, true);
     const streams = [makeStream(), port1Audio('English', 'eng')];
     const { sortedStreams } = await runPipeline(streams, { enabled: true });
-    assert.equal(sortedStreams.length, 2);
-    assert.equal(
-      sortedStreams.some((stream) => stream.addon.name === 'Stream Merge'),
-      false
+    assert.equal(sortedStreams.length, 3);
+    const merged = sortedStreams.find(
+      (stream) => stream.addon.name === 'Stream Merge'
     );
+    assert.ok(merged);
+    assert.equal(await resolveMerge(merged), null);
   });
 
   it('does not fall back when the override language has no track', async (t) => {
@@ -171,11 +180,84 @@ describe('Stream Merge pipeline', () => {
       enabled: true,
       language: 'Spanish',
     });
-    assert.equal(sortedStreams.length, 2);
-    assert.equal(
-      sortedStreams.some((stream) => stream.addon.name === 'Stream Merge'),
-      false
+    assert.equal(sortedStreams.length, 3);
+    const merged = sortedStreams.find(
+      (stream) => stream.addon.name === 'Stream Merge'
     );
+    assert.ok(merged);
+    assert.equal(await resolveMerge(merged), null);
+  });
+
+  it('returns a pinned pending merge without waiting for slow probes', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const requests: string[] = [];
+    const server = createServer(async (req, res) => {
+      requests.push(req.url ?? '');
+      await gate;
+      res.writeHead(500).end();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve)
+    );
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio.mkv`;
+    const synthetic = makeStream({
+      url: `${base}/synthetic.mkv`,
+      filename: 'Synthetic.2160p.mkv',
+      indexer: 'streammux',
+      parsedFile: {
+        resolution: '2160p',
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['Portuguese'],
+      },
+    });
+    synthetic.addon.preset.type = 'streammux';
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      const result = await Promise.race([
+        injectStreamMergeStreams(
+          [video, audio, synthetic],
+          'http://localhost:3000',
+          undefined,
+          undefined,
+          true
+        ),
+        new Promise<never>((_resolve, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error('injection waited for selection')),
+            250
+          );
+        }),
+      ]);
+      clearTimeout(timeout);
+      assert.equal(result.length, 4);
+      const merged = result.at(-1)!;
+      assert.equal(merged.indexer, 'streammerge');
+      assert.equal(merged.filename, video.filename);
+      assert.equal(merged.addon.pinPosition, 'top');
+      assert.match(merged.originalDescription!, /Stream Merge pending/);
+      assert.match(
+        merged.originalDescription!,
+        /validated when playback starts; no pair is confirmed yet/
+      );
+
+      release();
+      assert.equal(await resolveMerge(merged), null);
+      assert.equal(requests.includes('/synthetic.mkv'), false);
+    } finally {
+      clearTimeout(timeout);
+      release();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('keeps Stream Merge out of legacy MUX donor selection', async () => {
@@ -294,7 +376,12 @@ describe('Stream Merge pipeline', () => {
         enabled: true,
         language: 'Spanish',
       });
-      assert.equal(mismatched.sortedStreams.length, 2);
+      assert.equal(mismatched.sortedStreams.length, 3);
+      const mismatchMerged = mismatched.sortedStreams.find(
+        (stream) => stream.addon.name === 'Stream Merge'
+      );
+      assert.ok(mismatchMerged);
+      assert.equal(await resolveMerge(mismatchMerged), null);
 
       const fallback = await runPipeline(
         [video, audio],
@@ -305,7 +392,12 @@ describe('Stream Merge pipeline', () => {
         (stream) => stream.addon.name === 'Stream Merge'
       );
       assert.ok(fallbackMerged);
-      assert.match(fallbackMerged.originalDescription!, /Audio Portuguese/);
+      assert.match(fallbackMerged.originalDescription!, /Audio Spanish/);
+      assert.match(fallbackMerged.originalDescription!, /pending/);
+      const fallbackReady = await resolveMerge(fallbackMerged);
+      assert.ok(fallbackReady);
+      assert.equal(fallbackReady.audioUrl, audio.url);
+      assert.equal(fallbackReady.audioTrackIndex, 0);
 
       audio.parsedFile!.languages = ['Portuguese'];
       audio.parsedFile!.audioTracks = [{ lang: 'por', channels: '2.0' }];
@@ -356,7 +448,12 @@ describe('Stream Merge pipeline', () => {
       assert.equal(merged.service, undefined);
       assert.match(merged.url!, /\/mux\/[0-9a-f-]+$/);
       assert.match(merged.originalDescription!, /Video Addon/);
-      assert.match(merged.originalDescription!, /Audio Addon \/ realdebrid/);
+      assert.match(merged.originalDescription!, /no pair is confirmed yet/);
+      assert.doesNotMatch(merged.originalDescription!, /Audio Addon/);
+      const ready = await resolveMerge(merged);
+      assert.ok(ready);
+      assert.equal(ready.audioTrackIndex, 0);
+      assert.equal(ready.audioUrl, audio.url);
       assert.ok(result.streams.includes(merged));
       assert.equal(
         result.streams.some(

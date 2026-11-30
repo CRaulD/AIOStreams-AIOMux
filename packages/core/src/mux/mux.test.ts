@@ -868,6 +868,50 @@ describe('selectMuxPairAsync', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('aborts pending probes and reports deadline_exceeded', async () => {
+    const diagnostics = collectDiagnostics();
+    let requestStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      requestStarted = resolve;
+    });
+    let closed = 0;
+    const server = createServer((_req, res) => {
+      res.on('close', () => {
+        if (!res.writableEnded) closed++;
+      });
+      requestStarted();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve)
+    );
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    const controller = new AbortController();
+    try {
+      const selection = selectMuxPairAsync(
+        [
+          selectionProbeStream(`${base}/video.mkv`, '1080p'),
+          selectionProbeStream(`${base}/audio.mkv`, undefined, true),
+        ],
+        { signal: controller.signal }
+      );
+      await started;
+      controller.abort(new Error('deadline_exceeded'));
+      await assert.rejects(selection, /deadline_exceeded/);
+      for (let attempt = 0; closed === 0 && attempt < 50; attempt++) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      }
+      assert.ok(closed > 0, 'the origin request was cancelled');
+      assert.ok(
+        diagnostics.lines.some((line) => line.outcome === 'deadline_exceeded')
+      );
+    } finally {
+      diagnostics.stop();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe('MuxRegistry', () => {
@@ -879,6 +923,73 @@ describe('MuxRegistry', () => {
     assert.equal(session.videoUrl, 'https://example.com/v.mkv');
     assert.equal(session.audioUrl, 'https://example.com/a.mkv');
     assert.equal(registry.get('nonexistent'), null);
+  });
+
+  it('shares one pending selection and fills a confirmed ready session', async () => {
+    const registry = new MuxRegistry();
+    let runs = 0;
+    let finish!: (pair: {
+      video: ParsedStream;
+      audio: ParsedStream;
+      audioTrackIndex: number;
+      audioLanguage: string;
+    }) => void;
+    const selected = new Promise<Parameters<typeof finish>[0]>((resolve) => {
+      finish = resolve;
+    });
+    const id = registry.createPending(
+      (async () => {
+        runs++;
+        return selected;
+      })()
+    );
+    const video = makeStream({
+      url: 'https://example.com/v.mkv',
+      requestHeaders: { 'x-video': 'yes' },
+    });
+    const audio = makeStream({
+      url: 'https://example.com/a.mkv',
+      requestHeaders: { 'x-audio': 'yes' },
+    });
+    const first = registry.resolve(id);
+    const second = registry.resolve(id);
+    finish({ video, audio, audioTrackIndex: 1, audioLanguage: 'Portuguese' });
+    const [ready, sameReady] = await Promise.all([first, second]);
+
+    assert.equal(runs, 1);
+    assert.strictEqual(ready, sameReady);
+    assert.equal(ready?.videoUrl, video.url);
+    assert.equal(ready?.audioUrl, audio.url);
+    assert.equal(ready?.audioTrackIndex, 1);
+    assert.deepEqual(ready?.videoHeaders, { 'x-video': 'yes' });
+    assert.deepEqual(ready?.audioHeaders, { 'x-audio': 'yes' });
+    assert.equal(ready?.pending, undefined);
+    assert.strictEqual(await registry.resolve(id), ready);
+  });
+
+  it('memoizes a null selection without creating a ready session', async () => {
+    const registry = new MuxRegistry();
+    let runs = 0;
+    const id = registry.createPending(
+      (async () => {
+        runs++;
+        return null;
+      })()
+    );
+    assert.ok(registry.get(id)?.pending);
+    assert.equal(await registry.resolve(id), null);
+    assert.equal(await registry.resolve(id), null);
+    assert.equal(runs, 1);
+    assert.ok(registry.get(id)?.pending, 'session remains pending, not ready');
+  });
+
+  it('memoizes selection failures without an unhandled rejection', async () => {
+    const registry = new MuxRegistry();
+    const failure = new Error('deadline_exceeded');
+    const id = registry.createPending(Promise.reject(failure));
+    await assert.rejects(registry.resolve(id), (error) => error === failure);
+    await assert.rejects(registry.resolve(id), (error) => error === failure);
+    assert.ok(registry.get(id)?.pending);
   });
 });
 

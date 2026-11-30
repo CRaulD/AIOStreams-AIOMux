@@ -321,6 +321,17 @@ function compareScores(a: number[], b: number[]): number {
   return 0;
 }
 
+function rankMuxCandidates(streams: ParsedStream[]): ParsedStream[] {
+  return streams
+    .filter((stream) => stream.url || stream.torrent?.infoHash)
+    .sort((a, b) => compareScores(videoScore(a), videoScore(b)));
+}
+
+/** Presentation only: playback still requires the strict async selection. */
+export function bestMuxVideo(streams: ParsedStream[]): ParsedStream | null {
+  return rankMuxCandidates(streams).find((stream) => !!stream.url) ?? null;
+}
+
 const probeResolutionCache = new Map<string, number>();
 
 export async function openProbedInput(
@@ -348,7 +359,8 @@ export async function openProbedInput(
  * positive probed height confirms a video; failures are never cached.
  */
 async function probeRealResolution(
-  stream: ParsedStream
+  stream: ParsedStream,
+  parentSignal?: AbortSignal
 ): Promise<number | null> {
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
@@ -356,12 +368,15 @@ async function probeRealResolution(
   const cached = probeResolutionCache.get(url);
   if (cached !== undefined && cached > 0) return cached;
   const controller = new AbortController();
+  const signal = parentSignal
+    ? AbortSignal.any([controller.signal, parentSignal])
+    : controller.signal;
   // A cold CDN spent the old shared 8s opening the file, so ffprobe started
   // already aborted; only the probe is on that clock now.
   const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
   const openStarted = Date.now();
   try {
-    input = await openProbedInput(url, controller.signal, headers);
+    input = await openProbedInput(url, signal, headers);
   } catch (error) {
     mergeSnapshot(url, {
       openMs: Date.now() - openStarted,
@@ -382,7 +397,7 @@ async function probeRealResolution(
         probeMediaInfo(
           'ffprobe',
           loopUrl,
-          controller.signal,
+          signal,
           input.file.hlsUrl ? headers : undefined
         ),
       input.sequential
@@ -569,9 +584,21 @@ class MuxDiagnostics {
   }
 }
 
+function throwIfSelectionAborted(
+  signal: AbortSignal | undefined,
+  diag: MuxDiagnostics
+): void {
+  if (!signal?.aborted) return;
+  diag.emit('deadline_exceeded');
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : new Error('deadline_exceeded');
+}
+
 async function selectVideoWithProbe(
   ranked: ParsedStream[],
-  diag?: MuxDiagnostics
+  diag: MuxDiagnostics,
+  signal?: AbortSignal
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -581,15 +608,17 @@ async function selectVideoWithProbe(
   let attempted = 0;
   const failures: CandidateFailure[] = [];
   for (let offset = 0; offset < pool.length; offset += PROBE_CANDIDATES) {
+    throwIfSelectionAborted(signal, diag);
     const batch = pool.slice(offset, offset + PROBE_CANDIDATES);
     attempted += batch.length;
     batch.forEach((s, index) => diag?.add(s, 'video', offset + index + 1));
     const probed = await Promise.allSettled(
       batch.map(async (s) => ({
         stream: s,
-        real: await probeRealResolution(s),
+        real: await probeRealResolution(s, signal),
       }))
     );
+    throwIfSelectionAborted(signal, diag);
     const candidates = batch
       .map((s, i) => {
         const settled = probed[i];
@@ -700,7 +729,8 @@ function preferredLanguagesOf(
 async function probeAudioTrackIndex(
   stream: ParsedStream,
   languages?: string[],
-  language?: string
+  language?: string,
+  parentSignal?: AbortSignal
 ): Promise<AudioTrackProbe> {
   const preferred = preferredLanguagesOf(languages, language);
   const url = stream.url!;
@@ -712,9 +742,12 @@ async function probeAudioTrackIndex(
     return cached;
   }
   const controller = new AbortController();
+  const signal = parentSignal
+    ? AbortSignal.any([controller.signal, parentSignal])
+    : controller.signal;
   const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
   const openStarted = Date.now();
-  const input = await openProbedInput(url, controller.signal, headers)
+  const input = await openProbedInput(url, signal, headers)
     .catch((error) => {
       throw new AudioTrackProbeError(error);
     })
@@ -731,7 +764,7 @@ async function probeAudioTrackIndex(
         probeMediaInfo(
           'ffprobe',
           loopUrl,
-          controller.signal,
+          signal,
           input.file.hlsUrl ? headers : undefined
         ),
       input.sequential
@@ -848,9 +881,7 @@ export function selectMuxPair(
   }
 
   // Only streams with a URL can be muxed by ffmpeg.
-  const ranked = [...videoPool].sort((a, b) =>
-    compareScores(videoScore(a), videoScore(b))
-  );
+  const ranked = rankMuxCandidates(videoPool);
   const video = ranked.find((s) => !!s.url);
   if (!video) {
     logger.debug('selectMuxPair: no video stream with url, no mux pair');
@@ -886,19 +917,22 @@ interface CandidateFailure {
  * tracks are actually confirmed: video needs a real probed resolution, audio
  * needs a probed track in one of the preferred languages.
  */
+export interface MuxPair {
+  video: ParsedStream;
+  audio: ParsedStream;
+  audioTrackIndex: number;
+  audioLanguage: string;
+}
+
 export async function selectMuxPairAsync(
   streams: ParsedStream[],
   options: {
     languages?: string[];
     language?: string;
     requireLanguageTrack?: boolean;
+    signal?: AbortSignal;
   } = {}
-): Promise<{
-  video: ParsedStream;
-  audio: ParsedStream;
-  audioTrackIndex: number;
-  audioLanguage: string;
-} | null> {
+): Promise<MuxPair | null> {
   const preferred = preferredLanguagesOf(options.languages, options.language);
   const withUrl = streams.filter((s) => !!s.url);
   const ptStreams = withUrl.filter(isPortuguese);
@@ -912,6 +946,7 @@ export async function selectMuxPairAsync(
   );
 
   const diag = new MuxDiagnostics();
+  throwIfSelectionAborted(options.signal, diag);
   const videoPool = streams.filter((s) => s.url || s.torrent?.infoHash);
   if (withUrl.length === 0) {
     logger.warn(
@@ -929,14 +964,12 @@ export async function selectMuxPairAsync(
     return null;
   }
 
-  const ranked = [...videoPool].sort((a, b) =>
-    compareScores(videoScore(a), videoScore(b))
-  );
+  const ranked = rankMuxCandidates(videoPool);
   const {
     video,
     attempted: videoCandidatesAttempted,
     failures: videoFailures,
-  } = await selectVideoWithProbe(ranked, diag);
+  } = await selectVideoWithProbe(ranked, diag, options.signal);
   if (!video) {
     diag.emit('no_video');
     logger.warn(
@@ -966,13 +999,17 @@ export async function selectMuxPairAsync(
   let audioCandidatesAttempted = 0;
   const audioFailures: CandidateFailure[] = [];
   for (let offset = 0; offset < audioPool.length; offset += PROBE_CANDIDATES) {
+    throwIfSelectionAborted(options.signal, diag);
     const batch = audioPool.slice(offset, offset + PROBE_CANDIDATES);
     audioCandidatesAttempted += batch.length;
     for (const audio of batch)
       diag.add(audio, 'audio', ranked.indexOf(audio) + 1);
     const probed = await Promise.allSettled(
-      batch.map((audio) => probeAudioTrackIndex(audio, preferred))
+      batch.map((audio) =>
+        probeAudioTrackIndex(audio, preferred, undefined, options.signal)
+      )
     );
+    throwIfSelectionAborted(options.signal, diag);
     for (let i = 0; i < batch.length; i++) {
       const audio = batch[i];
       const settled = probed[i];
@@ -1077,6 +1114,10 @@ export async function selectMuxPairAsync(
   return null;
 }
 
+type PendingMuxSelection =
+  | { selection: MuxPair | null }
+  | { error: Error };
+
 interface MuxSession {
   videoUrl: string;
   audioUrl: string;
@@ -1084,6 +1125,7 @@ interface MuxSession {
   videoHeaders?: Record<string, string>;
   audioHeaders?: Record<string, string>;
   createdAt: number;
+  pending?: Promise<PendingMuxSelection>;
 }
 
 export class MuxRegistry {
@@ -1108,6 +1150,32 @@ export class MuxRegistry {
     return sessionId;
   }
 
+  createPending(selection: Promise<MuxPair | null>): string {
+    const sessionId = randomUUID();
+    const session: MuxSession = {
+      videoUrl: '',
+      audioUrl: '',
+      audioTrackIndex: null,
+      createdAt: Date.now(),
+      // Normalize rejection immediately: a failed background scan must never
+      // become an unhandled rejection when nobody clicks the pending stream.
+      pending: selection.then(
+        (value) => ({ selection: value }),
+        (error) => ({
+          error: error instanceof Error ? error : new Error(String(error)),
+        })
+      ),
+    };
+    this.sessions.set(sessionId, session);
+    const expiry = setTimeout(() => {
+      if (this.sessions.get(sessionId) === session) {
+        this.sessions.delete(sessionId);
+      }
+    }, MUX_TTL_MS);
+    expiry.unref();
+    return sessionId;
+  }
+
   get(sessionId: string): MuxSession | null {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
@@ -1115,6 +1183,24 @@ export class MuxRegistry {
       this.sessions.delete(sessionId);
       return null;
     }
+    return session;
+  }
+
+  async resolve(sessionId: string): Promise<MuxSession | null> {
+    const session = this.get(sessionId);
+    if (!session?.pending) return session;
+    const result = await session.pending;
+    if (this.sessions.get(sessionId) !== session) return null;
+    if ('error' in result) throw result.error;
+    if (!result.selection) return null;
+
+    const { video, audio, audioTrackIndex } = result.selection;
+    session.videoUrl = video.url!;
+    session.audioUrl = audio.url!;
+    session.videoHeaders = video.requestHeaders ?? video.responseHeaders;
+    session.audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
+    session.audioTrackIndex = audioTrackIndex;
+    delete session.pending;
     return session;
   }
 }

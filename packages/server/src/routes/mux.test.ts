@@ -1,5 +1,6 @@
 import { after, before, it } from 'node:test';
 import assert from 'node:assert/strict';
+import type { MuxPair } from '@aiostreams/core';
 import express from 'express';
 import { execFileSync } from 'node:child_process';
 import {
@@ -266,6 +267,56 @@ it('plays file video with direct HLS audio through the route', { timeout: 60_000
     ),
     'the file input should keep using its session headers'
   );
+});
+
+it('resolves a pending session before using the unchanged playback path', async () => {
+  const { muxRegistry } = await import('@aiostreams/core');
+  const sourcePort = (sourceServer.address() as AddressInfo).port;
+  const id = muxRegistry.createPending(
+    Promise.resolve({
+      video: {
+        url: `http://127.0.0.1:${sourcePort}/video.mp4`,
+      } as MuxPair['video'],
+      audio: {
+        url: `http://127.0.0.1:${sourcePort}/audio.mp4`,
+      } as MuxPair['audio'],
+      audioTrackIndex: 0,
+      audioLanguage: 'Portuguese',
+    })
+  );
+  const url = new URL(`/mux/${id}`, muxUrl).toString();
+  const probed = await fetchAndProbe('pending-ready.mkv', url);
+  assert.deepEqual(
+    probed.streams.map((stream) => stream.codec_type).sort(),
+    ['audio', 'video']
+  );
+  assert.equal(muxRegistry.get(id)?.audioTrackIndex, 0);
+  assert.equal(muxRegistry.get(id)?.pending, undefined);
+});
+
+it('returns 502 and keeps a failed pending selection memoized', async () => {
+  const { muxRegistry } = await import('@aiostreams/core');
+  const id = muxRegistry.createPending(Promise.resolve(null));
+  const url = new URL(`/mux/${id}`, muxUrl);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await fetch(url);
+    assert.equal(response.status, 502);
+    const body = (await response.json()) as { error: string };
+    assert.match(body.error, /could not confirm a playable video and audio pair/);
+  }
+  assert.ok(muxRegistry.get(id)?.pending);
+});
+
+it('returns 504 when the pending selection reaches its deadline', async () => {
+  const { muxRegistry } = await import('@aiostreams/core');
+  const id = muxRegistry.createPending(
+    Promise.reject(new Error('deadline_exceeded'))
+  );
+  const response = await fetch(new URL(`/mux/${id}`, muxUrl));
+  assert.equal(response.status, 504);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /45 second deadline/);
+  assert.ok(muxRegistry.get(id)?.pending);
 });
 
 it('returns 410 with a refresh instruction when a signed origin dies before playback', async () => {

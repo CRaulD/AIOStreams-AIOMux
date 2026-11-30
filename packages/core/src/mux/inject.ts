@@ -1,8 +1,9 @@
 import type { Addon, ParsedStream, UserData } from '../db/schemas.js';
 import { createLogger } from '../utils/index.js';
-import { muxRegistry, selectMuxPairAsync } from './index.js';
+import { bestMuxVideo, muxRegistry, selectMuxPairAsync } from './index.js';
 
 const logger = createLogger('mux');
+const STREAM_MERGE_SELECTION_TIMEOUT_MS = 45_000;
 
 const MUX_ADDON = {
   instanceId: 'streammux',
@@ -89,55 +90,60 @@ export async function injectStreamMergeStreams(
   const preferred = language
     ? [language]
     : languages?.filter(Boolean) ?? [];
-  const pair = await selectMuxPairAsync(streams, {
+  const candidates = streams.filter(
+    (stream) =>
+      !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
+      !['streammerge', 'streammux'].includes(stream.indexer ?? '')
+  );
+  const video = bestMuxVideo(candidates);
+  if (!video) return streams;
+  const label = language ?? preferred[0] ?? 'Portuguese';
+
+  const selectionAbort = new AbortController();
+  const deadline = setTimeout(
+    () => selectionAbort.abort(new Error('deadline_exceeded')),
+    STREAM_MERGE_SELECTION_TIMEOUT_MS
+  );
+  deadline.unref();
+  const selection = selectMuxPairAsync(candidates, {
     language,
     languages: preferred.length > 0 ? preferred : undefined,
-  });
-  if (!pair) return streams;
-  const label = pair.audioLanguage;
-
-  const sessionId = muxRegistry.create(
-    pair.video.url!,
-    pair.audio.url!,
-    pair.video.requestHeaders ?? pair.video.responseHeaders,
-    pair.audio.requestHeaders ?? pair.audio.responseHeaders,
-    pair.audioTrackIndex
-  );
+    signal: selectionAbort.signal,
+  }).finally(() => clearTimeout(deadline));
+  const sessionId = muxRegistry.createPending(selection);
 
   logger.info(
     {
       sessionId,
       language: label,
       languages: preferred,
-      videoFilename: pair.video.filename,
-      audioFilename: pair.audio.filename,
-      audioTrackIndex: pair.audioTrackIndex,
+      videoFilename: video.filename,
     },
-    'injecting Stream Merge stream'
+    'injecting pending Stream Merge stream'
   );
 
   const mergeStream: ParsedStream = {
     // Preserve every video-derived sort/SEL field, including precomputed scores.
-    ...pair.video,
+    ...video,
     id: `stream-merge-${sessionId}`,
     type: 'http',
     indexer: 'streammerge',
     url: `${baseUrl}/mux/${sessionId}`,
-    filename: pair.video.filename ?? `Stream Merge ${label}`,
+    filename: video.filename ?? `Stream Merge ${label}`,
     parsedFile: {
       audioChannels: [],
       visualTags: [],
       audioTags: [],
-      ...pair.video.parsedFile,
+      ...video.parsedFile,
       languages: [
-        ...new Set([...(pair.video.parsedFile?.languages ?? []), label]),
+        ...new Set([...(video.parsedFile?.languages ?? []), label]),
       ],
     },
     addon: pinToTop
       ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
       : STREAM_MERGE_ADDON,
     originalName: 'Stream Merge',
-    originalDescription: `Video [${describeOrigin(pair.video)}] + Audio ${label} [${describeOrigin(pair.audio)}]`,
+    originalDescription: `Stream Merge pending: Video [${describeOrigin(video)}]. Audio ${label} will be strictly validated when playback starts; no pair is confirmed yet.`,
     // The session owns source headers/playback; do not leak donor alternatives.
     service: undefined,
     proxied: undefined,
@@ -161,9 +167,9 @@ export async function injectStreamMergeStreams(
     message: undefined,
     error: undefined,
     // Filters/sort/limit see video-only metadata; /mux does the real A/V processing.
-    size: pair.video.size,
-    duration: pair.video.duration,
-    bitrate: pair.video.bitrate,
+    size: video.size,
+    duration: video.duration,
+    bitrate: video.bitrate,
   };
 
   return [...streams, mergeStream];
