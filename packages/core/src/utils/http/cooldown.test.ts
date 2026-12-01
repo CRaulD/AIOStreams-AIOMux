@@ -134,4 +134,75 @@ describe('makeRequest', () => {
     );
     assert.equal(hits, 1);
   });
+
+  test('reports the final URL and preserves headers on same-origin redirects', async (t) => {
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    const previous = getGlobalDispatcher();
+    setGlobalDispatcher(agent);
+    t.after(() => setGlobalDispatcher(previous));
+    const origin = agent.get('https://redirect.test');
+    origin
+      .intercept({ path: '/start', method: 'GET' })
+      .reply(302, '', { headers: { location: '/final' } });
+    origin.intercept({
+      path: '/final',
+      method: 'GET',
+      headers: {
+        authorization: 'Bearer f43-secret',
+        cookie: 'session=f43-secret',
+      },
+    }).reply(200, 'ok');
+
+    const response = await makeRequest('https://redirect.test/start', {
+      timeout: 1000,
+      headers: {
+        authorization: 'Bearer f43-secret',
+        cookie: 'session=f43-secret',
+      },
+    });
+    assert.equal(response.url, 'https://redirect.test/final');
+    assert.equal(await response.text(), 'ok');
+  });
+
+  test('reports the final URL and strips sensitive headers cross-origin', async (t) => {
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    const previous = getGlobalDispatcher();
+    setGlobalDispatcher(agent);
+    t.after(() => setGlobalDispatcher(previous));
+    agent
+      .get('https://redirect.test')
+      .intercept({ path: '/start', method: 'GET' })
+      .reply(302, '', {
+        headers: { location: 'https://cdn.test/final' },
+      });
+    let sentHeaders = '';
+    agent
+      .get('https://cdn.test')
+      .intercept({ path: '/final', method: 'GET' })
+      .reply((opts) => {
+        sentHeaders = JSON.stringify(opts.headers);
+        return { statusCode: 200, data: 'ok' };
+      });
+
+    const response = await makeRequest('https://redirect.test/start', {
+      timeout: 1000,
+      headers: {
+        authorization: 'Bearer f43-secret',
+        cookie: 'session=f43-secret',
+        'x-safe': 'kept',
+      },
+    });
+    assert.equal(response.url, 'https://cdn.test/final');
+    assert.equal(await response.text(), 'ok');
+    assert.match(sentHeaders, /x-safe/);
+    assert.doesNotMatch(sentHeaders, /authorization|cookie|f43-secret/i);
+  });
 });

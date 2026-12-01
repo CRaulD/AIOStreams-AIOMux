@@ -6,6 +6,9 @@ import {
 import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { Readable } from 'node:stream';
+import { createLogger } from '../utils/index.js';
+
+const logger = createLogger('media-info');
 
 export interface FileReader {
   size: number;
@@ -96,7 +99,16 @@ export async function withLoopbackUrl<T>(
       res.writeHead(404).end();
       return;
     }
-    serve(file, req, res, sequential).catch(() => {
+    serve(file, req, res, sequential).catch((error) => {
+      logger.warn(
+        {
+          method: req.method,
+          range: Boolean(req.headers.range),
+          sequential,
+          error: String(error),
+        },
+        'loopback reader failed'
+      );
       if (res.headersSent) res.destroy();
       else res.writeHead(502).end();
     });

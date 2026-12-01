@@ -99,6 +99,20 @@ function mockAudioOrder(
   });
 }
 
+function mockResolvedProbes(t: TestContext, redirected: boolean) {
+  t.mock.method(muxProbe, 'open', async (url: string) => ({
+    file: {
+      size: 32 * 1024 * 1024,
+      resolvedUrl: redirected
+        ? url.replace('-origin.f43.test', '-final.f43.test')
+        : url,
+      open: async () => Readable.from([]),
+    },
+    sequential: false,
+  }));
+  t.mock.method(muxProbe, 'mediaInfo', async () => media(true, 'por'));
+}
+
 function logLines(t: TestContext, marker: string) {
   const previous = process.env.LOG_LEVEL;
   setLogLevel('info');
@@ -926,5 +940,45 @@ describe('video reprioritisation (Fase 40)', () => {
     assert.ok(
       events.some((event) => event.reason === 'probe_circuit_fallback')
     );
+  });
+});
+
+describe('resolved redirect URLs (Fase 43)', () => {
+  it('uses final URLs only in the returned pair without mutating inputs or diagnostics', async (t) => {
+    const videoUrl = 'https://video-origin.f43.test/disposable';
+    const audioUrl = 'https://audio-origin.f43.test/disposable';
+    const video = stream(videoUrl, '1080p');
+    const audio = stream(audioUrl, '1080p', true);
+    mockResolvedProbes(t, true);
+    const events = diagnostics(t);
+
+    const pair = await selectMuxPairAsync([video, audio]);
+
+    assert.ok(pair);
+    assert.equal(pair.video.url, 'https://video-final.f43.test/disposable');
+    assert.equal(pair.audio.url, 'https://audio-final.f43.test/disposable');
+    assert.equal(pair.audioTrackIndex, 0);
+    assert.equal(pair.audioLanguage, 'Portuguese');
+    assert.notStrictEqual(pair.video, video);
+    assert.notStrictEqual(pair.audio, audio);
+    assert.equal(video.url, videoUrl);
+    assert.equal(audio.url, audioUrl);
+    const diagnostic = JSON.stringify(events);
+    assert.match(diagnostic, /video-origin\.f43\.test/);
+    assert.doesNotMatch(diagnostic, /-final\.f43\.test/);
+  });
+
+  it('keeps the original stream objects when there is no redirect', async (t) => {
+    const video = stream('https://video-origin.f43.test/video', '1080p');
+    const audio = stream('https://audio-origin.f43.test/audio', '1080p', true);
+    mockResolvedProbes(t, false);
+
+    const pair = await selectMuxPairAsync([video, audio]);
+
+    assert.ok(pair);
+    assert.strictEqual(pair.video, video);
+    assert.strictEqual(pair.audio, audio);
+    assert.equal(pair.audioTrackIndex, 0);
+    assert.equal(pair.audioLanguage, 'Portuguese');
   });
 });

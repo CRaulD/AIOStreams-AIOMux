@@ -395,3 +395,22 @@ it('rejects a mux session without a confirmed audio track index', async () => {
   const body = (await response.json()) as { error: string };
   assert.match(body.error, /Failed to fetch mux input from addon/);
 });
+
+it('returns 502 instead of an empty 200 when ffmpeg produces no stdout', async () => {
+  const bin = join(root, 'failing-ffmpeg');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'ffmpeg'), '#!/bin/sh\nexit 8\n', { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath ?? ''}`;
+  try {
+    const response = await fetch(
+      createRouteSession('/video.mp4', '/audio.mp4')
+    );
+    assert.equal(response.status, 502);
+    const body = (await response.json()) as { error: string };
+    assert.match(body.error, /Failed to fetch mux input from addon/);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  }
+});

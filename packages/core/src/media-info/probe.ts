@@ -22,6 +22,8 @@ const DEBOUNCE_MS = 5 * 60_000;
 
 export interface OpenedFile extends FileReader {
   name?: string;
+  /** Final response URL after redirects; internal playback metadata only. */
+  resolvedUrl?: string;
 }
 
 export interface ProbeTarget {

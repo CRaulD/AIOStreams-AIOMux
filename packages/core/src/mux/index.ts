@@ -6,7 +6,12 @@ import {
   makeUrlLogSafe,
   normaliseLanguage,
 } from '../utils/index.js';
-import { httpReader, httpSequentialReader } from '../media-info/readers.js';
+import {
+  httpReader,
+  httpSequentialReader,
+  NoRangedReadsError,
+  sequentialSource,
+} from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { probeMediaInfo } from '../media-info/ffprobe.js';
 import type { MediaInfoRecord } from '../media-info/record.js';
@@ -65,6 +70,7 @@ interface ProbeSnapshot {
     audioTrackCount: number | null;
   } | null;
   cached: boolean | null;
+  resolvedUrl?: string;
 }
 
 const MAX_PROBE_SNAPSHOTS = 1_000;
@@ -472,8 +478,12 @@ export async function openProbedInput(
     };
   } catch (err) {
     if (!String(err).includes('no ranged reads')) throw err;
+    const target = err instanceof NoRangedReadsError ? err.resolvedUrl : url;
+    const response = err instanceof NoRangedReadsError ? err.response : undefined;
     return {
-      file: await httpSequentialReader(url, signal, headers),
+      file: response
+        ? await sequentialSource(response, target, signal, headers ?? {}, url)
+        : await httpSequentialReader(target, signal, headers),
       sequential: true,
     };
   }
@@ -536,7 +546,10 @@ async function probeRealResolution(
   } finally {
     clearTimeout(openTimeout);
   }
-  mergeSnapshot(url, { openMs: Date.now() - openStarted });
+  mergeSnapshot(url, {
+    openMs: Date.now() - openStarted,
+    resolvedUrl: input.file.resolvedUrl,
+  });
   if (input.file.hlsUrl) {
     rememberBounded(
       probeHlsUrlCache,
@@ -772,6 +785,7 @@ async function selectVideoWithProbe(
   video: ParsedStream | undefined;
   attempted: number;
   failures: CandidateFailure[];
+  resolvedUrl?: string;
 }> {
   let remaining = ranked.filter(
     (s, index) =>
@@ -862,7 +876,12 @@ async function selectVideoWithProbe(
         },
         'selectMuxPair: video winner after probe'
       );
-      return { video: winner, attempted, failures };
+      return {
+        video: winner,
+        resolvedUrl: probeSnapshots.get(winner.url!)?.resolvedUrl,
+        attempted,
+        failures,
+      };
     }
     if (!reprioritized) {
       reprioritized = true;
@@ -892,6 +911,7 @@ interface AudioTrackProbe {
   languages: string[];
   hasAudio: boolean;
   assumed: boolean;
+  resolvedUrl?: string;
 }
 
 const probeAudioTrackCache = new Map<string, AudioTrackProbe>();
@@ -1075,10 +1095,14 @@ async function probeAudioTrackIndex(
       setHlsAudioCodec(hlsUrl, selection.target.codec);
     }
     mergeAudioSnapshot(url, selection, { cached: true });
-    if (selection.result.hasAudio && selection.result.index !== null) {
-      probeAudioTrackCache.set(cacheKey, selection.result);
+    const resolvedUrl = probeSnapshots.get(url)?.resolvedUrl;
+    const result = resolvedUrl
+      ? { ...selection.result, resolvedUrl }
+      : selection.result;
+    if (result.hasAudio && result.index !== null) {
+      probeAudioTrackCache.set(cacheKey, result);
     }
-    return selection.result;
+    return result;
   }
   const cached = probeAudioTrackCache.get(cacheKey);
   if (cached !== undefined) {
@@ -1111,6 +1135,7 @@ async function probeAudioTrackIndex(
       clearTimeout(openTimeout);
       mergeSnapshot(url, { openMs: Date.now() - openStarted });
     });
+  mergeSnapshot(url, { resolvedUrl: input.file.resolvedUrl });
   if (input.file.hlsUrl) {
     rememberBounded(
       probeHlsUrlCache,
@@ -1136,7 +1161,10 @@ async function probeAudioTrackIndex(
       if (!info) throw new Error('Audio probe returned no media info');
       rememberBounded(probeMediaInfoCache, url, info, MAX_PROBE_SNAPSHOTS);
       const selection = selectAudioTrack(info, preferred, trusted);
-      const { audios, target, result } = selection;
+      const { audios, target } = selection;
+      const result = input.file.resolvedUrl
+        ? { ...selection.result, resolvedUrl: input.file.resolvedUrl }
+        : selection.result;
       if (input.file.hlsUrl && target?.codec) {
         setHlsAudioCodec(input.file.hlsUrl, target.codec);
       }
@@ -1353,6 +1381,7 @@ async function selectMuxPairWithProbe(
   const ranked = rankMuxCandidates(videoPool);
   const {
     video,
+    resolvedUrl: videoResolvedUrl,
     attempted: videoCandidatesAttempted,
     failures: videoFailures,
   } = await selectVideoWithProbe(ranked, diag, options.signal);
@@ -1544,8 +1573,14 @@ async function selectMuxPairWithProbe(
         'selectMuxPairAsync: mux pair selected: video + audio track'
       );
       return {
-        video,
-        audio,
+        video:
+          videoResolvedUrl && videoResolvedUrl !== video.url
+            ? { ...video, url: videoResolvedUrl }
+            : video,
+        audio:
+          audioTrack.resolvedUrl && audioTrack.resolvedUrl !== audio.url
+            ? { ...audio, url: audioTrack.resolvedUrl }
+            : audio,
         audioTrackIndex: audioTrack.index,
         audioLanguage: audioTrack.language,
       };

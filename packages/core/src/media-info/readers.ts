@@ -1,7 +1,12 @@
 import { pipeline, Readable, Transform } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
+import type { Response } from 'undici';
 import { openUsenetFile } from '../usenet/integration/stream-session.js';
-import { makeRequest, rewriteRequestUrl } from '../utils/index.js';
+import {
+  CROSS_ORIGIN_SENSITIVE_HEADERS,
+  makeRequest,
+  rewriteRequestUrl,
+} from '../utils/index.js';
 import type { UsenetStreamToken } from '../usenet/integration/tokens.js';
 import {
   isOwnHostRedirect,
@@ -65,6 +70,19 @@ function contentRange(value: string | null) {
   return { start: Number(match[1]), end: Number(match[2]), size: Number(match[3]) };
 }
 
+function finalHeaders(
+  originalUrl: string,
+  finalUrl: string,
+  headers: Record<string, string>
+): Record<string, string> {
+  if (new URL(originalUrl).origin === new URL(finalUrl).origin) return headers;
+  return Object.fromEntries(
+    Object.entries(headers).filter(
+      ([name]) => !CROSS_ORIGIN_SENSITIVE_HEADERS.includes(name.toLowerCase())
+    )
+  );
+}
+
 /**
  * A server that ignores ranges can't be seeked, so it is refused, as is what
  * looks like an addon's error video.
@@ -74,14 +92,41 @@ export interface HttpReaderOptions {
   readCap?: number;
 }
 
+export class NoRangedReadsError extends Error {
+  constructor(
+    message: string,
+    readonly resolvedUrl: string,
+    readonly response?: Response
+  ) {
+    super(message);
+  }
+}
+
 export async function httpReader(
   url: string,
   signal: AbortSignal,
   headers: Record<string, string> = {},
   opts: HttpReaderOptions = {}
 ): Promise<OpenedFile> {
-  const hls = await detectHlsSource(url, signal, headers);
+  // Through makeRequest, so reads take the instance's proxy and host rules.
+  const read = (
+    target: string,
+    range: string,
+    readSignal: AbortSignal,
+    requestHeaders: Record<string, string> = headers
+  ) =>
+    makeRequest(target, {
+      timeout: 0,
+      signal: readSignal,
+      headers: { ...requestHeaders, Range: range },
+      ignoreRecursion: true,
+    });
+  const head = await read(url, 'bytes=0-0', signal);
+  const target = head.url || url;
+  const targetHeaders = finalHeaders(url, target, headers);
+  const hls = await detectHlsSource(target, signal, targetHeaders);
   if (hls) {
+    await head.body?.cancel().catch(() => undefined);
     return {
       size: 0,
       hlsUrl: hls.playlistUrl,
@@ -90,16 +135,6 @@ export async function httpReader(
       },
     };
   }
-  // Through makeRequest, so reads take the instance's proxy and host rules.
-  const read = (target: string, range: string, readSignal: AbortSignal) =>
-    makeRequest(target, {
-      timeout: 0,
-      signal: readSignal,
-      headers: { ...headers, Range: range },
-      ignoreRecursion: true,
-    });
-  const head = await read(url, 'bytes=0-0', signal);
-  await head.body?.cancel().catch(() => undefined);
   const headRange =
     head.status === 206
       ? contentRange(head.headers.get('content-range'))
@@ -109,10 +144,16 @@ export async function httpReader(
       ? headRange.size
       : undefined;
   if (!size) {
-    throw new Error(
-      `no ranged reads from ${new URL(url).host} (${head.status})`
+    if (head.status !== 200) {
+      await head.body?.cancel().catch(() => undefined);
+    }
+    throw new NoRangedReadsError(
+      `no ranged reads from ${new URL(url).host} (${head.status})`,
+      target,
+      head.status === 200 ? head : undefined
     );
   }
+  await head.body?.cancel().catch(() => undefined);
   const first = rewriteRequestUrl(new URL(url));
   first.hash = '';
   // undici builds our Response from status/headers only, so `url` is empty
@@ -127,16 +168,17 @@ export async function httpReader(
     contentDispositionName(head.headers.get('content-disposition')) ??
     pathName(head.url) ??
     pathName(url);
-  const target = head.url || url;
   let bytesRead = 0;
   return {
     size,
     name,
+    resolvedUrl: target,
     open: async (start, end, rangeSignal) => {
       const response = await read(
         target,
         `bytes=${start}-${end - 1}`,
-        AbortSignal.any([signal, rangeSignal])
+        AbortSignal.any([signal, rangeSignal]),
+        targetHeaders
       );
       const range = contentRange(response.headers.get('content-range'));
       const validRange =
@@ -177,44 +219,69 @@ export async function httpReader(
 }
 
 /** Reads a whole response from the start for hosts that reject Range. */
+export async function sequentialSource(
+  initial: Response,
+  target: string,
+  signal: AbortSignal,
+  headers: Record<string, string>,
+  originalUrl: string
+): Promise<OpenedFile> {
+  if (!initial.ok) {
+    await initial.body?.cancel().catch(() => undefined);
+    throw new Error(`sequential read failed (${initial.status})`);
+  }
+
+  const targetHeaders = finalHeaders(originalUrl, target, headers);
+  let pending: Response | undefined = initial;
+  return {
+    size: Number(initial.headers.get('content-length')) || 0,
+    name:
+      contentDispositionName(initial.headers.get('content-disposition')) ??
+      pathName(target) ??
+      pathName(originalUrl),
+    resolvedUrl: target,
+    open: async (start, _end, rangeSignal) => {
+      if (start !== 0) throw new Error('sequential reader cannot seek');
+      rangeSignal.throwIfAborted();
+      const initialResponse = pending;
+      const response =
+        initialResponse ??
+        (await makeRequest(target, {
+          timeout: 0,
+          signal: AbortSignal.any([signal, rangeSignal]),
+          headers: targetHeaders,
+          ignoreRecursion: true,
+        }));
+      pending = undefined;
+      if (!response.ok || !response.body) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`sequential read failed (${response.status})`);
+      }
+      const stream = Readable.fromWeb(
+        response.body as unknown as WebReadableStream<Uint8Array>
+      );
+      if (initialResponse) {
+        const abort = () => stream.destroy(rangeSignal.reason);
+        rangeSignal.addEventListener('abort', abort, { once: true });
+        stream.once('close', () =>
+          rangeSignal.removeEventListener('abort', abort)
+        );
+      }
+      return stream;
+    },
+  };
+}
+
 export async function httpSequentialReader(
   url: string,
   signal: AbortSignal,
   headers: Record<string, string> = {}
 ): Promise<OpenedFile> {
-  const read = (target: string, readSignal: AbortSignal) =>
-    makeRequest(target, {
-      timeout: 0,
-      signal: readSignal,
-      headers,
-      ignoreRecursion: true,
-    });
-  const initial = await read(url, signal);
-  await initial.body?.cancel().catch(() => undefined);
-  if (!initial.ok) {
-    throw new Error(`sequential read failed (${initial.status})`);
-  }
-
-  const target = initial.url || url;
-  return {
-    size: Number(initial.headers.get('content-length')) || 0,
-    name:
-      contentDispositionName(initial.headers.get('content-disposition')) ??
-      pathName(initial.url) ??
-      pathName(url),
-    open: async (start, _end, rangeSignal) => {
-      if (start !== 0) throw new Error('sequential reader cannot seek');
-      const response = await read(
-        target,
-        AbortSignal.any([signal, rangeSignal])
-      );
-      if (!response.ok || !response.body) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new Error(`sequential read failed (${response.status})`);
-      }
-      return Readable.fromWeb(
-        response.body as unknown as WebReadableStream<Uint8Array>
-      );
-    },
-  };
+  const initial = await makeRequest(url, {
+    timeout: 0,
+    signal,
+    headers,
+    ignoreRecursion: true,
+  });
+  return sequentialSource(initial, initial.url || url, signal, headers, url);
 }

@@ -98,7 +98,8 @@ const unread = new FinalizationRegistry<{
 
 export function toResponse(
   method: string,
-  { statusCode, statusText, headers, body }: Dispatcher.ResponseData
+  { statusCode, statusText, headers, body }: Dispatcher.ResponseData,
+  finalUrl: string
 ): Response {
   if (statusCode > 599) {
     releaseBody(body);
@@ -118,7 +119,9 @@ export function toResponse(
   };
   if (method === 'HEAD' || NULL_BODY_STATUSES.includes(statusCode)) {
     releaseBody(body);
-    return new Response(null, init);
+    const response = new Response(null, init);
+    Object.defineProperty(response, 'url', { value: finalUrl });
+    return response;
   }
   let decoders: Transform[];
   try {
@@ -130,6 +133,7 @@ export function toResponse(
   if (decoders.length) pipeline([body, ...decoders], () => {});
   const decoded: Readable = decoders.at(-1) ?? body;
   const response = new Response(decoded, init);
+  Object.defineProperty(response, 'url', { value: finalUrl });
   unread.register(response, { stream: response.body!, body: decoded });
   return response;
 }

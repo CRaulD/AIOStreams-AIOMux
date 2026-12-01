@@ -242,23 +242,32 @@ async function pipeMux(
     logger.warn({ sessionId }, chunk.toString().trim());
   });
 
-  res.writeHead(200, {
+  res.status(200).set({
     'content-type': 'video/x-matroska',
     'cache-control': 'no-store',
   });
+  let firstByte = false;
   ff.stdout?.once('data', () => {
+    firstByte = true;
     logger.info(
       { sessionId, firstByteMs: Date.now() - requestStartedAt },
       'mux first byte'
     );
   });
-  ff.stdout?.pipe(res);
+  ff.stdout?.pipe(res, { end: false });
+  ff.stdout?.once('end', () => {
+    if (firstByte) res.end();
+  });
 
   res.on('close', () => {
     ff.kill('SIGKILL');
   });
-  return new Promise<void>((resolve) =>
+  return new Promise<void>((resolve, reject) =>
     ff.on('close', (code) => {
+      if (!firstByte) {
+        reject(new Error(`ffmpeg mux produced no output (${code})`));
+        return;
+      }
       if (code !== 0) {
         logger.error(
           { sessionId, code, stderr: stderr.trim() },

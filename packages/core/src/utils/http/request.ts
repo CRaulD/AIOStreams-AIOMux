@@ -208,7 +208,7 @@ export async function makeRequest(url: string, options: RequestOptions) {
       releaseBody(data.body);
       throw new Error('Proxy authentication required');
     }
-    const response = toResponse(method, data);
+    const response = toResponse(method, data, urlObj.href);
     await recordCooldown(cooldown, sentAt, response);
 
     if (options.redirect === 'manual') {
