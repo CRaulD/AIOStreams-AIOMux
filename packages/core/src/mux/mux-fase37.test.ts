@@ -415,11 +415,13 @@ describe('audio language and batch completion (Fase 39)', () => {
   function pendingAudio(
     url: string,
     signal: AbortSignal | undefined,
-    aborted: string[]
+    aborted: string[],
+    siblingAbortSignals?: boolean[]
   ): Promise<MediaInfoRecord> {
     return new Promise((_resolve, reject) => {
       const onAbort = () => {
         aborted.push(url);
+        siblingAbortSignals?.push(signal?.aborted === true);
         reject(signal?.reason ?? new Error('aborted'));
       };
       if (signal?.aborted) onAbort();
@@ -433,6 +435,8 @@ describe('audio language and batch completion (Fase 39)', () => {
     'Portuguese',
     'pt-BR',
     'pt_BR',
+    'por-BR',
+    'por_BR',
   ].entries()) {
     it(`accepts ${trackLanguage} for a PT-BR preference`, async (t) => {
       const video = stream(`https://accepted-${index}.f39.test/video`, '2160p');
@@ -483,6 +487,19 @@ describe('audio language and batch completion (Fase 39)', () => {
     assert.equal(pair.audio, audio);
   });
 
+  it('keeps a generic Portuguese preference accepting a PT-PT track', async (t) => {
+    const video = stream('https://preserve-pt.f39.test/video', '2160p');
+    const audio = stream('https://preserve-pt.f39.test/audio', '720p');
+    mockAudioOrder(t, video.url!, () => media(false, 'pt-PT'));
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.audio, audio);
+  });
+
   it('returns the first confirmed audio before slow siblings reach the deadline', async (t) => {
     const video = stream('https://deadline.f39.test/video', '2160p');
     const slowHigher = stream(
@@ -524,6 +541,7 @@ describe('audio language and batch completion (Fase 39)', () => {
     const fast = stream('https://abort.f39.test/fast', '720p', true);
     const slowLower = stream('https://abort.f39.test/slow-lower', '576p', true);
     const aborted: string[] = [];
+    const siblingAbortSignals: boolean[] = [];
     const parent = new AbortController();
     const events = diagnostics(t);
     const rejectionLogs = logLines(
@@ -532,7 +550,8 @@ describe('audio language and batch completion (Fase 39)', () => {
     );
     const circuits = circuitEvents(t);
     mockAudioOrder(t, video.url!, async (url, signal) => {
-      if (url !== fast.url) return pendingAudio(url, signal, aborted);
+      if (url !== fast.url)
+        return pendingAudio(url, signal, aborted, siblingAbortSignals);
       await new Promise((resolve) => setTimeout(resolve, 5));
       return media(false, 'pt-BR');
     });
@@ -549,6 +568,7 @@ describe('audio language and batch completion (Fase 39)', () => {
 
     assert.ok(pair);
     assert.equal(pair.audio, fast);
+    assert.deepEqual(siblingAbortSignals, [true, true]);
     assert.deepEqual(
       new Set(aborted),
       new Set([slowHigher.url, slowLower.url])
@@ -664,5 +684,247 @@ describe('audio language and batch completion (Fase 39)', () => {
     assert.ok(pair);
     assert.equal(pair.audio, generic);
     assert.equal(pair.audioTrackIndex, 1);
+  });
+});
+
+describe('video reprioritisation (Fase 40)', () => {
+  function first4k(prefix: string, sharedOrigin = false): ParsedStream[] {
+    return [0, 1, 2].map((index) =>
+      stream(
+        `https://${sharedOrigin ? prefix : `${prefix}-${index}`}.f40.test/${index}`,
+        '2160p'
+      )
+    );
+  }
+
+  it('keeps the global first batch unchanged before reprioritising', async (t) => {
+    const first = first4k('first');
+    const next4k = stream('https://next-first.f40.test/video', '2160p');
+    const hd = stream('https://hd-first.f40.test/video', '720p');
+    const audio = stream('https://audio-first.f40.test/audio', '360p', true);
+    const completed = new Set<string>();
+    const { opened } = mockProbes(t, async (url) => {
+      if (first.some((candidate) => candidate.url === url)) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        completed.add(url);
+        throw new Error('4K failed');
+      }
+      if (url === hd.url) {
+        assert.equal(completed.size, 3);
+        return media(true);
+      }
+      if (url === next4k.url) return media(true);
+      if (url === audio.url) return media(false, 'por');
+      throw new Error('unexpected URL');
+    });
+
+    const pair = await selectMuxPairAsync([...first, next4k, hd, audio]);
+
+    assert.ok(pair);
+    assert.equal(pair.video, hd);
+    assert.deepEqual(
+      opened.slice(0, 3),
+      first.map((candidate) => candidate.url)
+    );
+  });
+
+  it('chooses 720p over the next 2160p after three 4K failures', async (t) => {
+    const first = first4k('prefer');
+    const next4k = stream('https://next-prefer.f40.test/video', '2160p');
+    const hd = stream('https://hd-prefer.f40.test/video', '720p');
+    const audio = stream('https://audio-prefer.f40.test/audio', '360p', true);
+    const { opened } = mockProbes(t, (url) => {
+      if (first.some((candidate) => candidate.url === url)) {
+        throw new Error('4K failed');
+      }
+      if (url === next4k.url || url === hd.url) return media(true);
+      if (url === audio.url) return media(false, 'por');
+      throw new Error('unexpected URL');
+    });
+
+    const pair = await selectMuxPairAsync([...first, next4k, hd, audio]);
+
+    assert.ok(pair);
+    assert.equal(pair.video, hd);
+    assert.equal(pair.audio, audio);
+    assert.deepEqual(opened.slice(3, 6), [hd.url, audio.url, next4k.url]);
+  });
+
+  it('keeps 1080p before 720p in global order and diagnostic positions', async (t) => {
+    const first = first4k('global');
+    const next4k = stream('https://next-global.f40.test/video', '2160p');
+    const fullHd = stream('https://full-global.f40.test/video', '1080p');
+    const hd = stream('https://hd-global.f40.test/video', '720p');
+    const audio = stream('https://audio-global.f40.test/audio', '360p', true);
+    const events = diagnostics(t);
+    const { opened } = mockProbes(t, (url) => {
+      if (first.some((candidate) => candidate.url === url)) {
+        throw new Error('4K failed');
+      }
+      if (url === audio.url) return media(false, 'por');
+      return media(true);
+    });
+
+    const pair = await selectMuxPairAsync([
+      ...first,
+      next4k,
+      fullHd,
+      hd,
+      audio,
+    ]);
+
+    assert.ok(pair);
+    assert.equal(pair.video, fullHd);
+    assert.deepEqual(opened.slice(3, 6), [fullHd.url, hd.url, audio.url]);
+    const candidates = events.at(-1)?.candidates as
+      { role: string; position: number }[] | undefined;
+    assert.deepEqual(
+      candidates
+        ?.filter((candidate) => candidate.role === 'video')
+        .map((candidate) => candidate.position),
+      [1, 2, 3, 5, 6, 7]
+    );
+  });
+
+  it('does not reprioritise when a 4K is confirmed in the first batch', async (t) => {
+    const video = stream('https://video-confirmed.f40.test/video', '2160p');
+    const audio = stream(
+      'https://audio-confirmed.f40.test/audio',
+      '2160p',
+      true
+    );
+    const failure = stream('https://failure-confirmed.f40.test/video', '2160p');
+    const hd = stream('https://hd-confirmed.f40.test/video', '720p');
+    const events = diagnostics(t);
+    mockProbes(t, (url) => {
+      if (url === failure.url) throw new Error('4K failed');
+      if (url === audio.url) return media(true, 'por');
+      return media(true);
+    });
+
+    const pair = await selectMuxPairAsync([video, audio, failure, hd]);
+
+    assert.ok(pair);
+    assert.equal(pair.video, video);
+    const candidates = events.at(-1)?.candidates as
+      { role: string; position: number }[] | undefined;
+    assert.deepEqual(
+      candidates
+        ?.filter((candidate) => candidate.role === 'video')
+        .map((candidate) => candidate.position),
+      [1, 2, 3]
+    );
+  });
+
+  it('leaves the order unchanged without a remaining named low resolution', async (t) => {
+    const first = first4k('unchanged');
+    const next4k = stream('https://next-unchanged.f40.test/video', '2160p');
+    const mid = stream('https://mid-unchanged.f40.test/video', '1440p');
+    const audio = stream(
+      'https://audio-unchanged.f40.test/audio',
+      '1440p',
+      true
+    );
+    const { opened } = mockProbes(t, (url) => {
+      if (first.some((candidate) => candidate.url === url)) {
+        throw new Error('4K failed');
+      }
+      if (url === audio.url) return media(true, 'por');
+      return media(true);
+    });
+
+    const pair = await selectMuxPairAsync([...first, next4k, mid, audio]);
+
+    assert.ok(pair);
+    assert.equal(pair.video, next4k);
+    assert.deepEqual(opened.slice(3, 6), [next4k.url, mid.url, audio.url]);
+  });
+
+  it('reprioritises at most once per selection', async (t) => {
+    const first = first4k('once');
+    const second4k = stream('https://second-once.f40.test/video', '2160p');
+    const fullHd = stream('https://full-once.f40.test/video', '1080p');
+    const hd = stream('https://hd-once.f40.test/video', '720p');
+    const expected = stream('https://expected-once.f40.test/video', '2160p');
+    const promoted = stream('https://promoted-once.f40.test/video', '2160p');
+    const audio = stream('https://audio-once.f40.test/audio', '2160p', true);
+    mockProbes(t, (url) => {
+      if (
+        [...first, second4k, fullHd, hd].some(
+          (candidate) => candidate.url === url
+        )
+      ) {
+        if (url === second4k.url) promoted.parsedFile.resolution = '720p';
+        throw new Error('video failed');
+      }
+      if (url === audio.url) return media(false, 'por');
+      return media(true);
+    });
+
+    const pair = await selectMuxPairAsync([
+      ...first,
+      second4k,
+      fullHd,
+      hd,
+      expected,
+      promoted,
+      audio,
+    ]);
+
+    assert.ok(pair);
+    assert.equal(pair.video, expected);
+  });
+
+  it('does not reintroduce a deferred origin while an alternative remains', async (t) => {
+    const first = first4k('deferred', true);
+    const deferredHd = stream('https://deferred.f40.test/720', '720p');
+    const alternative = stream('https://alternative.f40.test/video', '2160p');
+    const audio = stream('https://alternative.f40.test/audio', '2160p', true);
+    const events = circuitEvents(t);
+    const { opened } = mockProbes(t, (url) => {
+      if (first.some((candidate) => candidate.url === url)) {
+        throw new Error('origin failed');
+      }
+      if (url === audio.url) return media(false, 'por');
+      return media(true);
+    });
+
+    const pair = await selectMuxPairAsync([
+      ...first,
+      deferredHd,
+      alternative,
+      audio,
+    ]);
+
+    assert.ok(pair);
+    assert.equal(pair.video, alternative);
+    assert.ok(!opened.includes(deferredHd.url));
+    assert.ok(events.some((event) => event.reason === 'probe_circuit_open'));
+    assert.ok(
+      !events.some((event) => event.reason === 'probe_circuit_fallback')
+    );
+  });
+
+  it('keeps the mandatory fallback when only the deferred origin remains', async (t) => {
+    const first = first4k('only', true);
+    const hd = stream('https://only.f40.test/720', '720p');
+    const audio = stream('https://only.f40.test/audio', '360p', true);
+    const events = circuitEvents(t);
+    mockProbes(t, (url) => {
+      if (first.some((candidate) => candidate.url === url)) {
+        throw new Error('origin failed');
+      }
+      if (url === audio.url) return media(false, 'por');
+      return media(true);
+    });
+
+    const pair = await selectMuxPairAsync([...first, hd, audio]);
+
+    assert.ok(pair);
+    assert.equal(pair.video, hd);
+    assert.equal(pair.audio, audio);
+    assert.ok(
+      events.some((event) => event.reason === 'probe_circuit_fallback')
+    );
   });
 });

@@ -779,6 +779,7 @@ async function selectVideoWithProbe(
       ranked.findIndex((candidate) => candidate.url === s.url) === index
   );
   let attempted = 0;
+  let reprioritized = false;
   const failures: CandidateFailure[] = [];
   const circuit = new ProbeOriginCircuit('video');
   while (remaining.length > 0 && attempted < MAX_PROBE_CANDIDATES) {
@@ -863,6 +864,24 @@ async function selectVideoWithProbe(
       );
       return { video: winner, attempted, failures };
     }
+    if (!reprioritized) {
+      reprioritized = true;
+      // Only 720/1080p triggers this stable partition of known <=1080p files.
+      const shouldReprioritize = remaining.some((stream) => {
+        const resolution = namedResolution(stream);
+        return resolution === 720 || resolution === 1080;
+      });
+      if (shouldReprioritize) {
+        remaining.sort((a, b) => {
+          const aResolution = namedResolution(a);
+          const bResolution = namedResolution(b);
+          return (
+            Number(bResolution > 0 && bResolution <= 1080) -
+            Number(aResolution > 0 && aResolution <= 1080)
+          );
+        });
+      }
+    }
   }
   return { video: undefined, attempted, failures };
 }
@@ -891,12 +910,13 @@ function languageMatches(lang: string | undefined, language: string): boolean {
   const portugueseRegion = (lang ?? '')
     .trim()
     .match(/^(?:pt|por)[-_]([a-z]{2})$/i)?.[1];
-  if (language === 'Portuguese (Brazil)' && portugueseRegion)
-    return portugueseRegion.toLowerCase() === 'br';
-  if (isPortugalLanguage(lang) && !isPortugalLanguage(language)) return false;
+  const preferredLanguage = normaliseLanguage(language);
+  if (preferredLanguage === 'Portuguese (Brazil)') {
+    if (isPortugalLanguage(lang)) return false;
+    if (portugueseRegion) return portugueseRegion.toLowerCase() === 'br';
+  }
   if (language === 'Portuguese' && isPortugueseLanguage(lang)) return true;
   const trackLanguage = normaliseLanguage(lang ?? '');
-  const preferredLanguage = normaliseLanguage(language);
   return (
     trackLanguage === preferredLanguage ||
     (preferredLanguage === 'Portuguese' &&
@@ -1396,9 +1416,10 @@ async function selectMuxPairWithProbe(
     for (const audio of batch)
       diag.add(audio, 'audio', ranked.indexOf(audio) + 1);
     const controller = new AbortController();
-    const signal = options.signal
-      ? AbortSignal.any([controller.signal, options.signal])
-      : controller.signal;
+    const onParentAbort = () => controller.abort(options.signal?.reason);
+    if (options.signal?.aborted) onParentAbort();
+    else
+      options.signal?.addEventListener('abort', onParentAbort, { once: true });
     const results: (PromiseSettledResult<AudioTrackProbe> | undefined)[] = [];
     let resolveWinner!: (index: number) => void;
     const firstWinner = new Promise<number>((resolve) => {
@@ -1410,7 +1431,7 @@ async function selectMuxPairWithProbe(
         preferred,
         undefined,
         options.trustedAudioAddons,
-        signal
+        controller.signal
       );
       probing.then(
         (value) => {
@@ -1430,6 +1451,7 @@ async function selectMuxPairWithProbe(
       firstWinner,
       allSettled.then(() => null),
     ]);
+    options.signal?.removeEventListener('abort', onParentAbort);
     throwIfSelectionAborted(options.signal, diag);
     if (winner !== null) {
       for (const [index, result] of results.entries()) {
