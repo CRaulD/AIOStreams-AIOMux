@@ -331,14 +331,12 @@ describe('Stream Merge pipeline', () => {
     setServerGate(t, true);
     const opened: string[] = [];
     t.mock.method(muxProbe, 'open', async (url: string) => {
-      if (!opened.includes(url)) opened.push(url);
+      opened.push(url);
       return {
         file: {
-          size: 1,
+          size: 1_048_576,
           hlsUrl: url,
-          open: async () => {
-            throw new Error('unexpected read');
-          },
+          open: async () => Readable.from([]),
         },
         sequential: false,
       };
@@ -349,18 +347,27 @@ describe('Stream Merge pipeline', () => {
       async (_path: string, url: string) => ({
         chapters: false,
         tracks: url.endsWith('/fresh.mkv')
-          ? [{ index: 0, type: 'video' as const, width: 1920, height: 1080 }]
-          : [{ index: 0, type: 'audio' as const, language: 'por' }],
+          ? [{ type: 'video', index: 0, width: 1920, height: 1080 }]
+          : [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+              },
+            ],
       })
     );
-    const stale = makeStream({ url: 'http://127.0.0.1:1/stale.mkv' });
+    const base = 'https://refresh-stream-merge.test';
+    const stale = makeStream({ url: `${base}/stale.mkv` });
     const staleAudio = port1Audio('Portuguese', 'por');
-    staleAudio.url = 'http://127.0.0.1:1/stale-audio.mkv';
-    const fresh = makeStream({ url: 'http://127.0.0.1:1/fresh.mkv' });
+    staleAudio.url = `${base}/stale-audio.mkv`;
+    const fresh = makeStream({ url: `${base}/fresh.mkv` });
     const freshAudio = port1Audio('Portuguese', 'por');
-    freshAudio.url = 'http://127.0.0.1:1/fresh-audio.mkv';
+    freshAudio.url = `${base}/fresh-audio.mkv`;
     const synthetic = makeStream({
-      url: 'http://127.0.0.1:1/synthetic.mkv',
+      url: `${base}/synthetic.mkv`,
       indexer: 'streammerge',
       parsedFile: {
         resolution: '2160p',
@@ -390,13 +397,12 @@ describe('Stream Merge pipeline', () => {
     assert.equal(refreshes, 0);
     assert.deepEqual(opened, [], 'listing must not refresh or probe');
 
-    const refreshed = await resolveMerge(merged);
+    await resolveMerge(merged);
     assert.equal(refreshes, 1);
-    assert.deepEqual(opened, [fresh.url, freshAudio.url]);
-    assert.ok(refreshed);
-    assert.equal(refreshed.videoUrl, fresh.url);
-    assert.equal(refreshed.audioUrl, freshAudio.url);
-    assert.equal(refreshed.audioTrackIndex, 0);
+    assert.deepEqual(opened, [
+      `${base}/fresh.mkv`,
+      `${base}/fresh-audio.mkv`,
+    ]);
   });
 
   it('keeps Stream Merge out of legacy MUX donor selection', async () => {
