@@ -807,16 +807,59 @@ async function selectVideoWithProbe(
     if (batch.length === 0) break;
     attempted += batch.length;
     batch.forEach((s) => diag.add(s, 'video', ranked.indexOf(s) + 1));
-    const probed = await Promise.allSettled(
-      batch.map(async (s) => ({
-        stream: s,
-        real: await probeRealResolution(s, signal),
-      }))
-    );
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) onParentAbort();
+    else signal?.addEventListener('abort', onParentAbort, { once: true });
+    const results: (
+      | PromiseSettledResult<{ stream: ParsedStream; real: number | null }>
+      | undefined
+    )[] = new Array(batch.length);
+    let resolveWinner: (index: number) => void;
+    const firstWinner = new Promise<number>((resolve) => {
+      resolveWinner = resolve;
+    });
+    const probes = batch.map((s, index) => {
+      const probing = probeRealResolution(s, controller.signal).then(
+        (real) => ({
+          stream: s,
+          real,
+        })
+      );
+      probing.then(
+        (result) => {
+          results[index] = { status: 'fulfilled', value: result };
+          if (result.real) resolveWinner(index);
+        },
+        (reason) => {
+          results[index] = { status: 'rejected', reason };
+        }
+      );
+      return probing;
+    });
+    const allSettled = Promise.allSettled(probes);
+    const winnerIndex = await Promise.race([
+      firstWinner,
+      allSettled.then(() => null),
+    ]);
+    signal?.removeEventListener('abort', onParentAbort);
     throwIfSelectionAborted(signal, diag);
-    const candidates = batch
-      .map((s, i) => {
-        const settled = probed[i];
+    if (winnerIndex !== null) {
+      for (const [index, result] of results.entries()) {
+        if (index !== winnerIndex && result?.status) {
+          diag.video(batch[index]);
+        }
+      }
+      controller.abort();
+    }
+    const probed = winnerIndex === null ? await allSettled : results;
+    const candidates = (
+      winnerIndex === null
+        ? batch.map((stream, index) => ({ stream, index }))
+        : [{ stream: batch[winnerIndex], index: winnerIndex }]
+    )
+      .map(({ stream: s, index: i }) => {
+        const settled = probed[i]!;
         const real = settled.status === 'fulfilled' ? settled.value.real : null;
         const kind =
           settled.status === 'rejected'
