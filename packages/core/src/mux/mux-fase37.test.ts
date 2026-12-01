@@ -279,3 +279,126 @@ describe('Stream Merge Fase 37', () => {
     assert.ok(!JSON.stringify(lines).includes('token=secret'));
   });
 });
+
+describe('audio language priority (Fase 38)', () => {
+  function mockAudioOrder(
+    t: TestContext,
+    videoUrl: string,
+    audioFor: (url: string) => MediaInfoRecord
+  ) {
+    const attemptedAsVideo = new Set<string>();
+    return mockProbes(t, (url) => {
+      if (url === videoUrl) return media(true);
+      if (!attemptedAsVideo.has(url)) {
+        attemptedAsVideo.add(url);
+        throw new Error('video probe failed');
+      }
+      return audioFor(url);
+    });
+  }
+
+  it('probes lower-ranked PT-BR audio before higher-scored English/Hindi audio', async (t) => {
+    const video = stream('https://target.test/video', '2160p');
+    const english = stream('https://target.test/english', '1080p');
+    english.parsedFile.languages = ['English', 'Hindi'];
+    const portuguese = stream('https://target.test/portuguese', '720p', true);
+    const { opened } = mockAudioOrder(t, video.url!, (url) =>
+      media(false, url === english.url ? 'eng' : 'por')
+    );
+
+    const pair = await selectMuxPairAsync([video, english, portuguese]);
+
+    assert.ok(pair);
+    assert.equal(pair.audio, portuguese);
+    assert.equal(pair.audioTrackIndex, 0);
+    assert.deepEqual(opened.slice(-2), [portuguese.url, english.url]);
+  });
+
+  it('probes a trusted unlabelled addon before a higher-scored unknown', async (t) => {
+    const video = stream('https://trusted-priority.test/video', '2160p');
+    const unknown = stream('https://trusted-priority.test/unknown', '1080p');
+    const trusted = stream('https://trusted-priority.test/trusted', '720p');
+    trusted.addon.name = 'Trusted';
+    trusted.parsedFile.languages = [];
+    trusted.parsedFile.audioTracks = [];
+    const events = diagnostics(t);
+    const { opened } = mockAudioOrder(t, video.url!, (url) =>
+      media(false, ...(url === trusted.url ? [undefined] : ['eng']))
+    );
+
+    const pair = await selectMuxPairAsync([video, unknown, trusted], {
+      trustedAudioAddons: ['Trusted'],
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.audio, trusted);
+    assert.equal(pair.audioTrackIndex, 0);
+    assert.deepEqual(opened.slice(-2), [trusted.url, unknown.url]);
+    const candidates = events.at(-1)?.candidates as
+      | { role: string; path: string; status: string }[]
+      | undefined;
+    assert.equal(
+      candidates?.find(
+        (candidate) => candidate.role === 'audio' && candidate.path === '/trusted'
+      )?.status,
+      'assumed_unlabelled'
+    );
+  });
+
+  it('preserves global order without explicit languages or trusted addons', async (t) => {
+    const video = stream('https://stable-global.test/video', '2160p');
+    const higher = stream('https://stable-global.test/higher', '1080p');
+    const lower = stream('https://stable-global.test/lower', '720p');
+    higher.parsedFile.languages = [];
+    higher.parsedFile.audioTracks = [];
+    lower.parsedFile.languages = [];
+    lower.parsedFile.audioTracks = [];
+    const { opened } = mockAudioOrder(t, video.url!, (url) =>
+      media(false, url === higher.url ? 'eng' : 'por')
+    );
+
+    const pair = await selectMuxPairAsync([video, higher, lower]);
+
+    assert.ok(pair);
+    assert.equal(pair.audio, lower);
+    assert.deepEqual(opened.slice(-2), [higher.url, lower.url]);
+  });
+
+  it('preserves global order between two PT-BR candidates', async (t) => {
+    const video = stream('https://stable-target.test/video', '2160p');
+    const higher = stream('https://stable-target.test/higher', '1080p', true);
+    const lower = stream('https://stable-target.test/lower', '720p', true);
+    const { opened } = mockAudioOrder(t, video.url!, (url) =>
+      media(false, url === higher.url ? 'eng' : 'por')
+    );
+
+    const pair = await selectMuxPairAsync([video, higher, lower]);
+
+    assert.ok(pair);
+    assert.equal(pair.audio, lower);
+    assert.deepEqual(opened.slice(-2), [higher.url, lower.url]);
+  });
+
+  it('keeps original ranking positions in reordered audio diagnostics', async (t) => {
+    const video = stream('https://positions.test/video', '2160p');
+    const english = stream('https://positions.test/english', '1080p');
+    const portuguese = stream('https://positions.test/portuguese', '720p', true);
+    const events = diagnostics(t);
+    mockAudioOrder(t, video.url!, (url) =>
+      media(false, url === english.url ? 'eng' : 'por')
+    );
+
+    const pair = await selectMuxPairAsync([video, english, portuguese]);
+
+    assert.ok(pair);
+    const candidates = events.at(-1)?.candidates as
+      | { role: string; position: number }[]
+      | undefined;
+    assert.deepEqual(
+      candidates
+        ?.filter((candidate) => candidate.role === 'audio')
+        .map((candidate) => candidate.position),
+      [3, 2]
+    );
+  });
+});

@@ -1346,10 +1346,23 @@ async function selectMuxPairWithProbe(
     return null;
   }
 
-  // Audio candidates follow the same global ranking as video: the next best
-  // unselected file comes first regardless of which source the video used.
+  // Video uses the global score; audio uses language relevance, then that score.
+  // The stable sort preserves the ranked order within each audio priority.
   diag.video(video);
-  const audioPool = ranked.filter((s) => s !== video && !!s.url);
+  const audioPool = ranked
+    .filter((s) => s !== video && !!s.url)
+    .map((stream) => ({
+      stream,
+      priority: preferred.some((language) =>
+        hasTargetLanguage(stream, language)
+      )
+        ? 2
+        : isTrustedAudioAddon(stream, options.trustedAudioAddons ?? [])
+          ? 1
+          : 0,
+    }))
+    .sort((a, b) => b.priority - a.priority)
+    .map(({ stream }) => stream);
   let audioRemaining = audioPool;
   let audioCandidatesAttempted = 0;
   const audioFailures: CandidateFailure[] = [];
