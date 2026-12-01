@@ -1593,6 +1593,7 @@ interface MuxSession {
   audioHeaders?: Record<string, string>;
   createdAt: number;
   pending?: Promise<PendingMuxSelection>;
+  factory?: () => Promise<MuxPair | null>;
 }
 
 export class MuxRegistry {
@@ -1617,22 +1618,27 @@ export class MuxRegistry {
     return sessionId;
   }
 
-  createPending(selection: Promise<MuxPair | null>): string {
+  createPending(
+    selection: Promise<MuxPair | null> | (() => Promise<MuxPair | null>)
+  ): string {
     const sessionId = randomUUID();
     const session: MuxSession = {
       videoUrl: '',
       audioUrl: '',
       audioTrackIndex: null,
       createdAt: Date.now(),
-      // Normalize rejection immediately: a failed background scan must never
-      // become an unhandled rejection when nobody clicks the pending stream.
-      pending: selection.then(
+    };
+    if (typeof selection === 'function') {
+      session.factory = selection;
+    } else {
+      // Legacy promises already started; normalize them before anyone clicks.
+      session.pending = selection.then(
         (value) => ({ selection: value }),
         (error) => ({
           error: error instanceof Error ? error : new Error(String(error)),
         })
-      ),
-    };
+      );
+    }
     this.sessions.set(sessionId, session);
     const expiry = setTimeout(() => {
       if (this.sessions.get(sessionId) === session) {
@@ -1655,11 +1661,28 @@ export class MuxRegistry {
 
   async resolve(sessionId: string): Promise<MuxSession | null> {
     const session = this.get(sessionId);
-    if (!session?.pending) return session;
-    const result = await session.pending;
+    if (!session) return null;
+    if (!session.pending && session.factory) {
+      session.pending = Promise.resolve()
+        .then(session.factory)
+        .then(
+          (value) => ({ selection: value }),
+          (error) => ({
+            error: error instanceof Error ? error : new Error(String(error)),
+          })
+        );
+    }
+    if (!session.pending) return session;
+    const pending = session.pending;
+    const result = await pending;
     if (this.sessions.get(sessionId) !== session) return null;
-    if ('error' in result) throw result.error;
-    if (!result.selection) return null;
+    if ('error' in result || !result.selection) {
+      if (session.factory && session.pending === pending) {
+        delete session.pending;
+      }
+      if ('error' in result) throw result.error;
+      return null;
+    }
 
     const { video, audio, audioTrackIndex } = result.selection;
     session.videoUrl = video.url!;
@@ -1668,6 +1691,7 @@ export class MuxRegistry {
     session.audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
     session.audioTrackIndex = audioTrackIndex;
     delete session.pending;
+    delete session.factory;
     return session;
   }
 }

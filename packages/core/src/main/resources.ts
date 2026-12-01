@@ -275,7 +275,8 @@ export async function processStreams(
     sameReleaseLimit: number;
     duplicateStaggerMs: number;
     onlySameReleaseFailover: boolean;
-  }
+  },
+  refreshStreams?: () => Promise<ParsedStream[]>
 ): Promise<{
   streams: ParsedStream[];
   errors: AIOStreamsError[];
@@ -386,7 +387,8 @@ export async function processStreams(
           ? undefined
           : [...new Set([...preferredLanguages, 'Portuguese' as const])],
         ctx.userData.streamMerge.pinToTop === true,
-        ctx.userData.streamMerge.trustedAudioAddons
+        ctx.userData.streamMerge.trustedAudioAddons,
+        refreshStreams
       );
     } catch (error) {
       logger.error(
@@ -744,7 +746,8 @@ export async function getStreams(
   ctx: AIOStreamsContext,
   id: string,
   type: string,
-  preCaching: boolean = false
+  preCaching: boolean = false,
+  refreshStreams?: () => Promise<ParsedStream[]>
 ): Promise<StreamsResponse> {
   logger.debug({ type, id }, 'handling stream request');
   const statistics: { title: string; description: string; forced?: boolean }[] =
@@ -867,7 +870,8 @@ export async function getStreams(
             ctx.userData.failover.onlySameReleaseFailover ??
             constants.DEFAULT_FAILOVER_ONLY_SAME_RELEASE,
         }
-      : undefined
+      : undefined,
+    refreshStreams
   );
   let finalStreams = processResults.streams;
   const pipelineTimings = processResults.timings;

@@ -78,6 +78,7 @@ async function runPipeline(
   options: {
     userData?: Partial<UserData>;
     sort?: (streams: ParsedStream[]) => ParsedStream[];
+    refreshStreams?: () => Promise<ParsedStream[]>;
   } = {}
 ) {
   let sortedStreams: ParsedStream[] | undefined;
@@ -105,7 +106,14 @@ async function runPipeline(
     },
   } as unknown as AIOStreamsContext;
   const context = { type: 'movie', id: 'tt1234567' } as StreamContext;
-  const result = await processStreams(ctx, streams, context);
+  const result = await processStreams(
+    ctx,
+    streams,
+    context,
+    false,
+    undefined,
+    options.refreshStreams
+  );
   assert.ok(sortedStreams);
   return { result, sortedStreams };
 }
@@ -281,6 +289,7 @@ describe('Stream Merge pipeline', () => {
         merged.originalDescription!,
         /validated when playback starts; no pair is confirmed yet/
       );
+      assert.deepEqual(requests, [], 'listing must not start probes');
 
       release();
       assert.equal(await resolveMerge(merged), null);
@@ -288,6 +297,67 @@ describe('Stream Merge pipeline', () => {
     } finally {
       clearTimeout(timeout);
       release();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('refreshes candidates on click and filters synthetic Stream Merge donors', async (t) => {
+    setServerGate(t, true);
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+      requests.push(req.url ?? '');
+      res.writeHead(410).end();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve)
+    );
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    const stale = makeStream({ url: `${base}/stale.mkv` });
+    const staleAudio = port1Audio('Portuguese', 'por');
+    staleAudio.url = `${base}/stale-audio.mkv`;
+    const fresh = makeStream({ url: `${base}/fresh.mkv` });
+    const freshAudio = port1Audio('Portuguese', 'por');
+    freshAudio.url = `${base}/fresh-audio.mkv`;
+    const synthetic = makeStream({
+      url: `${base}/synthetic.mkv`,
+      indexer: 'streammerge',
+      parsedFile: {
+        resolution: '2160p',
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['Portuguese'],
+      },
+    });
+    synthetic.addon.preset.type = 'streammerge';
+    let refreshes = 0;
+
+    try {
+      const { sortedStreams } = await runPipeline(
+        [stale, staleAudio],
+        { enabled: true },
+        {
+          refreshStreams: async () => {
+            refreshes++;
+            return [fresh, freshAudio, synthetic];
+          },
+        }
+      );
+      const merged = sortedStreams.find(
+        (stream) => stream.addon.name === 'Stream Merge'
+      );
+      assert.ok(merged);
+      assert.equal(refreshes, 0);
+      assert.deepEqual(requests, [], 'listing must not refresh or probe');
+
+      assert.equal(await resolveMerge(merged), null);
+      assert.equal(refreshes, 1);
+      assert.ok(requests.includes('/fresh.mkv'));
+      assert.equal(requests.includes('/stale.mkv'), false);
+      assert.equal(requests.includes('/synthetic.mkv'), false);
+    } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

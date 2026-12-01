@@ -17,6 +17,7 @@ import {
   selectMuxPairAsync,
   inputHeaders,
   MuxRegistry,
+  type MuxPair,
   muxRegistry,
   muxProbe,
 } from './index.js';
@@ -1328,6 +1329,90 @@ describe('MuxRegistry', () => {
     assert.equal(session.videoUrl, 'https://example.com/v.mkv');
     assert.equal(session.audioUrl, 'https://example.com/a.mkv');
     assert.equal(registry.get('nonexistent'), null);
+  });
+
+  it('starts a lazy factory on the first resolve and shares concurrent clicks', async () => {
+    const registry = new MuxRegistry();
+    let runs = 0;
+    let finish!: (pair: MuxPair) => void;
+    const selected = new Promise<MuxPair>((resolve) => {
+      finish = resolve;
+    });
+    const id = registry.createPending(() => {
+      runs++;
+      return selected;
+    });
+    assert.equal(runs, 0);
+    assert.equal(registry.get(id)?.pending, undefined);
+
+    const first = registry.resolve(id);
+    const second = registry.resolve(id);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(runs, 1);
+    finish({
+      video: makeStream({ url: 'https://example.com/lazy-video.mkv' }),
+      audio: makeStream({ url: 'https://example.com/lazy-audio.mkv' }),
+      audioTrackIndex: 0,
+      audioLanguage: 'Portuguese',
+    });
+    const [ready, sameReady] = await Promise.all([first, second]);
+
+    assert.strictEqual(ready, sameReady);
+    assert.equal(ready?.videoUrl, 'https://example.com/lazy-video.mkv');
+    assert.equal(ready?.audioUrl, 'https://example.com/lazy-audio.mkv');
+    assert.strictEqual(await registry.resolve(id), ready);
+    assert.equal(runs, 1);
+  });
+
+  it('retries a factory after null and rejection, then caches success', async () => {
+    const registry = new MuxRegistry();
+    const failure = new Error('selection failed');
+    let runs = 0;
+    const pair: MuxPair = {
+      video: makeStream({ url: 'https://example.com/retry-video.mkv' }),
+      audio: makeStream({ url: 'https://example.com/retry-audio.mkv' }),
+      audioTrackIndex: 0,
+      audioLanguage: 'Portuguese',
+    };
+    const id = registry.createPending(async () => {
+      runs++;
+      if (runs === 1) return null;
+      if (runs === 2) throw failure;
+      return pair;
+    });
+
+    assert.equal(await registry.resolve(id), null);
+    assert.equal(registry.get(id)?.pending, undefined);
+    assert.ok(registry.get(id)?.factory);
+    await assert.rejects(registry.resolve(id), (error) => error === failure);
+    assert.equal(registry.get(id)?.pending, undefined);
+    assert.equal((await registry.resolve(id))?.videoUrl, pair.video.url);
+    assert.strictEqual(await registry.resolve(id), registry.get(id));
+    assert.equal(runs, 3);
+  });
+
+  it('normalizes a synchronous factory exception without unhandled rejection', async (t) => {
+    const registry = new MuxRegistry();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    t.after(() => process.off('unhandledRejection', onUnhandled));
+    let runs = 0;
+    const id = registry.createPending(() => {
+      runs++;
+      if (runs === 1) throw new Error('synchronous selection failure');
+      return Promise.resolve(null);
+    });
+
+    await assert.rejects(
+      registry.resolve(id),
+      /synchronous selection failure/
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+    assert.equal(await registry.resolve(id), null);
+    assert.equal(runs, 2);
   });
 
   it('shares one pending selection and fills a confirmed ready session', async () => {

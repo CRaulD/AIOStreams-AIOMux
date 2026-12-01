@@ -2,6 +2,7 @@
 import {
   Addon,
   Manifest,
+  ParsedStream,
   StrictManifestResource,
   UserData,
 } from '../db/index.js';
@@ -94,9 +95,10 @@ export class AIOStreams {
   public async getStreams(
     id: string,
     type: string,
-    preCaching: boolean = false
+    preCaching: boolean = false,
+    refreshStreams?: () => Promise<ParsedStream[]>
   ) {
-    return _getStreams(this.ctx, id, type, preCaching);
+    return _getStreams(this.ctx, id, type, preCaching, refreshStreams);
   }
 
   public async getCatalog(type: string, id: string, extras?: string) {

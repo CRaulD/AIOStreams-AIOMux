@@ -97,7 +97,8 @@ export async function injectStreamMergeStreams(
   language?: StreamMergeLanguage,
   languages?: string[],
   pinToTop = false,
-  trustedAudioAddons?: string[]
+  trustedAudioAddons?: string[],
+  refreshStreams?: () => Promise<ParsedStream[]>
 ): Promise<ParsedStream[]> {
   const preferred = language
     ? [language]
@@ -111,13 +112,20 @@ export async function injectStreamMergeStreams(
   if (!video) return streams;
   const label = language ?? preferred[0] ?? 'Portuguese';
 
-  const selection = selectMuxPairAsync(candidates, {
-    language,
-    languages: preferred.length > 0 ? preferred : undefined,
-    timeoutMs: STREAM_MERGE_SELECTION_TIMEOUT_MS,
-    trustedAudioAddons,
+  const sessionId = muxRegistry.createPending(async () => {
+    const refreshed = refreshStreams ? await refreshStreams() : streams;
+    const candidates = refreshed.filter(
+      (stream) =>
+        !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
+        !['streammerge', 'streammux'].includes(stream.indexer ?? '')
+    );
+    return selectMuxPairAsync(candidates, {
+      language,
+      languages: preferred.length > 0 ? preferred : undefined,
+      timeoutMs: STREAM_MERGE_SELECTION_TIMEOUT_MS,
+      trustedAudioAddons,
+    });
   });
-  const sessionId = muxRegistry.createPending(selection);
 
   logger.info(
     {

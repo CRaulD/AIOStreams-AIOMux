@@ -57,7 +57,15 @@ router.get(
 
       const disableAutoplay = await aiostreams.shouldStopAutoPlay(type, id);
 
-      const response = await aiostreams.getStreams(id, type);
+      const response = await aiostreams.getStreams(
+        id,
+        type,
+        false,
+        async () => {
+          const refreshed = await aiostreams.getStreams(id, type);
+          return refreshed.data?.streams ?? [];
+        }
+      );
       const streamContext = aiostreams.getStreamContext();
 
       if (!streamContext) {

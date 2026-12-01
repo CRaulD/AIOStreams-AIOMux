@@ -93,7 +93,7 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
     return;
   }
 
-  if (session.pending) {
+  if (session.pending || session.factory) {
     try {
       session = await muxRegistry.resolve(sessionId);
     } catch (error) {
