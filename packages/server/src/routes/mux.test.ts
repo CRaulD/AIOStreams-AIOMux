@@ -37,6 +37,8 @@ const sourceRequests: {
   path: string;
   headers: IncomingMessage['headers'];
 }[] = [];
+const spools = () =>
+  readdirSync(root).filter((name) => name.startsWith('aiostreams-mux-'));
 
 function listen(server: Server): Promise<void> {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -173,36 +175,80 @@ after(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-it('serves exact initial and middle byte ranges and the unchanged full stream', { timeout: 60_000 }, async () => {
+it('streams initial ranges progressively and preserves positive range spooling', { timeout: 60_000 }, async () => {
   const fullResponse = await fetch(muxUrl);
-  const full = Buffer.from(await fullResponse.arrayBuffer());
   assert.equal(fullResponse.status, 200);
+  assert.deepEqual(spools(), []);
+  const full = Buffer.from(await fullResponse.arrayBuffer());
   assert.equal(fullResponse.headers.get('content-range'), null);
   assert.ok(full.length > 501_000, `full stream is only ${full.length} bytes`);
   assert.equal(fullResponse.headers.get('content-type'), 'video/x-matroska');
   assert.ok(full.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])));
 
-  for (const [start, end] of [[0, 999], [500_000, 500_999]]) {
-    const response = await fetch(muxUrl, {
-      headers: { Range: `bytes=${start}-${end}` },
-    });
+  for (const range of ['bytes=0-', 'bytes=0-1023', ' BYTES = 0 - 1023 ']) {
+    const response = await fetch(muxUrl, { headers: { Range: range } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(spools(), []);
     const body = Buffer.from(await response.arrayBuffer());
-    assert.equal(response.status, 206);
-    assert.equal(
-      response.headers.get('content-range'),
-      `bytes ${start}-${end}/${full.length}`
-    );
-    assert.equal(response.headers.get('content-length'), '1000');
-    assert.equal(response.headers.get('accept-ranges'), 'bytes');
-    assert.ok(body.equals(full.subarray(start, end + 1)));
+    assert.equal(response.headers.get('content-range'), null);
+    assert.equal(response.headers.get('content-type'), 'video/x-matroska');
+    assert.ok(body.equals(full), `${range} did not return the full stream`);
   }
 
-  const spools = () =>
-    readdirSync(root).filter((name) => name.startsWith('aiostreams-mux-'));
+  const resumeResponse = await fetch(muxUrl, {
+    headers: { Range: 'bytes=1024-' },
+  });
+  const resume = Buffer.from(await resumeResponse.arrayBuffer());
+  assert.equal(resumeResponse.status, 206);
+  assert.equal(
+    resumeResponse.headers.get('content-range'),
+    `bytes 1024-${full.length - 1}/${full.length}`
+  );
+  assert.ok(resume.equals(full.subarray(1024)));
+
+  const [start, end] = [500_000, 500_999];
+  const response = await fetch(muxUrl, {
+    headers: { Range: `bytes=${start}-${end}` },
+  });
+  const body = Buffer.from(await response.arrayBuffer());
+  assert.equal(response.status, 206);
+  assert.equal(
+    response.headers.get('content-range'),
+    `bytes ${start}-${end}/${full.length}`
+  );
+  assert.equal(response.headers.get('content-length'), '1000');
+  assert.equal(response.headers.get('accept-ranges'), 'bytes');
+  assert.ok(body.equals(full.subarray(start, end + 1)));
+
   for (let attempt = 0; attempt < 100 && spools().length; attempt++) {
     await delay(10);
   }
   assert.deepEqual(spools(), []);
+});
+
+it('aborts progressive initial-range playback when the client disconnects', async () => {
+  const controller = new AbortController();
+  const response = await fetch(muxUrl, {
+    headers: { Range: 'bytes=0-' },
+    signal: controller.signal,
+  });
+  assert.equal(response.status, 200);
+  const body = response.body;
+  assert.ok(body);
+  const reader = body.getReader();
+  const first = await reader.read();
+  assert.equal(first.done, false);
+  controller.abort();
+  await assert.rejects(reader.read());
+  assert.deepEqual(spools(), []);
+});
+
+it('returns 404 for an unknown mux session', async () => {
+  const response = await fetch(new URL('/mux/does-not-exist', muxUrl));
+  assert.equal(response.status, 404);
+  assert.deepEqual(await response.json(), {
+    error: 'Mux session not found or expired',
+  });
 });
 
 it('plays HLS video with a local MKV/AAC audio input through the route', { timeout: 60_000 }, async () => {

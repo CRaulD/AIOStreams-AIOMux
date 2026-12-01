@@ -86,6 +86,7 @@ async function withFfmpegMux(
 }
 
 router.get('/:sessionId', async (req: Request, res: Response) => {
+  const requestStartedAt = Date.now();
   const sessionId = String(req.params.sessionId);
   let session = muxRegistry.get(sessionId);
   if (!session) {
@@ -123,10 +124,24 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
   // this server reads them via httpReader (instance proxy/host rules) and
   // re-serves the bytes on a loopback URL. HLS uses its playlist directly.
   const abort = new AbortController();
-  res.on('close', () => abort.abort());
+  const onClientClose = () => abort.abort();
+  res.on('close', onClientClose);
+
+  const range = req.headers.range;
+  const initialRange = /^\s*bytes\s*=\s*0\s*-/i.test(range ?? '');
+  logger.info(
+    {
+      sessionId,
+      mode: range && !initialRange ? 'spool-range' : 'progressive',
+      range: Boolean(range),
+      initialRange,
+    },
+    'mux playback mode'
+  );
 
   try {
-    if (req.headers.range) {
+    if (range && !initialRange) {
+      // Positive-offset seek/resume still spools the whole file; replace with progressive seek later.
       const directory = await mkdtemp(join(tmpdir(), 'aiostreams-mux-'));
       const file = join(directory, 'combined.mkv');
       try {
@@ -169,7 +184,7 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
     }
 
     await withFfmpegMux(session, abort.signal, (ff) =>
-      pipeMux(res, ff, sessionId)
+      pipeMux(res, ff, sessionId, requestStartedAt)
     );
   } catch (err) {
     if (res.headersSent) {
@@ -188,6 +203,8 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
         ? `Media origin returned HTTP ${originStatus}; refresh addon streams to renew an expired URL or replace a dead origin`
         : 'Failed to fetch mux input from addon (upstream refused the request)',
     });
+  } finally {
+    res.removeListener('close', onClientClose);
   }
 });
 
@@ -216,7 +233,8 @@ async function spoolMux(
 async function pipeMux(
   res: Response,
   ff: Ffmpeg,
-  sessionId: string
+  sessionId: string,
+  requestStartedAt: number
 ): Promise<void> {
   let stderr = '';
   ff.stderr?.on('data', (chunk: Buffer) => {
@@ -227,6 +245,12 @@ async function pipeMux(
   res.writeHead(200, {
     'content-type': 'video/x-matroska',
     'cache-control': 'no-store',
+  });
+  ff.stdout?.once('data', () => {
+    logger.info(
+      { sessionId, firstByteMs: Date.now() - requestStartedAt },
+      'mux first byte'
+    );
   });
   ff.stdout?.pipe(res);
 
