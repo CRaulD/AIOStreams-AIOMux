@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +19,7 @@ import {
   injectStreamMergeStreams,
   shouldInjectLegacyMux,
 } from '../mux/inject.js';
-import { muxRegistry } from '../mux/index.js';
+import { muxProbe, muxRegistry } from '../mux/index.js';
 import { evaluateProxyStream } from '../streams/proxifier.js';
 
 function makeStream(overrides: Partial<ParsedStream> = {}): ParsedStream {
@@ -157,10 +158,10 @@ describe('shouldInjectLegacyMux', () => {
       false
     );
     assert.equal(
-      shouldInjectLegacyMux(
-        { streamMerge: { enabled: false } } as UserData,
-        { MUX_ENABLED: '1', STREAM_MERGE_ENABLED: '1' }
-      ),
+      shouldInjectLegacyMux({ streamMerge: { enabled: false } } as UserData, {
+        MUX_ENABLED: '1',
+        STREAM_MERGE_ENABLED: '1',
+      }),
       true
     );
     assert.equal(
@@ -229,22 +230,44 @@ describe('Stream Merge pipeline', () => {
     assert.equal(await resolveMerge(merged), null);
   });
 
-  it('returns a pinned pending merge without waiting for slow probes', async () => {
+  it('returns a pinned pending merge without waiting for slow probes', async (t) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const requests: string[] = [];
-    const server = createServer(async (req, res) => {
-      requests.push(req.url ?? '');
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
       await gate;
-      res.writeHead(500).end();
+      return {
+        file: {
+          size: 1_048_576,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
     });
-    await new Promise<void>((resolve) =>
-      server.listen(0, '127.0.0.1', resolve)
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url) =>
+      url.endsWith('/video.mkv')
+        ? {
+            chapters: false,
+            tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+          }
+        : {
+            chapters: false,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+              },
+            ],
+          }
     );
-    const { port } = server.address() as AddressInfo;
-    const base = `http://127.0.0.1:${port}`;
+    const base = 'https://lazy-stream-merge.test';
     const video = makeStream({ url: `${base}/video.mkv` });
     const audio = port1Audio('Portuguese', 'por');
     audio.url = `${base}/audio.mkv`;
@@ -289,39 +312,55 @@ describe('Stream Merge pipeline', () => {
         merged.originalDescription!,
         /validated when playback starts; no pair is confirmed yet/
       );
-      assert.deepEqual(requests, [], 'listing must not start probes');
+      assert.deepEqual(opened, [], 'listing must not start probes');
 
       release();
-      assert.equal(await resolveMerge(merged), null);
-      assert.equal(requests.includes('/synthetic.mkv'), false);
+      const ready = await resolveMerge(merged);
+      assert.equal(ready?.videoUrl, video.url);
+      assert.equal(ready?.audioUrl, audio.url);
+      assert.ok(opened.includes(video.url!));
+      assert.ok(opened.includes(audio.url!));
+      assert.equal(opened.includes(synthetic.url!), false);
     } finally {
       clearTimeout(timeout);
       release();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
   it('refreshes candidates on click and filters synthetic Stream Merge donors', async (t) => {
     setServerGate(t, true);
-    const requests: string[] = [];
-    const server = createServer((req, res) => {
-      requests.push(req.url ?? '');
-      res.writeHead(410).end();
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      if (!opened.includes(url)) opened.push(url);
+      return {
+        file: {
+          size: 1,
+          hlsUrl: url,
+          open: async () => {
+            throw new Error('unexpected read');
+          },
+        },
+        sequential: false,
+      };
     });
-    await new Promise<void>((resolve) =>
-      server.listen(0, '127.0.0.1', resolve)
+    t.mock.method(
+      muxProbe,
+      'mediaInfo',
+      async (_path: string, url: string) => ({
+        chapters: false,
+        tracks: url.endsWith('/fresh.mkv')
+          ? [{ index: 0, type: 'video' as const, width: 1920, height: 1080 }]
+          : [{ index: 0, type: 'audio' as const, language: 'por' }],
+      })
     );
-    const { port } = server.address() as AddressInfo;
-    const base = `http://127.0.0.1:${port}`;
-    const stale = makeStream({ url: `${base}/stale.mkv` });
+    const stale = makeStream({ url: 'http://127.0.0.1:1/stale.mkv' });
     const staleAudio = port1Audio('Portuguese', 'por');
-    staleAudio.url = `${base}/stale-audio.mkv`;
-    const fresh = makeStream({ url: `${base}/fresh.mkv` });
+    staleAudio.url = 'http://127.0.0.1:1/stale-audio.mkv';
+    const fresh = makeStream({ url: 'http://127.0.0.1:1/fresh.mkv' });
     const freshAudio = port1Audio('Portuguese', 'por');
-    freshAudio.url = `${base}/fresh-audio.mkv`;
+    freshAudio.url = 'http://127.0.0.1:1/fresh-audio.mkv';
     const synthetic = makeStream({
-      url: `${base}/synthetic.mkv`,
+      url: 'http://127.0.0.1:1/synthetic.mkv',
       indexer: 'streammerge',
       parsedFile: {
         resolution: '2160p',
@@ -334,33 +373,30 @@ describe('Stream Merge pipeline', () => {
     synthetic.addon.preset.type = 'streammerge';
     let refreshes = 0;
 
-    try {
-      const { sortedStreams } = await runPipeline(
-        [stale, staleAudio],
-        { enabled: true },
-        {
-          refreshStreams: async () => {
-            refreshes++;
-            return [fresh, freshAudio, synthetic];
-          },
-        }
-      );
-      const merged = sortedStreams.find(
-        (stream) => stream.addon.name === 'Stream Merge'
-      );
-      assert.ok(merged);
-      assert.equal(refreshes, 0);
-      assert.deepEqual(requests, [], 'listing must not refresh or probe');
+    const { sortedStreams } = await runPipeline(
+      [stale, staleAudio],
+      { enabled: true },
+      {
+        refreshStreams: async () => {
+          refreshes++;
+          return [fresh, freshAudio, synthetic];
+        },
+      }
+    );
+    const merged = sortedStreams.find(
+      (stream) => stream.addon.name === 'Stream Merge'
+    );
+    assert.ok(merged);
+    assert.equal(refreshes, 0);
+    assert.deepEqual(opened, [], 'listing must not refresh or probe');
 
-      assert.equal(await resolveMerge(merged), null);
-      assert.equal(refreshes, 1);
-      assert.ok(requests.includes('/fresh.mkv'));
-      assert.equal(requests.includes('/stale.mkv'), false);
-      assert.equal(requests.includes('/synthetic.mkv'), false);
-    } finally {
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    const refreshed = await resolveMerge(merged);
+    assert.equal(refreshes, 1);
+    assert.deepEqual(opened, [fresh.url, freshAudio.url]);
+    assert.ok(refreshed);
+    assert.equal(refreshed.videoUrl, fresh.url);
+    assert.equal(refreshed.audioUrl, freshAudio.url);
+    assert.equal(refreshed.audioTrackIndex, 0);
   });
 
   it('keeps Stream Merge out of legacy MUX donor selection', async () => {
@@ -524,10 +560,7 @@ describe('Stream Merge pipeline', () => {
       assert.equal(merged.parsedFile?.quality, 'WEB-DL');
       assert.equal(merged.parsedFile?.resolution, '1080p');
       assert.deepEqual(merged.languages, ['English']);
-      assert.deepEqual(merged.parsedFile?.languages, [
-        'English',
-        'Portuguese',
-      ]);
+      assert.deepEqual(merged.parsedFile?.languages, ['English', 'Portuguese']);
       assert.equal(merged.regexScore, 90);
       assert.equal(merged.streamExpressionScore, 80);
       assert.deepEqual(merged.streamExpressionMatched, {
