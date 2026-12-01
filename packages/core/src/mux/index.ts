@@ -390,13 +390,10 @@ function hasTargetLanguage(
   stream: ParsedStream,
   targetLanguage: string
 ): boolean {
-  if (targetLanguage === 'Portuguese') return isPortuguese(stream);
-  const target = normaliseLanguage(targetLanguage);
-  if (!target) return false;
   return [
     ...(stream.parsedFile?.languages ?? []),
     ...(stream.parsedFile?.audioTracks ?? []).map((track) => track.lang ?? ''),
-  ].some((language) => normaliseLanguage(language) === target);
+  ].some((language) => languageMatches(language, targetLanguage));
 }
 
 function audioChannelsRank(stream: ParsedStream): number {
@@ -885,14 +882,27 @@ function isPortugueseLanguage(lang: string | undefined): boolean {
   return l === 'por' || l === 'pt' || l === 'pt-br';
 }
 
+function isPortugalLanguage(lang: string | undefined): boolean {
+  const l = (lang ?? '').trim().toLowerCase();
+  return l === 'pt-pt' || l === 'portuguese (portugal)';
+}
+
 function languageMatches(lang: string | undefined, language: string): boolean {
+  const portugueseRegion = (lang ?? '')
+    .trim()
+    .match(/^(?:pt|por)[-_]([a-z]{2})$/i)?.[1];
+  if (language === 'Portuguese (Brazil)' && portugueseRegion)
+    return portugueseRegion.toLowerCase() === 'br';
+  if (isPortugalLanguage(lang) && !isPortugalLanguage(language)) return false;
   if (language === 'Portuguese' && isPortugueseLanguage(lang)) return true;
   const trackLanguage = normaliseLanguage(lang ?? '');
   const preferredLanguage = normaliseLanguage(language);
   return (
     trackLanguage === preferredLanguage ||
     (preferredLanguage === 'Portuguese' &&
-      trackLanguage === 'Portuguese (Brazil)')
+      trackLanguage === 'Portuguese (Brazil)') ||
+    (preferredLanguage === 'Portuguese (Brazil)' &&
+      trackLanguage === 'Portuguese')
   );
 }
 
@@ -1385,21 +1395,56 @@ async function selectMuxPairWithProbe(
     audioCandidatesAttempted += batch.length;
     for (const audio of batch)
       diag.add(audio, 'audio', ranked.indexOf(audio) + 1);
-    const probed = await Promise.allSettled(
-      batch.map((audio) =>
-        probeAudioTrackIndex(
-          audio,
-          preferred,
-          undefined,
-          options.trustedAudioAddons,
-          options.signal
-        )
-      )
-    );
+    const controller = new AbortController();
+    const signal = options.signal
+      ? AbortSignal.any([controller.signal, options.signal])
+      : controller.signal;
+    const results: (PromiseSettledResult<AudioTrackProbe> | undefined)[] = [];
+    let resolveWinner!: (index: number) => void;
+    const firstWinner = new Promise<number>((resolve) => {
+      resolveWinner = resolve;
+    });
+    const probes = batch.map((audio, index) => {
+      const probing = probeAudioTrackIndex(
+        audio,
+        preferred,
+        undefined,
+        options.trustedAudioAddons,
+        signal
+      );
+      probing.then(
+        (value) => {
+          results[index] = { status: 'fulfilled', value };
+          if (value.hasAudio && (value.index !== null || value.assumed)) {
+            resolveWinner(index);
+          }
+        },
+        (reason) => {
+          results[index] = { status: 'rejected', reason };
+        }
+      );
+      return probing;
+    });
+    const allSettled = Promise.allSettled(probes);
+    const winner = await Promise.race([
+      firstWinner,
+      allSettled.then(() => null),
+    ]);
     throwIfSelectionAborted(options.signal, diag);
-    for (let i = 0; i < batch.length; i++) {
+    if (winner !== null) {
+      for (const [index, result] of results.entries()) {
+        if (index === winner || !result) continue;
+        diag.audio(
+          batch[index],
+          result.status === 'fulfilled' ? result.value : undefined
+        );
+      }
+      controller.abort();
+    }
+    const probed = winner === null ? await allSettled : results;
+    for (const i of winner === null ? batch.keys() : [winner]) {
       const audio = batch[i];
-      const settled = probed[i];
+      const settled = probed[i]!;
       if (settled.status === 'rejected') {
         const reason =
           settled.reason instanceof AudioTrackProbeError

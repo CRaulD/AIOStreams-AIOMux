@@ -78,6 +78,27 @@ function mockProbes(
   return { opened, info };
 }
 
+function mockAudioOrder(
+  t: TestContext,
+  videoUrl: string,
+  audioFor: (
+    url: string,
+    signal?: AbortSignal
+  ) => MediaInfoRecord | Promise<MediaInfoRecord>
+) {
+  const attemptedAsVideo = new Set<string>();
+  let videoFailures = 0;
+  return mockProbes(t, (url, signal) => {
+    if (url === videoUrl) return media(true);
+    if (!attemptedAsVideo.has(url) && videoFailures < 2) {
+      attemptedAsVideo.add(url);
+      videoFailures++;
+      throw new Error('video probe failed');
+    }
+    return audioFor(url, signal);
+  });
+}
+
 function logLines(t: TestContext, marker: string) {
   const previous = process.env.LOG_LEVEL;
   setLogLevel('info');
@@ -281,22 +302,6 @@ describe('Stream Merge Fase 37', () => {
 });
 
 describe('audio language priority (Fase 38)', () => {
-  function mockAudioOrder(
-    t: TestContext,
-    videoUrl: string,
-    audioFor: (url: string) => MediaInfoRecord
-  ) {
-    const attemptedAsVideo = new Set<string>();
-    return mockProbes(t, (url) => {
-      if (url === videoUrl) return media(true);
-      if (!attemptedAsVideo.has(url)) {
-        attemptedAsVideo.add(url);
-        throw new Error('video probe failed');
-      }
-      return audioFor(url);
-    });
-  }
-
   it('probes lower-ranked PT-BR audio before higher-scored English/Hindi audio', async (t) => {
     const video = stream('https://target.test/video', '2160p');
     const english = stream('https://target.test/english', '1080p');
@@ -335,11 +340,11 @@ describe('audio language priority (Fase 38)', () => {
     assert.equal(pair.audioTrackIndex, 0);
     assert.deepEqual(opened.slice(-2), [trusted.url, unknown.url]);
     const candidates = events.at(-1)?.candidates as
-      | { role: string; path: string; status: string }[]
-      | undefined;
+      { role: string; path: string; status: string }[] | undefined;
     assert.equal(
       candidates?.find(
-        (candidate) => candidate.role === 'audio' && candidate.path === '/trusted'
+        (candidate) =>
+          candidate.role === 'audio' && candidate.path === '/trusted'
       )?.status,
       'assumed_unlabelled'
     );
@@ -382,7 +387,11 @@ describe('audio language priority (Fase 38)', () => {
   it('keeps original ranking positions in reordered audio diagnostics', async (t) => {
     const video = stream('https://positions.test/video', '2160p');
     const english = stream('https://positions.test/english', '1080p');
-    const portuguese = stream('https://positions.test/portuguese', '720p', true);
+    const portuguese = stream(
+      'https://positions.test/portuguese',
+      '720p',
+      true
+    );
     const events = diagnostics(t);
     mockAudioOrder(t, video.url!, (url) =>
       media(false, url === english.url ? 'eng' : 'por')
@@ -392,13 +401,268 @@ describe('audio language priority (Fase 38)', () => {
 
     assert.ok(pair);
     const candidates = events.at(-1)?.candidates as
-      | { role: string; position: number }[]
-      | undefined;
+      { role: string; position: number }[] | undefined;
     assert.deepEqual(
       candidates
         ?.filter((candidate) => candidate.role === 'audio')
         .map((candidate) => candidate.position),
       [3, 2]
     );
+  });
+});
+
+describe('audio language and batch completion (Fase 39)', () => {
+  function pendingAudio(
+    url: string,
+    signal: AbortSignal | undefined,
+    aborted: string[]
+  ): Promise<MediaInfoRecord> {
+    return new Promise((_resolve, reject) => {
+      const onAbort = () => {
+        aborted.push(url);
+        reject(signal?.reason ?? new Error('aborted'));
+      };
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  for (const [index, trackLanguage] of [
+    'por',
+    'pt',
+    'Portuguese',
+    'pt-BR',
+    'pt_BR',
+  ].entries()) {
+    it(`accepts ${trackLanguage} for a PT-BR preference`, async (t) => {
+      const video = stream(`https://accepted-${index}.f39.test/video`, '2160p');
+      const audio = stream(`https://accepted-${index}.f39.test/audio`, '720p');
+      mockAudioOrder(t, video.url!, () => media(false, trackLanguage));
+
+      const pair = await selectMuxPairAsync([video, audio], {
+        language: 'Portuguese (Brazil)',
+      });
+
+      assert.ok(pair);
+      assert.equal(pair.audio, audio);
+      assert.equal(pair.audioTrackIndex, 0);
+    });
+  }
+
+  for (const [id, trackLanguage] of [
+    ['english', 'eng'],
+    ['spanish', 'spa'],
+    ['pt-pt', 'pt-PT'],
+    ['pt_pt', 'pt_PT'],
+    ['portugal', 'Portuguese (Portugal)'],
+  ]) {
+    it(`rejects ${trackLanguage} for a PT-BR preference`, async (t) => {
+      const video = stream(`https://rejected-${id}.f39.test/video`, '2160p');
+      const audio = stream(`https://rejected-${id}.f39.test/audio`, '720p');
+      mockAudioOrder(t, video.url!, () => media(false, trackLanguage));
+
+      assert.equal(
+        await selectMuxPairAsync([video, audio], {
+          language: 'Portuguese (Brazil)',
+        }),
+        null
+      );
+    });
+  }
+
+  it('keeps a Portuguese preference accepting a PT-BR track', async (t) => {
+    const video = stream('https://preserve.f39.test/video', '2160p');
+    const audio = stream('https://preserve.f39.test/audio', '720p');
+    mockAudioOrder(t, video.url!, () => media(false, 'pt-BR'));
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.audio, audio);
+  });
+
+  it('returns the first confirmed audio before slow siblings reach the deadline', async (t) => {
+    const video = stream('https://deadline.f39.test/video', '2160p');
+    const slowHigher = stream(
+      'https://deadline.f39.test/slow-higher',
+      '1080p',
+      true
+    );
+    const fast = stream('https://deadline.f39.test/fast', '720p', true);
+    const slowLower = stream(
+      'https://deadline.f39.test/slow-lower',
+      '576p',
+      true
+    );
+    const aborted: string[] = [];
+    mockAudioOrder(t, video.url!, async (url, signal) => {
+      if (url !== fast.url) return pendingAudio(url, signal, aborted);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return media(false, 'eng', 'pt-BR');
+    });
+
+    const pair = await selectMuxPairAsync(
+      [video, slowHigher, fast, slowLower],
+      { language: 'Portuguese (Brazil)', timeoutMs: 150 }
+    );
+
+    assert.ok(pair);
+    assert.equal(pair.audio, fast);
+    assert.equal(pair.audioTrackIndex, 1);
+    assert.equal(pair.audioLanguage, 'Portuguese (Brazil)');
+  });
+
+  it('aborts only slow siblings and emits one winner diagnostic without failures', async (t) => {
+    const video = stream('https://abort.f39.test/video', '2160p');
+    const slowHigher = stream(
+      'https://abort.f39.test/slow-higher',
+      '1080p',
+      true
+    );
+    const fast = stream('https://abort.f39.test/fast', '720p', true);
+    const slowLower = stream('https://abort.f39.test/slow-lower', '576p', true);
+    const aborted: string[] = [];
+    const parent = new AbortController();
+    const events = diagnostics(t);
+    const rejectionLogs = logLines(
+      t,
+      'selectMuxPairAsync: audio candidate rejected'
+    );
+    const circuits = circuitEvents(t);
+    mockAudioOrder(t, video.url!, async (url, signal) => {
+      if (url !== fast.url) return pendingAudio(url, signal, aborted);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return media(false, 'pt-BR');
+    });
+
+    const pair = await selectMuxPairAsync(
+      [video, slowHigher, fast, slowLower],
+      {
+        language: 'Portuguese (Brazil)',
+        signal: parent.signal,
+        timeoutMs: 150,
+      }
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    assert.ok(pair);
+    assert.equal(pair.audio, fast);
+    assert.deepEqual(
+      new Set(aborted),
+      new Set([slowHigher.url, slowLower.url])
+    );
+    assert.equal(parent.signal.aborted, false);
+    assert.equal(rejectionLogs.length, 0);
+    assert.equal(circuits.filter((event) => event.role === 'audio').length, 0);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].outcome, 'pair');
+    const candidates = events[0].candidates as {
+      role: string;
+      path: string;
+      status: string;
+      selectedAudioTrack: {
+        index: number;
+        language: string;
+        audioTrackCount: number;
+      } | null;
+    }[];
+    assert.equal(
+      candidates.find((row) => row.role === 'audio' && row.path === '/fast')
+        ?.status,
+      'confirmed'
+    );
+    assert.deepEqual(
+      candidates.find((row) => row.role === 'video' && row.path === '/video')
+        ?.selectedAudioTrack,
+      {
+        index: 0,
+        language: 'Portuguese (Brazil)',
+        audioTrackCount: 1,
+      }
+    );
+  });
+
+  it('preserves failures and the nine-candidate cap across audio batches', async (t) => {
+    const video = stream('https://video.cap39.example/video', '2160p');
+    const failed = Array.from({ length: 3 }, (_, index) =>
+      stream(`https://a.cap39.example/${index}`, `${1080 - index * 72}p`, true)
+    );
+    const rest = Array.from({ length: 7 }, (_, index) =>
+      stream(`https://b.cap39.example/${index}`, `${720 - index * 36}p`, true)
+    );
+    const summaries = logLines(t, 'selectMuxPairAsync: no mux pair');
+    const circuits = circuitEvents(t);
+    const { opened } = mockProbes(t, (url) => {
+      if (url === video.url) return media(true);
+      if (url.includes('a.cap39.example')) throw new Error('transport failed');
+      if (url === rest.at(-1)?.url) return media(false, 'por');
+      return media(false, 'eng');
+    });
+
+    assert.equal(
+      await selectMuxPairAsync([video, ...failed, ...rest], {
+        language: 'Portuguese (Brazil)',
+      }),
+      null
+    );
+    assert.equal(opened.includes(rest.at(-1)!.url!), false);
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].audioCandidatesAttempted, 9);
+    assert.equal((summaries[0].audioFailures as unknown[]).length, 9);
+    assert.ok(
+      circuits.some(
+        (event) =>
+          event.role === 'audio' && event.reason === 'probe_circuit_open'
+      )
+    );
+  });
+
+  it('does not let audio without a target beat an assumed unlabelled track', async (t) => {
+    const video = stream('https://assumed.f39.test/video', '2160p');
+    const noTarget = stream('https://assumed.f39.test/english', '1080p');
+    const assumed = stream('https://assumed.f39.test/assumed', '720p');
+    const events = diagnostics(t);
+    mockAudioOrder(t, video.url!, async (url) => {
+      if (url === noTarget.url) return media(false, 'eng');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return media(false, undefined);
+    });
+
+    const pair = await selectMuxPairAsync([video, noTarget, assumed], {
+      language: 'Portuguese (Brazil)',
+      trustedAudioAddons: ['test'],
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.audio, assumed);
+    assert.equal(pair.audioTrackIndex, 0);
+    const candidates = events.at(-1)?.candidates as
+      { role: string; path: string; status: string }[] | undefined;
+    assert.equal(
+      candidates?.find((row) => row.role === 'audio' && row.path === '/assumed')
+        ?.status,
+      'assumed_unlabelled'
+    );
+  });
+
+  it('prioritises generic por metadata for PT-BR and returns its relative index', async (t) => {
+    const video = stream('https://generic.f39.test/video', '2160p');
+    const english = stream('https://generic.f39.test/english', '1080p');
+    const generic = stream('https://generic.f39.test/generic', '720p', true);
+    generic.parsedFile.languages = [];
+    generic.parsedFile.audioTracks = [{ lang: 'por', channels: '2.0' }];
+    mockAudioOrder(t, video.url!, (url) =>
+      url === generic.url ? media(false, 'eng', 'por') : media(false, 'pt-BR')
+    );
+
+    const pair = await selectMuxPairAsync([video, english, generic], {
+      language: 'Portuguese (Brazil)',
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.audio, generic);
+    assert.equal(pair.audioTrackIndex, 1);
   });
 });
