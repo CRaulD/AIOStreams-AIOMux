@@ -20,6 +20,28 @@ describe('UserDataSchema streamMerge', () => {
     assert.equal(parsed.streamMerge?.language, undefined);
   });
 
+  it('defaults mode to server', () => {
+    const parsed = UserDataSchema.parse({ ...BASE, streamMerge: {} });
+    assert.equal(parsed.streamMerge?.mode, 'server');
+  });
+
+  it('accepts client mode', () => {
+    const parsed = UserDataSchema.parse({
+      ...BASE,
+      streamMerge: { mode: 'client' },
+    });
+    assert.equal(parsed.streamMerge?.mode, 'client');
+  });
+
+  it('rejects an invalid mode', () => {
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: { mode: 'invalid' },
+      })
+    );
+  });
+
   it('accepts an optional language', () => {
     const parsed = UserDataSchema.parse({
       ...BASE,

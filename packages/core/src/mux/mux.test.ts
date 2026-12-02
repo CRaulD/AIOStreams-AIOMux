@@ -53,7 +53,7 @@ function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
 }
 
 describe('buildClientMergeStream', () => {
-  it('uses direct media URLs, video headers and no audio headers', () => {
+  it('uses direct media URLs and video/audio headers', () => {
     const video = makeStream({
       id: 'video-id',
       url: 'https://video.example/movie.mkv',
@@ -73,6 +73,7 @@ describe('buildClientMergeStream', () => {
     const audio = makeStream({
       url: 'https://audio.example/movie-pt.mkv',
       filename: 'Movie.PT-BR.mkv',
+      requestHeaders: { 'x-audio': 'yes' },
       addon: {
         preset: { id: 'audio', type: 'test', options: {} },
         manifestUrl: 'https://audio.example/manifest.json',
@@ -96,9 +97,14 @@ describe('buildClientMergeStream', () => {
     assert.equal(merged.url, video.url);
     assert.ok(!merged.url!.includes('/mux/'));
     assert.equal(merged.otherBehaviorHints?.audioUrl, audio.url);
+    assert.deepEqual(
+      merged.otherBehaviorHints?.audioHeaders,
+      audio.requestHeaders
+    );
     assert.deepEqual(merged.otherBehaviorHints, {
       notWebReady: true,
       audioUrl: audio.url,
+      audioHeaders: audio.requestHeaders,
     });
     assert.deepEqual(merged.requestHeaders, video.requestHeaders);
     assert.deepEqual(merged.responseHeaders, video.responseHeaders);

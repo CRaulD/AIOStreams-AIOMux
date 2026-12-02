@@ -782,6 +782,7 @@ export const UserDataSchema = z.object({
   streamMerge: z
     .object({
       enabled: z.boolean().default(false),
+      mode: z.enum(['server', 'client']).default('server'),
       language: Languages.optional(),
       pinToTop: z.boolean().default(false),
       trustedAudioAddons: z.array(z.string().min(1)).max(20).optional(),

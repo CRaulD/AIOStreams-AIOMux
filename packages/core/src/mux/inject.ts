@@ -102,6 +102,7 @@ export function buildClientMergeStream(
   pinToTop = false
 ): ParsedStream {
   const { video, audio } = pair;
+  const audioHeaders = pair.audio.requestHeaders ?? pair.audio.responseHeaders;
   return {
     // Preserve every video-derived sort/SEL field, including precomputed scores.
     ...video,
@@ -127,6 +128,9 @@ export function buildClientMergeStream(
     otherBehaviorHints: {
       ...video.otherBehaviorHints,
       audioUrl: audio.url!,
+      ...(audioHeaders && Object.keys(audioHeaders).length > 0
+        ? { audioHeaders }
+        : {}),
     },
     // The client fetches the video directly; do not leak donor alternatives.
     failoverVariants: undefined,

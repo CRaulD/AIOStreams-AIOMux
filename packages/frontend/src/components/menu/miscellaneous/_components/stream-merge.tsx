@@ -11,7 +11,7 @@ export function StreamMergeCard() {
     <SettingsCard
       title="Stream Merge"
       id="streamMerge"
-      description="Combines the video from one stream with the audio track of another into a single merged stream. A merge is only generated when ffprobe confirms the target audio track inside the file; leaving the language empty uses your Preferred Languages order."
+      description="Combines the video from one stream with the audio track of another. Server mode uses VPS bandwidth and works with the current player; client mode avoids server-side FFmpeg but requires player support for separate audio. A merge is only generated when ffprobe confirms the target audio track inside the file; leaving the language empty uses your Preferred Languages order."
     >
       <Switch
         label="Enable"
@@ -27,6 +27,30 @@ export function StreamMergeCard() {
           }));
         }}
       />
+      {userData.streamMerge?.enabled && (
+        <Select
+          label="Mode"
+          help={
+            userData.streamMerge?.mode === 'client'
+              ? 'Direct video + separate audio URL. Requires player support for behaviorHints.audioUrl.'
+              : 'FFmpeg on the server. Uses VPS bandwidth and works with the current player.'
+          }
+          value={userData.streamMerge?.mode ?? 'server'}
+          options={[
+            { label: 'Server', value: 'server' },
+            { label: 'Client', value: 'client' },
+          ]}
+          onValueChange={(value) => {
+            setUserData((prev) => ({
+              ...prev,
+              streamMerge: {
+                ...prev.streamMerge,
+                mode: value as 'server' | 'client',
+              },
+            }));
+          }}
+        />
+      )}
       {userData.streamMerge?.enabled && (
         <Select
           label="Language"
