@@ -1,6 +1,11 @@
 import type { Addon, ParsedStream, UserData } from '../db/schemas.js';
 import { createLogger } from '../utils/index.js';
-import { bestMuxVideo, muxRegistry, selectMuxPairAsync } from './index.js';
+import {
+  bestMuxVideo,
+  muxRegistry,
+  selectMuxPairAsync,
+  type MuxPair,
+} from './index.js';
 
 const logger = createLogger('mux');
 const STREAM_MERGE_SELECTION_TIMEOUT_MS = 45_000;
@@ -91,6 +96,58 @@ function describeOrigin(stream: ParsedStream): string {
   return `${stream.addon.name}${service}: ${stream.filename ?? 'unknown'}`;
 }
 
+export function buildClientMergeStream(
+  pair: MuxPair,
+  label: string,
+  pinToTop = false
+): ParsedStream {
+  const { video, audio } = pair;
+  return {
+    // Preserve every video-derived sort/SEL field, including precomputed scores.
+    ...video,
+    id: `stream-merge-client-${video.id}`,
+    type: 'http',
+    indexer: 'streammerge',
+    url: video.url!,
+    filename: video.filename ?? `Stream Merge ${label}`,
+    parsedFile: {
+      audioChannels: [],
+      visualTags: [],
+      audioTags: [],
+      ...video.parsedFile,
+      languages: [
+        ...new Set([...(video.parsedFile?.languages ?? []), label]),
+      ],
+    },
+    addon: pinToTop
+      ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
+      : STREAM_MERGE_ADDON,
+    originalName: 'Stream Merge (client)',
+    originalDescription: `Video [${describeOrigin(video)}] + Audio ${label} [${describeOrigin(audio)}]. The player must support behaviorHints.audioUrl.`,
+    otherBehaviorHints: {
+      ...video.otherBehaviorHints,
+      audioUrl: audio.url!,
+    },
+    // The client fetches the video directly; do not leak donor alternatives.
+    failoverVariants: undefined,
+    passthrough: undefined,
+    preloading: undefined,
+    nzbUrl: undefined,
+    infoUrl: undefined,
+    releaseKey: undefined,
+    servers: undefined,
+    rarUrls: undefined,
+    zipUrls: undefined,
+    '7zipUrls': undefined,
+    tgzUrls: undefined,
+    tarUrls: undefined,
+    ytId: undefined,
+    externalUrl: undefined,
+    message: undefined,
+    error: undefined,
+  };
+}
+
 export async function injectStreamMergeStreams(
   streams: ParsedStream[],
   baseUrl: string,
@@ -98,7 +155,8 @@ export async function injectStreamMergeStreams(
   languages?: string[],
   pinToTop = false,
   trustedAudioAddons?: string[],
-  refreshStreams?: () => Promise<ParsedStream[]>
+  refreshStreams?: () => Promise<ParsedStream[]>,
+  mode: 'server' | 'client' = 'server'
 ): Promise<ParsedStream[]> {
   const preferred = language
     ? [language]
@@ -111,6 +169,48 @@ export async function injectStreamMergeStreams(
   const video = bestMuxVideo(candidates);
   if (!video) return streams;
   const label = language ?? preferred[0] ?? 'Portuguese';
+
+  if (mode === 'client') {
+    try {
+      const refreshed = refreshStreams ? await refreshStreams() : streams;
+      const candidates = refreshed.filter(
+        (stream) =>
+          !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
+          !['streammerge', 'streammux'].includes(stream.indexer ?? '')
+      );
+      const pair = await selectMuxPairAsync(candidates, {
+        language,
+        languages: preferred.length > 0 ? preferred : undefined,
+        timeoutMs: 15_000,
+        trustedAudioAddons,
+      });
+      if (!pair) {
+        logger.warn(
+          { language: label },
+          'client Stream Merge selection found no pair, skipping injection'
+        );
+        return streams;
+      }
+      logger.info(
+        {
+          language: label,
+          videoFilename: pair.video.filename,
+          audioFilename: pair.audio.filename,
+        },
+        'injecting client Stream Merge stream'
+      );
+      return [...streams, buildClientMergeStream(pair, label, pinToTop)];
+    } catch (error) {
+      logger.warn(
+        {
+          err: error instanceof Error ? error.message : String(error),
+          language: label,
+        },
+        'client Stream Merge selection failed, skipping injection'
+      );
+      return streams;
+    }
+  }
 
   const sessionId = muxRegistry.createPending(async () => {
     const refreshed = refreshStreams ? await refreshStreams() : streams;

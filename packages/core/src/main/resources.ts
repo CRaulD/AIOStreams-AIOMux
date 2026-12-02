@@ -388,7 +388,8 @@ export async function processStreams(
           : [...new Set([...preferredLanguages, 'Portuguese' as const])],
         ctx.userData.streamMerge.pinToTop === true,
         ctx.userData.streamMerge.trustedAudioAddons,
-        refreshStreams
+        refreshStreams,
+        ctx.userData.streamMerge.mode ?? 'server'
       );
     } catch (error) {
       logger.error(

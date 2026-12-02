@@ -21,6 +21,7 @@ import {
   muxRegistry,
   muxProbe,
 } from './index.js';
+import { buildClientMergeStream } from './inject.js';
 import { httpReader, httpSequentialReader } from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { settingsStore } from '../config/index.js';
@@ -50,6 +51,76 @@ function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
     ...overrides,
   } as unknown as ParsedStream;
 }
+
+describe('buildClientMergeStream', () => {
+  it('uses direct media URLs, video headers and no audio headers', () => {
+    const video = makeStream({
+      id: 'video-id',
+      url: 'https://video.example/movie.mkv',
+      filename: 'Movie.1080p.mkv',
+      requestHeaders: { 'x-video': 'yes' },
+      responseHeaders: { 'x-video-response': 'yes' },
+      otherBehaviorHints: { notWebReady: true },
+      regexScore: 42,
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '1080p',
+      },
+    });
+    const audio = makeStream({
+      url: 'https://audio.example/movie-pt.mkv',
+      filename: 'Movie.PT-BR.mkv',
+      addon: {
+        preset: { id: 'audio', type: 'test', options: {} },
+        manifestUrl: 'https://audio.example/manifest.json',
+        enabled: true,
+        name: 'Audio Addon',
+        timeout: 30,
+      },
+    });
+    const pair: MuxPair = {
+      video,
+      audio,
+      audioTrackIndex: 0,
+      audioLanguage: 'Portuguese',
+    };
+
+    const merged = buildClientMergeStream(pair, 'Portuguese', true);
+
+    assert.equal(merged.id, 'stream-merge-client-video-id');
+    assert.equal(merged.indexer, 'streammerge');
+    assert.equal(merged.type, 'http');
+    assert.equal(merged.url, video.url);
+    assert.ok(!merged.url!.includes('/mux/'));
+    assert.equal(merged.otherBehaviorHints?.audioUrl, audio.url);
+    assert.deepEqual(merged.otherBehaviorHints, {
+      notWebReady: true,
+      audioUrl: audio.url,
+    });
+    assert.deepEqual(merged.requestHeaders, video.requestHeaders);
+    assert.deepEqual(merged.responseHeaders, video.responseHeaders);
+    assert.deepEqual(merged.parsedFile?.languages, ['English', 'Portuguese']);
+    assert.equal(merged.regexScore, 42);
+    assert.equal(merged.addon.preset.type, 'streammerge');
+    assert.equal(merged.addon.pinPosition, 'top');
+    assert.equal(merged.originalName, 'Stream Merge (client)');
+    assert.ok(merged.originalDescription?.includes('Test: Movie.1080p.mkv'));
+    assert.ok(
+      merged.originalDescription?.includes('Audio Addon: Movie.PT-BR.mkv')
+    );
+    assert.ok(merged.originalDescription?.includes('behaviorHints.audioUrl'));
+
+    const unpinned = buildClientMergeStream(
+      { ...pair, video: { ...video, filename: undefined } },
+      'Portuguese'
+    );
+    assert.equal(unpinned.filename, 'Stream Merge Portuguese');
+    assert.equal(unpinned.addon.pinPosition, undefined);
+  });
+});
 
 function selectionProbeStream(
   url: string,
