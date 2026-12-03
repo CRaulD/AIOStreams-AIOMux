@@ -33,10 +33,16 @@ before(() => {
     'lavfi',
     '-i',
     'sine=frequency=1000:sample_rate=48000:duration=12',
+    '-f',
+    'lavfi',
+    '-i',
+    'aevalsrc=0|0:sample_rate=48000:duration=12',
     '-map',
     '0:v:0',
     '-map',
     '1:a:0',
+    '-map',
+    '2:a:0',
     '-c:v',
     'libx264',
     '-preset',
@@ -109,6 +115,36 @@ describe('HLS mux', () => {
       }
     }
   );
+
+  it('copies the selected audioTrackIndex into the HLS segment', async () => {
+    const index = await createHlsIndex({
+      video: { url: source },
+      audio: { url: source },
+      audioTrackIndex: 1,
+    });
+    const outputPath = join(root, 'selected-audio.ts');
+    await generateHlsSegment({
+      video: { url: source },
+      audio: { url: source },
+      audioTrackIndex: 1,
+      segment: index.segments[Math.floor(index.segments.length / 2)],
+      outputPath,
+    });
+    const probe = JSON.parse(
+      execFileSync('ffprobe', [
+        '-v',
+        'error',
+        '-select_streams',
+        'a:0',
+        '-show_entries',
+        'stream=channels',
+        '-of',
+        'json',
+        outputPath,
+      ]).toString()
+    ) as { streams: { channels?: number }[] };
+    assert.equal(probe.streams[0]?.channels, 2);
+  });
 
   it('evicts least-recently-used disk segments at the byte limit', async () => {
     const directory = join(root, 'small-cache');

@@ -25,6 +25,7 @@ import {
 const logger = createLogger('mux');
 
 const MUX_TTL_MS = 10 * 60 * 1000;
+const HLS_MUX_TTL_MS = 6 * 60 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 8_000;
 /** Opening only learns size/range; it must not eat the probe's budget. */
 const OPEN_TIMEOUT_MS = 60_000;
@@ -1674,6 +1675,8 @@ interface MuxSession {
   createdAt: number;
   pending?: Promise<PendingMuxSelection>;
   factory?: () => Promise<MuxPair | null>;
+  hls?: boolean;
+  expiry?: NodeJS.Timeout;
 }
 
 export class MuxRegistry {
@@ -1699,7 +1702,8 @@ export class MuxRegistry {
   }
 
   createPending(
-    selection: Promise<MuxPair | null> | (() => Promise<MuxPair | null>)
+    selection: Promise<MuxPair | null> | (() => Promise<MuxPair | null>),
+    hls = false
   ): string {
     const sessionId = randomUUID();
     const session: MuxSession = {
@@ -1707,6 +1711,7 @@ export class MuxRegistry {
       audioUrl: '',
       audioTrackIndex: null,
       createdAt: Date.now(),
+      hls,
     };
     if (typeof selection === 'function') {
       session.factory = selection;
@@ -1720,22 +1725,40 @@ export class MuxRegistry {
       );
     }
     this.sessions.set(sessionId, session);
-    const expiry = setTimeout(() => {
+    this.scheduleExpiry(sessionId, session, hls ? HLS_MUX_TTL_MS : MUX_TTL_MS);
+    return sessionId;
+  }
+
+  private scheduleExpiry(
+    sessionId: string,
+    session: MuxSession,
+    ttlMs: number
+  ): void {
+    if (session.expiry) clearTimeout(session.expiry);
+    session.expiry = setTimeout(() => {
       if (this.sessions.get(sessionId) === session) {
         this.sessions.delete(sessionId);
       }
-    }, MUX_TTL_MS);
-    expiry.unref();
-    return sessionId;
+    }, ttlMs);
+    session.expiry.unref();
+  }
+
+  touch(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session?.hls) return;
+    session.createdAt = Date.now();
+    this.scheduleExpiry(sessionId, session, HLS_MUX_TTL_MS);
   }
 
   get(sessionId: string): MuxSession | null {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
-    if (Date.now() - session.createdAt > MUX_TTL_MS) {
+    const ttlMs = session.hls ? HLS_MUX_TTL_MS : MUX_TTL_MS;
+    if (Date.now() - session.createdAt > ttlMs) {
       this.sessions.delete(sessionId);
       return null;
     }
+    if (session.hls) this.touch(sessionId);
     return session;
   }
 

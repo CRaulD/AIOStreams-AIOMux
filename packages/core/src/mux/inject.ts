@@ -229,7 +229,7 @@ export async function injectStreamMergeStreams(
       timeoutMs: STREAM_MERGE_SELECTION_TIMEOUT_MS,
       trustedAudioAddons,
     });
-  });
+  }, mode === 'hls');
 
   logger.info(
     {

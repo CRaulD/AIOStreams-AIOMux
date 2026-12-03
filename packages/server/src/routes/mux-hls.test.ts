@@ -53,7 +53,7 @@ function session(): string {
     audioTrackIndex: 0,
     audioLanguage: 'English',
   };
-  return muxRegistry.createPending(Promise.resolve(pair));
+  return muxRegistry.createPending(Promise.resolve(pair), true);
 }
 
 before(async () => {
@@ -152,5 +152,27 @@ it(
     // HLS keeps the same registry session alive for subsequent playlist requests.
     const again = await fetch(`${baseUrl}/${id}/index.m3u8`);
     assert.equal(again.status, 200);
+  }
+);
+
+it(
+  'renews HLS sessions on playlist and segment requests',
+  { timeout: 60_000 },
+  async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const sixHours = 6 * 60 * 60 * 1000;
+    const id = session();
+
+    t.mock.timers.tick(10 * 60 * 1000 + 1);
+    assert.equal((await fetch(`${baseUrl}/${id}/index.m3u8`)).status, 200);
+
+    t.mock.timers.tick(sixHours - 1_000);
+    assert.equal((await fetch(`${baseUrl}/${id}/segment/0.ts`)).status, 200);
+
+    t.mock.timers.tick(sixHours - 1_000);
+    assert.equal((await fetch(`${baseUrl}/${id}/index.m3u8`)).status, 200);
+
+    t.mock.timers.tick(sixHours + 1_000);
+    assert.equal((await fetch(`${baseUrl}/${id}/index.m3u8`)).status, 404);
   }
 );
