@@ -13,6 +13,7 @@ import {
   sequentialSource,
 } from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
+import { withBlockCache } from '../media-info/block-cache.js';
 import { probeMediaInfo } from '../media-info/ffprobe.js';
 import type { MediaInfoRecord } from '../media-info/record.js';
 import {
@@ -472,8 +473,9 @@ export async function openProbedInput(
   readCap?: number
 ) {
   try {
+    const file = await httpReader(url, signal, headers, { readCap });
     return {
-      file: await httpReader(url, signal, headers, { readCap }),
+      file: file.hlsUrl ? file : withBlockCache(file),
       sequential: false,
     };
   } catch (err) {
