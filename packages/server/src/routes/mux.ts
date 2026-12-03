@@ -5,6 +5,13 @@ import {
   spawnFfmpegMux,
   openProbedInput,
   withLoopbackUrl,
+  buildHlsPlaylist,
+  createHlsCacheFromEnv,
+  createHlsIndex,
+  generateHlsSegment,
+  HlsCopyError,
+  type HlsIndex,
+  type HlsInput,
 } from '@aiostreams/core';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
@@ -47,51 +54,15 @@ async function openMuxInput(
 type MuxSession = NonNullable<ReturnType<typeof muxRegistry.get>>;
 type Ffmpeg = ReturnType<typeof spawnFfmpegMux>;
 
-async function withFfmpegMux(
-  session: MuxSession,
-  signal: AbortSignal,
-  consume: (ff: Ffmpeg) => Promise<void>
-): Promise<void> {
-  const video = await openMuxInput(
-    session.videoUrl,
-    signal,
-    session.videoHeaders
-  );
-  await withLoopbackUrl(video.file, async (videoLoop) => {
-    if (!session.audioUrl) {
-      await consume(spawnFfmpegMux(videoLoop, null));
-      return;
-    }
-    if (session.audioTrackIndex === null) {
-      throw new Error('Mux session has no confirmed audio track');
-    }
-    const audio = await openMuxInput(
-      session.audioUrl,
-      signal,
-      session.audioHeaders
-    );
-    await withLoopbackUrl(audio.file, (audioLoop) =>
-      consume(
-        spawnFfmpegMux(
-          videoLoop,
-          audioLoop,
-          undefined,
-          undefined,
-          session.audioTrackIndex
-        )
-      ),
-      audio.sequential
-    );
-  }, video.sequential);
-}
-
-router.get('/:sessionId', async (req: Request, res: Response) => {
-  const requestStartedAt = Date.now();
+async function resolveRouteSession(
+  req: Request,
+  res: Response
+): Promise<{ sessionId: string; session: MuxSession } | null> {
   const sessionId = String(req.params.sessionId);
   let session = muxRegistry.get(sessionId);
   if (!session) {
     res.status(404).json({ error: 'Mux session not found or expired' });
-    return;
+    return null;
   }
 
   if (session.pending || session.factory) {
@@ -109,16 +80,208 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
           ? 'Stream Merge selection exceeded the 45 second deadline'
           : 'Stream Merge could not confirm a playable video and audio pair',
       });
-      return;
+      return null;
     }
     if (!session) {
       res.status(502).json({
         error: 'Stream Merge could not confirm a playable video and audio pair',
       });
+      return null;
+    }
+    if (res.destroyed) return null;
+  }
+  return { sessionId, session };
+}
+
+async function withFfmpegMux(
+  session: MuxSession,
+  signal: AbortSignal,
+  consume: (ff: Ffmpeg) => Promise<void>
+): Promise<void> {
+  const video = await openMuxInput(
+    session.videoUrl,
+    signal,
+    session.videoHeaders
+  );
+  await withLoopbackUrl(
+    video.file,
+    async (videoLoop) => {
+      if (!session.audioUrl) {
+        await consume(spawnFfmpegMux(videoLoop, null));
+        return;
+      }
+      if (session.audioTrackIndex === null) {
+        throw new Error('Mux session has no confirmed audio track');
+      }
+      const audio = await openMuxInput(
+        session.audioUrl,
+        signal,
+        session.audioHeaders
+      );
+      await withLoopbackUrl(
+        audio.file,
+        (audioLoop) =>
+          consume(
+            spawnFfmpegMux(
+              videoLoop,
+              audioLoop,
+              undefined,
+              undefined,
+              session.audioTrackIndex
+            )
+          ),
+        audio.sequential
+      );
+    },
+    video.sequential
+  );
+}
+
+const hlsCache = createHlsCacheFromEnv();
+const hlsIndexes = new WeakMap<MuxSession, Promise<HlsIndex>>();
+
+async function withHlsInput<T>(
+  url: string,
+  signal: AbortSignal,
+  headers: Record<string, string> | undefined,
+  consume: (inputUrl: string) => Promise<T>
+): Promise<T> {
+  // Local files do not need the HTTP reader/loopback used for remote origins.
+  if (!/^https?:\/\//i.test(url)) return consume(url);
+  const input = await openMuxInput(url, signal, headers);
+  return withLoopbackUrl(input.file, consume, input.sequential);
+}
+
+async function withHlsInputs<T>(
+  session: MuxSession,
+  signal: AbortSignal,
+  consume: (video: HlsInput, audio?: HlsInput) => Promise<T>
+): Promise<T> {
+  return withHlsInput(
+    session.videoUrl,
+    signal,
+    session.videoHeaders,
+    async (videoUrl) => {
+      if (!session.audioUrl) return consume({ url: videoUrl });
+      if (session.audioTrackIndex === null) {
+        throw new Error('Mux session has no confirmed audio track');
+      }
+      return withHlsInput(
+        session.audioUrl,
+        signal,
+        session.audioHeaders,
+        (audioUrl) => consume({ url: videoUrl }, { url: audioUrl })
+      );
+    }
+  );
+}
+
+function getHlsIndex(
+  session: MuxSession,
+  signal: AbortSignal
+): Promise<HlsIndex> {
+  const cached = hlsIndexes.get(session);
+  if (cached) return cached;
+  const pending = withHlsInputs(session, signal, (video, audio) =>
+    createHlsIndex({
+      video,
+      audio,
+      audioTrackIndex: session.audioTrackIndex,
+      signal,
+    })
+  ).catch((error) => {
+    hlsIndexes.delete(session);
+    throw error;
+  });
+  hlsIndexes.set(session, pending);
+  return pending;
+}
+
+function hlsError(
+  res: Response,
+  sessionId: string,
+  error: unknown,
+  operation: string
+): void {
+  const detail = error instanceof Error ? error.message : String(error);
+  logger.error({ sessionId, err: detail }, `HLS ${operation} failed`);
+  if (res.destroyed) return;
+  if (error instanceof HlsCopyError) {
+    res.status(422).json({ error: detail });
+    return;
+  }
+  res.status(502).json({ error: `HLS ${operation} failed` });
+}
+
+// HLS uses the same session as progressive playback. Playlist and segment GETs
+// do not consume it; the registry's existing ten-minute TTL closes it.
+router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
+  const routeSession = await resolveRouteSession(req, res);
+  if (!routeSession) return;
+  const { sessionId, session } = routeSession;
+  const abort = new AbortController();
+  const onClientClose = () => abort.abort();
+  res.on('close', onClientClose);
+  try {
+    const index = await getHlsIndex(session, abort.signal);
+    if (res.destroyed) return;
+    res
+      .status(200)
+      .type('application/vnd.apple.mpegurl')
+      .send(buildHlsPlaylist(index));
+  } catch (error) {
+    hlsError(res, sessionId, error, 'playlist indexing');
+  } finally {
+    res.removeListener('close', onClientClose);
+  }
+});
+
+router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
+  const routeSession = await resolveRouteSession(req, res);
+  if (!routeSession) return;
+  const { sessionId, session } = routeSession;
+  const rawIndex = String(req.params.n);
+  if (!/^\d+$/.test(rawIndex)) {
+    res.status(404).json({ error: 'HLS segment not found' });
+    return;
+  }
+  const segmentIndex = Number(rawIndex);
+  const abort = new AbortController();
+  const onClientClose = () => abort.abort();
+  res.on('close', onClientClose);
+  try {
+    const index = await getHlsIndex(session, abort.signal);
+    const segment = index.segments[segmentIndex];
+    if (!segment) {
+      res.status(404).json({ error: 'HLS segment not found' });
       return;
     }
+    const body = await hlsCache.get(sessionId, segmentIndex, (outputPath) =>
+      withHlsInputs(session, abort.signal, (video, audio) =>
+        generateHlsSegment({
+          video,
+          audio,
+          audioTrackIndex: session.audioTrackIndex,
+          segment,
+          outputPath,
+          signal: abort.signal,
+        })
+      )
+    );
     if (res.destroyed) return;
+    res.status(200).type('video/mp2t').send(body);
+  } catch (error) {
+    hlsError(res, sessionId, error, `segment ${rawIndex} generation`);
+  } finally {
+    res.removeListener('close', onClientClose);
   }
+});
+
+router.get('/:sessionId', async (req: Request, res: Response) => {
+  const requestStartedAt = Date.now();
+  const routeSession = await resolveRouteSession(req, res);
+  if (!routeSession) return;
+  const { sessionId, session } = routeSession;
 
   // For file inputs, ffmpeg can't fetch signed addon URLs itself (403), so
   // this server reads them via httpReader (instance proxy/host rules) and

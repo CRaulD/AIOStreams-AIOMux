@@ -160,7 +160,7 @@ export async function injectStreamMergeStreams(
   pinToTop = false,
   trustedAudioAddons?: string[],
   refreshStreams?: () => Promise<ParsedStream[]>,
-  mode: 'server' | 'client' = 'server'
+  mode: 'server' | 'client' | 'hls' = 'server'
 ): Promise<ParsedStream[]> {
   const preferred = language
     ? [language]
@@ -247,7 +247,10 @@ export async function injectStreamMergeStreams(
     id: `stream-merge-${sessionId}`,
     type: 'http',
     indexer: 'streammerge',
-    url: `${baseUrl}/mux/${sessionId}`,
+    url:
+      mode === 'hls'
+        ? `${baseUrl}/mux/${sessionId}/index.m3u8`
+        : `${baseUrl}/mux/${sessionId}`,
     filename: video.filename ?? `Stream Merge ${label}`,
     parsedFile: {
       audioChannels: [],
@@ -282,7 +285,8 @@ export async function injectStreamMergeStreams(
     failoverVariants: undefined,
     passthrough: undefined,
     preloading: undefined,
-    otherBehaviorHints: undefined,
+    otherBehaviorHints: mode === 'hls' ? { notWebReady: true } : undefined,
+    notWebReady: mode === 'hls' ? true : video.notWebReady,
     message: undefined,
     error: undefined,
     // Filters/sort/limit see video-only metadata; /mux does the real A/V processing.

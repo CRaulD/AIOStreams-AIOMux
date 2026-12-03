@@ -22,6 +22,8 @@ export function StreamMergeCard() {
             ...prev,
             streamMerge: {
               ...prev.streamMerge,
+              mode: prev.streamMerge?.mode ?? 'server',
+              pinToTop: prev.streamMerge?.pinToTop ?? false,
               enabled: value,
             },
           }));
@@ -33,19 +35,24 @@ export function StreamMergeCard() {
           help={
             userData.streamMerge?.mode === 'client'
               ? 'Direct video + separate audio URL. Requires player support for behaviorHints.audioUrl.'
-              : 'FFmpeg on the server. Uses VPS bandwidth and works with the current player.'
+              : userData.streamMerge?.mode === 'hls'
+                ? 'HLS on the server. Copies codecs into independent segments for seeking without spooling the full file.'
+                : 'FFmpeg on the server. Uses VPS bandwidth and works with the current player.'
           }
           value={userData.streamMerge?.mode ?? 'server'}
           options={[
             { label: 'Server', value: 'server' },
             { label: 'Client', value: 'client' },
+            { label: 'HLS', value: 'hls' },
           ]}
           onValueChange={(value) => {
             setUserData((prev) => ({
               ...prev,
               streamMerge: {
                 ...prev.streamMerge,
-                mode: value as 'server' | 'client',
+                enabled: prev.streamMerge?.enabled ?? false,
+                mode: value as 'server' | 'client' | 'hls',
+                pinToTop: prev.streamMerge?.pinToTop ?? false,
               },
             }));
           }}
@@ -68,7 +75,12 @@ export function StreamMergeCard() {
           ]}
           onValueChange={(value) => {
             setUserData((prev) => {
-              const streamMerge = { ...prev.streamMerge };
+              const streamMerge = {
+                ...prev.streamMerge,
+                enabled: prev.streamMerge?.enabled ?? false,
+                mode: prev.streamMerge?.mode ?? 'server',
+                pinToTop: prev.streamMerge?.pinToTop ?? false,
+              };
               if (value) {
                 streamMerge.language = value as (typeof LANGUAGES)[number];
               } else {
@@ -86,7 +98,12 @@ export function StreamMergeCard() {
           value={userData.streamMerge?.trustedAudioAddons ?? []}
           onValueChange={(value) => {
             setUserData((prev) => {
-              const streamMerge = { ...prev.streamMerge };
+              const streamMerge = {
+                ...prev.streamMerge,
+                enabled: prev.streamMerge?.enabled ?? false,
+                mode: prev.streamMerge?.mode ?? 'server',
+                pinToTop: prev.streamMerge?.pinToTop ?? false,
+              };
               if (value.length > 0) {
                 streamMerge.trustedAudioAddons = value;
               } else {
@@ -116,6 +133,8 @@ export function StreamMergeCard() {
               ...prev,
               streamMerge: {
                 ...prev.streamMerge,
+                enabled: prev.streamMerge?.enabled ?? false,
+                mode: prev.streamMerge?.mode ?? 'server',
                 pinToTop: value,
               },
             }));
