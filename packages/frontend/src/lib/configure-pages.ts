@@ -52,6 +52,11 @@ export const PAGES: Record<PageId, { title: string; description: string }> = {
     description:
       'Proxying, preloading, what happens when you press play and what plays next.',
   },
+  'stream-merge': {
+    title: 'Stream Merge',
+    description:
+      'Combining video from one stream with audio from another into a single playable stream.',
+  },
   app: {
     title: 'Setup',
     description:
@@ -87,7 +92,10 @@ export const PAGES: Record<PageId, { title: string; description: string }> = {
 export const PAGE_GROUPS: { label?: string; pages: PageId[] }[] = [
   { pages: ['home'] },
   { label: 'Sources', pages: ['services', 'addons', 'catalogs'] },
-  { label: 'Streams', pages: ['filters', 'results', 'formatter', 'playback'] },
+  {
+    label: 'Streams',
+    pages: ['filters', 'results', 'formatter', 'playback', 'stream-merge'],
+  },
   { label: 'AIOStreams app', pages: ['app', 'profiles'] },
   { label: 'Install', pages: ['stremio', 'other-apps'] },
   { label: 'Manage', pages: ['configuration', 'advanced', 'stats'] },

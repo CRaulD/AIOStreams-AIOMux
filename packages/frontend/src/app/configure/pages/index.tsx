@@ -197,9 +197,6 @@ function PlaybackPage() {
       <Group title="Preloading">
         <BackgroundOptimization />
       </Group>
-      <Group title="Stream Merge">
-        <StreamMergeCard />
-      </Group>
       {mode === 'pro' && (
         <>
           <Group title="Cache and Play">
@@ -217,6 +214,10 @@ function PlaybackPage() {
       )}
     </>
   );
+}
+
+function StreamMergePage() {
+  return <StreamMergeCard />;
 }
 
 function AppPage() {
@@ -479,6 +480,7 @@ const PAGE_BODIES: Record<PageId, React.ComponentType> = {
   results: ResultsPage,
   formatter: FormatterPage,
   playback: PlaybackPage,
+  'stream-merge': StreamMergePage,
   app: AppPage,
   profiles: ProfilesPage,
   stremio: StremioPage,

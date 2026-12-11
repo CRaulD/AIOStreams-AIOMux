@@ -19,6 +19,7 @@ export const PAGE_IDS = [
   'results',
   'formatter',
   'playback',
+  'stream-merge',
   'app',
   'profiles',
   'stremio',
@@ -107,7 +108,7 @@ export const FIELD_META: Omit<Record<keyof UserData, FieldMeta>, IgnoredKeys> = 
   includedLanguages: { label: 'Included Languages', group: 'filters', type: 'list', page: 'filters', filterTab: 'language' },
   requiredLanguages: { label: 'Required Languages', group: 'filters', type: 'list', page: 'filters', filterTab: 'language' },
   preferredLanguages: { label: 'Preferred Languages', group: 'filters', type: 'list', page: 'filters', filterTab: 'language' },
-  streamMerge: { label: 'Stream Merge', group: 'misc', type: 'scalar', page: 'playback', keywords: ['merge', 'audio', 'video', 'combine'] },
+  streamMerge: { label: 'Stream Merge', group: 'misc', type: 'scalar', page: 'stream-merge', keywords: ['merge', 'audio', 'video', 'combine'] },
 
   excludedSubtitles: { label: 'Excluded Subtitles', group: 'filters', type: 'list', page: 'filters', filterTab: 'subtitle', keywords: ['subs'] },
   includedSubtitles: { label: 'Included Subtitles', group: 'filters', type: 'list', page: 'filters', filterTab: 'subtitle', keywords: ['subs'] },
