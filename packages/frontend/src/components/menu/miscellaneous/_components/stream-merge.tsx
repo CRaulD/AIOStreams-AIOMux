@@ -75,7 +75,7 @@ const BUCKET_LABELS: Record<BucketKey, string> = {
 
 const BUCKET_HELP: Record<BucketKey, string> = {
   required:
-    'A candidate matching at least one of these values passes. Candidates without parsed metadata are not restricted.',
+    'A candidate matching at least one of these values passes. Candidates without parsed file metadata are not restricted.',
   excluded:
     'Excluded overrides Required: a candidate matching any of these values is never used.',
   preferred:

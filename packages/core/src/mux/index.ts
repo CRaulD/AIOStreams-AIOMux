@@ -1690,8 +1690,9 @@ async function selectMuxPairWithProbe(
   const audioRanked = rankMuxCandidates(
     streams.filter(
       (s) => (s.url || s.torrent?.infoHash) && isMergeAudioCandidate(s, options)
-    ),
-    options.filters
+    )
+    // No filters here: video preferred buckets must not leak into the base
+    // audio order; audioScore below applies only the audio buckets.
   );
   const audioPool = audioRanked
     .filter((s) => s !== video && !!s.url)

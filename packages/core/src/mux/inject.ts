@@ -192,7 +192,15 @@ export async function injectStreamMergeStreams(
   };
   const candidates = streams.filter(isDonor);
   const video = bestMuxVideo(candidates, poolOptions);
-  if (!video) return streams;
+  if (!video) {
+    if (options.onlyMerged) {
+      logger.warn(
+        { mode },
+        'onlyMerged is on but no eligible video donor was found; returning the full stream list'
+      );
+    }
+    return streams;
+  }
   const label = language ?? preferred[0] ?? 'Portuguese';
 
   if (mode === 'client') {
