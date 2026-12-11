@@ -4,12 +4,12 @@ import {
   bestMuxVideo,
   muxRegistry,
   selectMuxPairAsync,
+  videoHasTargetLanguage,
   type MuxPair,
   type StreamMergePoolOptions,
 } from './index.js';
 
 const logger = createLogger('mux');
-const STREAM_MERGE_SELECTION_TIMEOUT_MS = 45_000;
 
 const MUX_ADDON = {
   instanceId: 'streammux',
@@ -157,6 +157,129 @@ export function buildClientMergeStream(
 export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   /** Expose only the injected merge stream, not the donor candidates. */
   onlyMerged?: boolean;
+  /** How long the listing may wait for a confirmed pair (HLS mode only). */
+  waitBudgetMs?: number;
+  /** Keep the caller's (Sorter) video order through selection. */
+  preserveVideoOrder?: boolean;
+  /** Override the background selection deadline (tests only). */
+  selectionTimeoutMs?: number;
+}
+
+/** How long a pending selection keeps probing in the background. */
+export const STREAM_MERGE_SELECTION_TIMEOUT_MS = 120_000;
+/** Total listing budget the wait below is carved out of. */
+export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 16_000;
+export const STREAM_MERGE_LIST_MIN_WAIT_MS = 3_000;
+export const STREAM_MERGE_LIST_MAX_WAIT_MS = 8_000;
+
+/** Deadline for the background selection, env-overridable like other timings. */
+export function streamMergeSelectionTimeoutMs(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.STREAM_MERGE_SELECTION_TIMEOUT_MS?.trim();
+  if (!raw) return STREAM_MERGE_SELECTION_TIMEOUT_MS;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isFinite(value) || value <= 0) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid STREAM_MERGE_SELECTION_TIMEOUT_MS; using default'
+    );
+    return STREAM_MERGE_SELECTION_TIMEOUT_MS;
+  }
+  return value;
+}
+
+/**
+ * Adaptive budget the listing spends waiting for a confirmed pair: the target
+ * minus what the addon fetch already cost, clamped to [min, max].
+ * `STREAM_MERGE_LIST_MAX_WAIT_MS` overrides the max (0 disables the wait).
+ */
+export function computeStreamMergeWaitBudgetMs(elapsedMs: number): number {
+  const raw = process.env.STREAM_MERGE_LIST_MAX_WAIT_MS?.trim();
+  const envMax = raw === undefined || raw === '' ? NaN : Number(raw);
+  const maxWait =
+    raw !== undefined && raw !== '' && Number.isFinite(envMax) && envMax >= 0
+      ? envMax
+      : STREAM_MERGE_LIST_MAX_WAIT_MS;
+  if (maxWait === 0) return 0;
+  const minWait = Math.min(STREAM_MERGE_LIST_MIN_WAIT_MS, maxWait);
+  return Math.max(
+    minWait,
+    Math.min(
+      maxWait,
+      STREAM_MERGE_LIST_TOTAL_TARGET_MS - Math.max(0, elapsedMs)
+    )
+  );
+}
+
+/**
+ * The card for a pending or confirmed selection. The confirmed form keeps the
+ * winning video's real metadata (filename, size, HDR/DV/SDR, duration, bitrate).
+ */
+function buildServerOrHlsMergeStream(
+  video: ParsedStream,
+  sessionId: string,
+  baseUrl: string,
+  label: string,
+  mode: 'server' | 'client' | 'hls',
+  pinToTop: boolean,
+  confirmedAudio?: ParsedStream
+): ParsedStream {
+  return {
+    // Preserve every video-derived sort/SEL field, including precomputed scores.
+    ...video,
+    id: `stream-merge-${sessionId}`,
+    type: 'http',
+    indexer: 'streammerge',
+    url:
+      mode === 'hls'
+        ? `${baseUrl}/mux/${sessionId}/index.m3u8`
+        : `${baseUrl}/mux/${sessionId}`,
+    filename: video.filename ?? `Stream Merge ${label}`,
+    parsedFile: {
+      audioChannels: [],
+      visualTags: [],
+      audioTags: [],
+      ...video.parsedFile,
+      languages: [
+        ...new Set([...(video.parsedFile?.languages ?? []), label]),
+      ],
+    },
+    addon: pinToTop
+      ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
+      : STREAM_MERGE_ADDON,
+    originalName: 'Stream Merge',
+    originalDescription: confirmedAudio
+      ? `Stream Merge ready: Video [${describeOrigin(video)}] + Audio ${label} [${describeOrigin(confirmedAudio)}].`
+      : `Stream Merge pending: Video [${describeOrigin(video)}]. Audio ${label} will be strictly validated when playback starts; no pair is confirmed yet.`,
+    // The session owns source headers/playback; do not leak donor alternatives.
+    service: undefined,
+    proxied: undefined,
+    requestHeaders: undefined,
+    responseHeaders: undefined,
+    nzbUrl: undefined,
+    infoUrl: undefined,
+    releaseKey: undefined,
+    servers: undefined,
+    rarUrls: undefined,
+    zipUrls: undefined,
+    '7zipUrls': undefined,
+    tgzUrls: undefined,
+    tarUrls: undefined,
+    ytId: undefined,
+    externalUrl: undefined,
+    failoverVariants: undefined,
+    passthrough: undefined,
+    preloading: undefined,
+    otherBehaviorHints: mode === 'hls' ? { notWebReady: true } : undefined,
+    notWebReady: mode === 'hls' ? true : video.notWebReady,
+    message: undefined,
+    error: undefined,
+    // Filters/sort/limit see video-only metadata; /mux does the real A/V processing.
+    size: video.size,
+    duration: video.duration,
+    bitrate: video.bitrate,
+  };
 }
 
 export async function injectStreamMergeStreams(
@@ -188,10 +311,15 @@ export async function injectStreamMergeStreams(
     language,
     languages: preferred.length > 0 ? preferred : undefined,
     trustedAudioAddons,
+    preserveVideoOrder: options.preserveVideoOrder,
     ...poolOptions,
   };
   const candidates = streams.filter(isDonor);
-  const video = bestMuxVideo(candidates, poolOptions);
+  const video = bestMuxVideo(
+    candidates,
+    poolOptions,
+    options.preserveVideoOrder
+  );
   if (!video) {
     if (options.onlyMerged) {
       logger.warn(
@@ -203,6 +331,16 @@ export async function injectStreamMergeStreams(
   }
   const label = language ?? preferred[0] ?? 'Portuguese';
 
+  // The winning video already carries the target audio: muxing would only add
+  // a ghost card, so keep the native stream.
+  if (videoHasTargetLanguage(video, preferred, language)) {
+    logger.debug(
+      { language: label, videoFilename: video.filename },
+      'winning video already has target language, skipping Stream Merge'
+    );
+    return streams;
+  }
+
   if (mode === 'client') {
     try {
       const refreshed = refreshStreams ? await refreshStreams() : streams;
@@ -211,10 +349,10 @@ export async function injectStreamMergeStreams(
         ...selectionOptions,
         timeoutMs: 15_000,
       });
-      if (!pair) {
+      if (!pair || videoHasTargetLanguage(pair.video, preferred, language)) {
         logger.warn(
           { language: label },
-          'client Stream Merge selection found no pair, skipping injection'
+          'client Stream Merge selection skipped (no pair or video already has the target language)'
         );
         return streams;
       }
@@ -240,14 +378,121 @@ export async function injectStreamMergeStreams(
     }
   }
 
+  let selectedPair: MuxPair | null = null;
   const sessionId = muxRegistry.createPending(async () => {
     const refreshed = refreshStreams ? await refreshStreams() : streams;
     const refreshedCandidates = refreshed.filter(isDonor);
-    return selectMuxPairAsync(refreshedCandidates, {
+    const pair = await selectMuxPairAsync(refreshedCandidates, {
       ...selectionOptions,
-      timeoutMs: STREAM_MERGE_SELECTION_TIMEOUT_MS,
+      timeoutMs:
+        options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
     });
+    selectedPair = pair;
+    return pair;
   }, mode === 'hls');
+
+  if (
+    mode === 'hls' &&
+    options.waitBudgetMs !== undefined &&
+    options.waitBudgetMs > 0
+  ) {
+    // Start the one shared selection; on timeout it keeps running in the
+    // session's pending promise instead of being restarted or aborted.
+    const wrapped = muxRegistry.resolve(sessionId).then(
+      (session) => ({ status: 'settled' as const, session }),
+      (error) => ({ status: 'error' as const, error })
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      wrapped,
+      new Promise<{ status: 'timeout' }>((resolve) => {
+        timer = setTimeout(
+          () => resolve({ status: 'timeout' }),
+          options.waitBudgetMs
+        );
+        timer.unref();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+
+    if (outcome.status === 'settled') {
+      const resolvedPair = selectedPair as MuxPair | null;
+      if (!outcome.session || !resolvedPair) {
+        logger.info(
+          { sessionId, language: label },
+          'Stream Merge selection found no pair within list wait budget, skipping injection'
+        );
+        return streams;
+      }
+      // Same URL means the video itself owns the target audio track.
+      if (resolvedPair.video.url === resolvedPair.audio.url) {
+        logger.info(
+          {
+            sessionId,
+            language: label,
+            videoFilename: resolvedPair.video.filename,
+          },
+          'Stream Merge winning video already has target audio, skipping injection'
+        );
+        return streams;
+      }
+      logger.info(
+        {
+          sessionId,
+          language: label,
+          languages: preferred,
+          videoFilename: resolvedPair.video.filename,
+          audioFilename: resolvedPair.audio.filename,
+        },
+        'injecting confirmed Stream Merge stream'
+      );
+      const confirmed = buildServerOrHlsMergeStream(
+        resolvedPair.video,
+        sessionId,
+        baseUrl,
+        label,
+        mode,
+        pinToTop,
+        resolvedPair.audio
+      );
+      return options.onlyMerged ? [confirmed] : [...streams, confirmed];
+    }
+
+    if (outcome.status === 'error') {
+      logger.warn(
+        {
+          sessionId,
+          language: label,
+          err:
+            outcome.error instanceof Error
+              ? outcome.error.message
+              : String(outcome.error),
+        },
+        'Stream Merge selection errored within list wait budget, skipping injection'
+      );
+      return streams;
+    }
+
+    logger.info(
+      {
+        sessionId,
+        language: label,
+        waitBudgetMs: options.waitBudgetMs,
+        videoFilename: video.filename,
+      },
+      'Stream Merge list wait budget elapsed, injecting pending stream while selection continues in background'
+    );
+    const pending = buildServerOrHlsMergeStream(
+      video,
+      sessionId,
+      baseUrl,
+      label,
+      mode,
+      pinToTop
+    );
+    return options.onlyMerged ? [pending] : [...streams, pending];
+  }
 
   logger.info(
     {
@@ -259,59 +504,13 @@ export async function injectStreamMergeStreams(
     'injecting pending Stream Merge stream'
   );
 
-  const mergeStream: ParsedStream = {
-    // Preserve every video-derived sort/SEL field, including precomputed scores.
-    ...video,
-    id: `stream-merge-${sessionId}`,
-    type: 'http',
-    indexer: 'streammerge',
-    url:
-      mode === 'hls'
-        ? `${baseUrl}/mux/${sessionId}/index.m3u8`
-        : `${baseUrl}/mux/${sessionId}`,
-    filename: video.filename ?? `Stream Merge ${label}`,
-    parsedFile: {
-      audioChannels: [],
-      visualTags: [],
-      audioTags: [],
-      ...video.parsedFile,
-      languages: [
-        ...new Set([...(video.parsedFile?.languages ?? []), label]),
-      ],
-    },
-    addon: pinToTop
-      ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
-      : STREAM_MERGE_ADDON,
-    originalName: 'Stream Merge',
-    originalDescription: `Stream Merge pending: Video [${describeOrigin(video)}]. Audio ${label} will be strictly validated when playback starts; no pair is confirmed yet.`,
-    // The session owns source headers/playback; do not leak donor alternatives.
-    service: undefined,
-    proxied: undefined,
-    requestHeaders: undefined,
-    responseHeaders: undefined,
-    nzbUrl: undefined,
-    infoUrl: undefined,
-    releaseKey: undefined,
-    servers: undefined,
-    rarUrls: undefined,
-    zipUrls: undefined,
-    '7zipUrls': undefined,
-    tgzUrls: undefined,
-    tarUrls: undefined,
-    ytId: undefined,
-    externalUrl: undefined,
-    failoverVariants: undefined,
-    passthrough: undefined,
-    preloading: undefined,
-    otherBehaviorHints: mode === 'hls' ? { notWebReady: true } : undefined,
-    notWebReady: mode === 'hls' ? true : video.notWebReady,
-    message: undefined,
-    error: undefined,
-    // Filters/sort/limit see video-only metadata; /mux does the real A/V processing.
-    size: video.size,
-    duration: video.duration,
-    bitrate: video.bitrate,
-  };
-
+  const mergeStream = buildServerOrHlsMergeStream(
+    video,
+    sessionId,
+    baseUrl,
+    label,
+    mode,
+    pinToTop
+  );
   return options.onlyMerged ? [mergeStream] : [...streams, mergeStream];
 }

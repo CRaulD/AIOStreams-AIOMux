@@ -214,7 +214,7 @@ describe('Stream Merge HLS injection', () => {
     const args = [
       [video, audio],
       'https://aiostreams.test',
-      'English',
+      'Portuguese',
       [],
       false,
       undefined,

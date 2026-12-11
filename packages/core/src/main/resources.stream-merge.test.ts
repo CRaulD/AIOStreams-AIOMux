@@ -1080,3 +1080,134 @@ describe('Stream Merge pipeline', () => {
     assert.equal(findMerge(sortedStreams)?.filename, web.filename);
   });
 });
+
+describe('Stream Merge HLS list wait (Fase B)', () => {
+  function hlsFile(url: string) {
+    return {
+      file: {
+        size: 1_048_576,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    };
+  }
+
+  it('injects a pending card after the wait budget and continues the same probes', async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      await gate;
+      return hlsFile(url);
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url: string) =>
+      url.endsWith('/video.mkv')
+        ? {
+            chapters: false,
+            tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+          }
+        : {
+            chapters: false,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+              },
+            ],
+          }
+    );
+    const base = 'https://wait-budget.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio.mkv`;
+    const started = Date.now();
+    let result: ParsedStream[] = [];
+    try {
+      result = await injectStreamMergeStreams(
+        [video, audio],
+        'http://localhost:3000',
+        undefined,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        'hls',
+        { waitBudgetMs: 80, preserveVideoOrder: true, selectionTimeoutMs: 5_000 }
+      );
+    } finally {
+      release();
+    }
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 2_000, `listing returned within the budget (${elapsed}ms)`);
+    assert.equal(result.length, 3);
+    const merged = findMerge(result);
+    assert.ok(merged);
+    assert.match(merged.url!, /\/mux\/[0-9a-f-]+\/index\.m3u8$/);
+    assert.match(merged.originalDescription!, /Stream Merge pending/);
+    // The singleshot probes started on the resolve, before the timeout.
+    assert.equal(opened.filter((url) => url === video.url).length, 1);
+    assert.equal(opened.filter((url) => url === audio.url).length, 1);
+
+    const ready = await resolveMerge(merged);
+    assert.ok(ready);
+    assert.equal(ready.videoUrl, video.url);
+    assert.equal(ready.audioUrl, audio.url);
+    // Continuation, not restart: each origin was opened exactly once.
+    assert.equal(opened.filter((url) => url === video.url).length, 1);
+    assert.equal(opened.filter((url) => url === audio.url).length, 1);
+  });
+
+  it('skips injection when the winning video already carries the target language', async (t) => {
+    setServerGate(t, true);
+    const native = makeStream({
+      url: 'https://native-pt.test/video.mkv',
+      filename: 'Movie.2160p.PT-BR.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        languages: ['Portuguese'],
+      }),
+    });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://native-pt.test/audio.mkv';
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      return hlsFile(url);
+    });
+
+    const { sortedStreams } = await runPipeline([native, audio], {
+      enabled: true,
+    });
+
+    assert.equal(sortedStreams.length, 2);
+    assert.equal(findMerge(sortedStreams), undefined);
+    assert.deepEqual(opened, [], 'a native PT video needs no probe');
+  });
+
+  it('pre-sorts with the Sorter before injecting and sorts the final list after', async (t) => {
+    setServerGate(t, true);
+    const video = makeStream({ url: 'https://pre-sort.test/video.mkv' });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://pre-sort.test/audio.mkv';
+    const calls: ParsedStream[][] = [];
+
+    const { sortedStreams } = await runPipeline([video, audio], {
+      enabled: true,
+    }, {
+      sort: (streams) => {
+        calls.push(streams);
+        return streams;
+      },
+    });
+
+    assert.equal(calls.length, 2, 'sorter runs before inject and after');
+    assert.ok(findMerge(sortedStreams));
+  });
+});

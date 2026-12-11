@@ -21,6 +21,7 @@ import {
   muxRegistry,
   muxProbe,
   bestMuxVideo,
+  videoHasTargetLanguage,
   DEFAULT_HLS_CACHE_MAX_BYTES,
   muxHlsCacheDir,
   muxHlsCacheMaxBytes,
@@ -28,6 +29,12 @@ import {
   muxHlsPrefetch,
 } from './index.js';
 import { buildClientMergeStream } from './inject.js';
+import {
+  computeStreamMergeWaitBudgetMs,
+  streamMergeSelectionTimeoutMs,
+  STREAM_MERGE_SELECTION_TIMEOUT_MS,
+} from './inject.js';
+import type { MediaInfoRecord } from '../media-info/record.js';
 import { httpReader, httpSequentialReader } from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { settingsStore } from '../config/index.js';
@@ -3192,5 +3199,373 @@ describe('MUX HLS env', () => {
     }
     process.env.MUX_HLS_CACHE_MAX_BYTES = '1024';
     assert.equal(muxHlsCacheMaxBytes(), 1024);
+  });
+});
+
+describe('Stream Merge selection restore (Fase B)', () => {
+  function probeFile(url: string) {
+    return {
+      file: {
+        size: 32 * 1024 * 1024,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    };
+  }
+
+  function record(
+    video: boolean,
+    audios: Array<{ language?: string }> = [],
+    duration?: number
+  ): MediaInfoRecord {
+    const tracks: Array<Record<string, unknown>> = [];
+    if (video) {
+      tracks.push({ type: 'video', index: 0, width: 1920, height: 1080 });
+    }
+    audios.forEach((audio, index) => {
+      tracks.push({
+        type: 'audio',
+        index: video ? index + 1 : index,
+        language: audio.language,
+        codec: 'aac',
+        channels: 2,
+      });
+    });
+    return { chapters: false, duration, tracks } as MediaInfoRecord;
+  }
+
+  function ptStream(url: string, filename = 'Movie.PT.mkv'): ParsedStream {
+    return makeStream({
+      url,
+      filename,
+      parsedFile: {
+        audioChannels: ['2.0'],
+        visualTags: [],
+        audioTags: [],
+        languages: ['Portuguese'],
+        audioTracks: [{ lang: 'por', channels: '2.0' }],
+      },
+    });
+  }
+
+  it('defaults the background selection deadline to 120s with an env override', () => {
+    assert.equal(STREAM_MERGE_SELECTION_TIMEOUT_MS, 120_000);
+    assert.equal(streamMergeSelectionTimeoutMs({}), 120_000);
+    assert.equal(
+      streamMergeSelectionTimeoutMs({
+        STREAM_MERGE_SELECTION_TIMEOUT_MS: '2500',
+      }),
+      2_500
+    );
+    for (const value of ['0', '-1', '1.5', 'NaN', '12abc']) {
+      assert.equal(
+        streamMergeSelectionTimeoutMs({
+          STREAM_MERGE_SELECTION_TIMEOUT_MS: value,
+        }),
+        120_000
+      );
+    }
+  });
+
+  it('computes an adaptive list wait budget between 3s and 8s', () => {
+    const previous = process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
+    try {
+      delete process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
+      assert.equal(computeStreamMergeWaitBudgetMs(0), 8_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(10_000), 6_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(15_000), 3_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(30_000), 3_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(-5), 8_000);
+      process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = '60';
+      assert.equal(computeStreamMergeWaitBudgetMs(0), 60);
+      process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = '0';
+      assert.equal(computeStreamMergeWaitBudgetMs(0), 0);
+      process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = 'bogus';
+      assert.equal(computeStreamMergeWaitBudgetMs(0), 8_000);
+    } finally {
+      if (previous === undefined) delete process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
+      else process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = previous;
+    }
+  });
+
+  it('keeps the Sorter order and lets the preferred video use the grace window', async (t) => {
+    const preferred = makeStream({
+      url: 'https://preferred.grace.test/video',
+      filename: 'Movie.2160p.DV.mkv',
+      parsedFile: {
+        audioChannels: [],
+        visualTags: ['DV'],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '2160p',
+      },
+    });
+    const fast = makeStream({
+      url: 'https://fast.grace.test/video',
+      filename: 'Movie.1080p.mkv',
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '1080p',
+      },
+    });
+    const audio = ptStream('https://audio.grace.test/audio');
+    mock.method(muxProbe, 'open', async (url: string) => probeFile(url));
+    mock.method(muxProbe, 'mediaInfo', async (_path, url) => {
+      if (url === preferred.url) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return record(true);
+      }
+      if (url === fast.url) return record(true);
+      return record(false, [{ language: 'por' }]);
+    });
+
+    const pair = await selectMuxPairAsync([preferred, fast, audio], {
+      timeoutMs: 5_000,
+      preserveVideoOrder: true,
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.video, preferred);
+    assert.equal(pair.audio, audio);
+  });
+
+  it('rejects a labelled audio donor above the 90s duration cap', async (t) => {
+    const video = makeStream({
+      url: 'https://duration.video.test/video',
+      filename: 'Movie.2160p.mkv',
+      duration: 100_000,
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '2160p',
+      },
+    });
+    const audio = ptStream('https://duration.audio.test/audio');
+    const lines: Array<Record<string, unknown>> = [];
+    setLogLevel('info');
+    const onLine = ({ line }: { line: string }) => {
+      if (line.includes('selectMuxPairAsync: diagnostics')) {
+        lines.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    };
+    logRingBuffer.bus.on('line', onLine);
+    t.after(() => {
+      logRingBuffer.bus.removeListener('line', onLine);
+      setLogLevel('error');
+    });
+    mock.method(muxProbe, 'open', async (url: string) => probeFile(url));
+    mock.method(muxProbe, 'mediaInfo', async (_path, url) =>
+      url === video.url
+        ? record(true)
+        : record(false, [{ language: 'por' }], 200)
+    );
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+
+    assert.equal(pair, null);
+    const candidates = (lines.at(-1)?.candidates ?? []) as Array<{
+      status: string;
+      role: string;
+    }>;
+    assert.ok(
+      candidates.some(
+        (candidate) =>
+          candidate.role === 'audio' && candidate.status === 'duration_mismatch'
+      )
+    );
+  });
+
+  it('rejects an assumed unlabelled donor above the 15s cap but accepts a labelled one', async (t) => {
+    const video = makeStream({
+      url: 'https://unlabelled.video.test/video',
+      filename: 'Movie.2160p.mkv',
+      duration: 100_000,
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '2160p',
+      },
+    });
+    const trustedAudio = makeStream({
+      url: 'https://unlabelled.audio.test/audio',
+      filename: 'Movie.PT.mkv',
+      addon: {
+        instanceId: 'trusted-audio',
+        preset: { id: 'trusted', type: 'test', options: {} },
+        manifestUrl: 'https://example.com/audio/manifest.json',
+        enabled: true,
+        name: 'Trusted Audio',
+        timeout: 30,
+      },
+      parsedFile: {
+        audioChannels: ['2.0'],
+        visualTags: [],
+        audioTags: [],
+        languages: ['Portuguese'],
+      },
+    });
+    const labelledAudio = ptStream(
+      'https://labelled.audio.test/audio',
+      'Movie.Labelled.PT.mkv'
+    );
+    mock.method(muxProbe, 'open', async (url: string) => probeFile(url));
+    mock.method(muxProbe, 'mediaInfo', async (_path, url) => {
+      if (url === video.url) return record(true);
+      if (url === labelledAudio.url) {
+        return record(false, [{ language: 'por' }], 120);
+      }
+      return record(false, [{ language: 'und' }], 120);
+    });
+
+    const assumed = await selectMuxPairAsync([video, trustedAudio], {
+      language: 'Portuguese',
+      trustedAudioAddons: ['trusted-audio'],
+    });
+    assert.equal(assumed, null, 'und track 20s off exceeds the 15s cap');
+
+    const labelled = await selectMuxPairAsync([video, labelledAudio], {
+      language: 'Portuguese',
+    });
+    assert.ok(labelled, 'a labelled track 20s off stays within the 90s cap');
+    assert.equal(labelled.audio, labelledAudio);
+  });
+
+  it('accepts durations within 2s', async (t) => {
+    const video = makeStream({
+      url: 'https://close.video.test/video',
+      filename: 'Movie.2160p.mkv',
+      duration: 100_000,
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '2160p',
+      },
+    });
+    const audio = ptStream('https://close.audio.test/audio');
+    mock.method(muxProbe, 'open', async (url: string) => probeFile(url));
+    mock.method(muxProbe, 'mediaInfo', async (_path, url) =>
+      url === video.url
+        ? record(true)
+        : record(false, [{ language: 'por' }], 101)
+    );
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+    assert.ok(pair);
+    assert.equal(pair.audio, audio);
+  });
+
+  it('never rejects an unknown duration', async (t) => {
+    const video = makeStream({
+      url: 'https://unknown.video.test/video',
+      filename: 'Movie.2160p.mkv',
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '2160p',
+      },
+    });
+    const audio = ptStream('https://unknown.audio.test/audio');
+    mock.method(muxProbe, 'open', async (url: string) => probeFile(url));
+    mock.method(muxProbe, 'mediaInfo', async (_path, url) =>
+      url === video.url
+        ? record(true)
+        : record(false, [{ language: 'por' }], 400)
+    );
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+    assert.ok(pair, 'an unknown video duration must not reject audio');
+  });
+
+  it('detects a video that already carries the target language', () => {
+    const native = makeStream({
+      url: 'https://native.video.test/video',
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['Portuguese'],
+      },
+    });
+    assert.equal(videoHasTargetLanguage(native, ['Portuguese']), true);
+    assert.equal(videoHasTargetLanguage(native, undefined, 'Portuguese'), true);
+    const noRegion = makeStream({
+      url: 'https://ptpt.video.test/video',
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: [],
+        audioTracks: [{ lang: 'pt-PT', channels: '2.0' }],
+      },
+    });
+    assert.equal(
+      videoHasTargetLanguage(noRegion, ['Portuguese (Brazil)']),
+      false
+    );
+    assert.equal(videoHasTargetLanguage(noRegion, ['Portuguese']), true);
+    const english = makeStream({
+      url: 'https://english.video.test/video',
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+      },
+    });
+    assert.equal(videoHasTargetLanguage(english, ['Portuguese']), false);
+  });
+
+  it('keeps up to two confirmed backup audio donors from distinct origins', async (t) => {
+    const video = makeStream({
+      url: 'https://backup.video.test/video',
+      filename: 'Movie.2160p.mkv',
+      duration: 100_000,
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '2160p',
+      },
+    });
+    const primary = ptStream('https://origin-a.backup.test/audio', 'Movie.A.mkv');
+    const backup = ptStream('https://origin-b.backup.test/audio', 'Movie.B.mkv');
+    primary.parsedFile!.resolution = '1080p';
+    backup.parsedFile!.resolution = '720p';
+    mock.method(muxProbe, 'open', async (url: string) => probeFile(url));
+    mock.method(muxProbe, 'mediaInfo', async (_path, url) =>
+      url === video.url
+        ? record(true)
+        : record(false, [{ language: 'por' }], 150)
+    );
+
+    const pair = await selectMuxPairAsync([video, primary, backup], {
+      language: 'Portuguese',
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.audio, primary);
+    assert.ok(pair.backupAudios && pair.backupAudios.length >= 1);
+    assert.ok(pair.backupAudios!.length <= 2);
+    assert.equal(pair.backupAudios![0].url, backup.url);
+    assert.equal(pair.backupAudios![0].trackIndex, 0);
   });
 });

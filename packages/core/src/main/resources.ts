@@ -20,6 +20,8 @@ import { resolveServiceWrappedStreams } from './serviceWrapper.js';
 import { resolveRemuxDbMediaInfo } from '../remuxdb/wrap.js';
 import { resolveStoredMediaInfo } from '../media-info/lookup.js';
 import { injectStreamMergeStreams } from '../mux/inject.js';
+import { computeStreamMergeWaitBudgetMs } from '../mux/inject.js';
+import { muxRegistry } from '../mux/index.js';
 import { idsFromVideoId, onPreloadRedirect } from '../media-info/play.js';
 import { PLAYBACK_PATH_PREFIX, withPlayPath } from '../debrid/utils.js';
 import type { ContributionIds } from '../media-info/contribute.js';
@@ -142,6 +144,47 @@ async function pingStreamUrls(
       })
     )
   );
+}
+
+/**
+ * Confirm the mux pair for every Stream Merge HLS stream, retrying once on
+ * failure, then warm its keyframe index without spawning ffmpeg (Phase A's
+ * `?warm=1` returns 204). Returns the confirmed session ids.
+ */
+async function preloadMuxResolutions(
+  streams: ParsedStream[]
+): Promise<Set<string>> {
+  const confirmed = new Set<string>();
+  await Promise.all(
+    streams.map(async (stream) => {
+      if (!stream.url || !isStreamMerge(stream)) return;
+      const sessionId = stream.url.match(/\/mux\/([^/]+)\/index\.m3u8$/)?.[1];
+      if (!sessionId) return;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const session = await muxRegistry.resolve(sessionId);
+          if (session?.videoUrl && session.audioUrl) {
+            confirmed.add(sessionId);
+            const warmAbort = new AbortController();
+            const warmTimer = setTimeout(() => warmAbort.abort(), 15_000);
+            warmTimer.unref();
+            fetch(`${stream.url}?warm=1`, { signal: warmAbort.signal })
+              .then((response) => response.body?.cancel())
+              .catch(() => undefined)
+              .finally(() => clearTimeout(warmTimer));
+            return;
+          }
+        } catch {
+          // Retry once; the session may still be probing.
+        }
+      }
+      logger.debug(
+        { sessionId },
+        'Stream Merge preload found no confirmed pair'
+      );
+    })
+  );
+  return confirmed;
 }
 
 /**
@@ -276,7 +319,8 @@ export async function processStreams(
     duplicateStaggerMs: number;
     onlySameReleaseFailover: boolean;
   },
-  refreshStreams?: () => Promise<ParsedStream[]>
+  refreshStreams?: () => Promise<ParsedStream[]>,
+  streamMergeWaitBudgetMs?: number
 ): Promise<{
   streams: ParsedStream[];
   errors: AIOStreamsError[];
@@ -379,8 +423,10 @@ export async function processStreams(
     const streamMerge = ctx.userData.streamMerge;
     const preferredLanguages = ctx.userData.preferredLanguages ?? [];
     try {
+      // The Sorter decides the donor order; selection must not re-score it.
+      const preSorted = await ctx.sorter.sort(processedStreams, context);
       processedStreams = await injectStreamMergeStreams(
-        processedStreams,
+        preSorted,
         appConfig.bootstrap.baseUrl,
         streamMerge.language,
         streamMerge.language !== undefined
@@ -392,6 +438,8 @@ export async function processStreams(
         streamMerge.mode ?? 'server',
         {
           onlyMerged: streamMerge.onlyMerged === true,
+          waitBudgetMs: streamMergeWaitBudgetMs,
+          preserveVideoOrder: true,
           minResolution: streamMerge.minResolution,
           maxResolution: streamMerge.maxResolution,
           videoAddons: streamMerge.videoAddons,
@@ -834,6 +882,14 @@ export async function getStreams(
     }))
   );
 
+  const streamMergeWaitBudgetMs =
+    ctx.userData.streamMerge?.enabled === true &&
+    process.env.STREAM_MERGE_ENABLED === '1' &&
+    ctx.userData.streamMerge.mode === 'hls' &&
+    ctx.userData.preloadStreams?.enabled === true
+      ? computeStreamMergeWaitBudgetMs(Date.now() - fetchStart)
+      : undefined;
+
   const processResults = await processStreams(
     ctx,
     streams,
@@ -881,7 +937,8 @@ export async function getStreams(
             constants.DEFAULT_FAILOVER_ONLY_SAME_RELEASE,
         }
       : undefined,
-    refreshStreams
+    refreshStreams,
+    streamMergeWaitBudgetMs
   );
   let finalStreams = processResults.streams;
   const pipelineTimings = processResults.timings;
@@ -1011,6 +1068,19 @@ export async function getStreams(
             ids: idsFromVideoId(id),
           }).catch((error) => {
             logger.error('Error during stream preloading:', {
+              error: error instanceof Error ? error.message : String(error),
+              type,
+              id,
+            });
+          });
+        });
+      }
+
+      if (ctx.userData.streamMerge?.mode === 'hls') {
+        // Fire-and-forget: warm the keyframe index only, never block the list.
+        setImmediate(() => {
+          preloadMuxResolutions(finalStreams).catch((error) => {
+            logger.error('Error during Stream Merge preloading:', {
               error: error instanceof Error ? error.message : String(error),
               type,
               id,

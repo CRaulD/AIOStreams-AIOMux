@@ -32,6 +32,14 @@ const PROBE_TIMEOUT_MS = 8_000;
 const OPEN_TIMEOUT_MS = 60_000;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
+const VIDEO_PROBE_TIMEOUT_MS = 8_000;
+/** Grace for a better-ranked video candidate before a faster SDR sibling wins. */
+const VIDEO_PREFERENCE_GRACE_MS = 1_200;
+const DURATION_MATCH_TOLERANCE_S = 2;
+/** Wait for a duration-matching sibling before accepting a confirmed mismatch. */
+const AUDIO_DURATION_GRACE_MS = 1_200;
+const MAX_AUDIO_DURATION_DIFF_S = 90;
+const MAX_UNLABELLED_AUDIO_DURATION_DIFF_S = 15;
 
 export const DEFAULT_HLS_CACHE_MAX_BYTES = 5 * 1024 ** 3;
 
@@ -75,6 +83,7 @@ type MuxDiagnosticStatus =
   | 'audio_present_unlabelled'
   | 'no_matching_language'
   | 'no_audio_track'
+  | 'duration_mismatch'
   | 'confirmed'
   | 'assumed_unlabelled';
 
@@ -437,6 +446,68 @@ function hasTargetLanguage(
   ].some((language) => languageMatches(language, targetLanguage));
 }
 
+/** True when the winning video already carries any of the target languages. */
+export function videoHasTargetLanguage(
+  video: ParsedStream,
+  languages?: string[],
+  language?: string
+): boolean {
+  const preferred = preferredLanguagesOf(languages, language);
+  return preferred.some((target) => hasTargetLanguage(video, target));
+}
+
+/** Probed duration when known, else the release's own duration in seconds. */
+function streamDurationSeconds(stream: ParsedStream): number | undefined {
+  const probed = stream.url
+    ? probeMediaInfoCache.get(stream.url)?.duration
+    : undefined;
+  if (typeof probed === 'number' && Number.isFinite(probed) && probed > 0) {
+    return probed;
+  }
+  if (
+    typeof stream.duration === 'number' &&
+    Number.isFinite(stream.duration) &&
+    stream.duration > 0
+  ) {
+    return stream.duration / 1000;
+  }
+  return undefined;
+}
+
+/**
+ * Tier 0: matches video within tolerance; tier 1: unknown duration (neutral);
+ * tier 2: confirmed mismatch (demoted, ordered by smallest diff, never dropped).
+ */
+function durationCloseness(
+  candidateSec: number | undefined,
+  videoSec: number | undefined
+): { tier: number; diff: number } {
+  if (videoSec === undefined || candidateSec === undefined) {
+    return { tier: 1, diff: Infinity };
+  }
+  const diff = Math.abs(candidateSec - videoSec);
+  return diff <= DURATION_MATCH_TOLERANCE_S
+    ? { tier: 0, diff }
+    : { tier: 2, diff };
+}
+
+/**
+ * Returns the over-limit duration diff (in seconds) when both durations are
+ * known and exceed the cap, or `null` when allowed / unknown.
+ */
+function exceedsAudioDurationLimit(
+  audioSec: number | undefined,
+  videoSec: number | undefined,
+  assumedUnlabelled: boolean
+): number | null {
+  if (videoSec === undefined || audioSec === undefined) return null;
+  const limit = assumedUnlabelled
+    ? MAX_UNLABELLED_AUDIO_DURATION_DIFF_S
+    : MAX_AUDIO_DURATION_DIFF_S;
+  const diff = Math.abs(audioSec - videoSec);
+  return diff > limit ? diff : null;
+}
+
 function audioChannelsRank(stream: ParsedStream): number {
   const channels = stream.parsedFile?.audioChannels ?? [];
   const tracks = stream.parsedFile?.audioTracks ?? [];
@@ -695,26 +766,34 @@ function compareScores(a: number[], b: number[]): number {
 
 function rankMuxCandidates(
   streams: ParsedStream[],
-  filters?: StreamMergeBucketFilters
+  filters?: StreamMergeBucketFilters,
+  preserveVideoOrder = false
 ): ParsedStream[] {
-  return streams
-    .filter((stream) => stream.url || stream.torrent?.infoHash)
-    .sort((a, b) =>
-      compareScores(videoScore(a, filters), videoScore(b, filters))
-    );
+  const usable = streams.filter(
+    (stream) => stream.url || stream.torrent?.infoHash
+  );
+  // The Sorter already ordered these streams; re-scoring would let a lower
+  // quality jump ahead of the user's chosen criteria, so keep the input order.
+  if (preserveVideoOrder) return usable;
+  return usable.sort((a, b) =>
+    compareScores(videoScore(a, filters), videoScore(b, filters))
+  );
 }
 
 /** Presentation only: playback still requires the strict async selection. */
 export function bestMuxVideo(
   streams: ParsedStream[],
-  options: StreamMergePoolOptions = {}
+  options: StreamMergePoolOptions = {},
+  preserveVideoOrder = false
 ): ParsedStream | null {
   const pool = streams.filter((stream) =>
     isMergeVideoCandidate(stream, options)
   );
-  return rankMuxCandidates(pool, options.filters).find(
-    (stream) => !!stream.url
-  ) ?? null;
+  return (
+    rankMuxCandidates(pool, options.filters, preserveVideoOrder).find(
+      (stream) => !!stream.url
+    ) ?? null
+  );
 }
 
 const probeResolutionCache = new Map<string, number>();
@@ -837,7 +916,7 @@ async function probeRealResolution(
     });
     return track ? track.height || null : 0;
   }
-  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), VIDEO_PROBE_TIMEOUT_MS);
   const probeStarted = Date.now();
   let result: number | null = null;
   try {
@@ -976,7 +1055,11 @@ class MuxDiagnostics {
    * What an audio probe answered. `probe` is undefined when it threw; `how`
    * records whether it was answered from {@link probeAudioTrackCache}.
    */
-  audio(stream: ParsedStream, probe: AudioTrackProbe | undefined): void {
+  audio(
+    stream: ParsedStream,
+    probe: AudioTrackProbe | undefined,
+    statusOverride?: MuxDiagnosticStatus
+  ): void {
     const snapshot = stream.url ? probeSnapshots.get(stream.url) : undefined;
     const fromCache = snapshot?.cached === true;
     const list = snapshot?.audioTrackInfo ?? null;
@@ -984,7 +1067,8 @@ class MuxDiagnostics {
       list !== null &&
       list.every((track) => isUnlabelledLanguage(track.language));
     const status: MuxDiagnosticStatus =
-      probe === undefined
+      statusOverride ??
+      (probe === undefined
         ? (snapshot?.openFailed ?? snapshot?.probeFailed ?? 'probe_failed')
         : !probe.hasAudio
           ? 'no_audio_track'
@@ -994,7 +1078,7 @@ class MuxDiagnostics {
               : 'confirmed'
             : unlabelled
               ? 'audio_present_unlabelled'
-              : 'no_matching_language';
+              : 'no_matching_language');
     this.set(stream, 'audio', {
       urlType: urlType(stream.url),
       openMs: snapshot?.openMs ?? null,
@@ -1060,7 +1144,9 @@ async function selectVideoWithProbe(
   ranked: ParsedStream[],
   diag: MuxDiagnostics,
   signal?: AbortSignal,
-  opened?: Set<string>
+  opened?: Set<string>,
+  preferenceGraceMs = 0,
+  preserveOrder = false
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -1088,17 +1174,59 @@ async function selectVideoWithProbe(
     attempted += batch.length;
     batch.forEach((s) => diag.add(s, 'video', ranked.indexOf(s) + 1));
     const controller = new AbortController();
-    const onParentAbort = () => controller.abort(signal?.reason);
+    let winnerSettled = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearGrace = () => {
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
+    };
+    const onParentAbort = () => {
+      clearGrace();
+      controller.abort(signal?.reason);
+    };
     if (signal?.aborted) onParentAbort();
     else signal?.addEventListener('abort', onParentAbort, { once: true });
     const results: (
       | PromiseSettledResult<{ stream: ParsedStream; real: number | null }>
       | undefined
-    )[] = new Array(batch.length);
+    )[] = new Array(batch.length).fill(undefined);
     let resolveWinner: (index: number) => void;
     const firstWinner = new Promise<number>((resolve) => {
       resolveWinner = resolve;
     });
+    const lowestConfirmedIndex = (): number =>
+      results.findIndex(
+        (result) => result?.status === 'fulfilled' && Boolean(result.value.real)
+      );
+    const finish = (index: number) => {
+      if (winnerSettled) return;
+      winnerSettled = true;
+      clearGrace();
+      resolveWinner(index);
+    };
+    // A faster lower-ranked candidate waits briefly for a still-pending
+    // higher-ranked one, so a SDR server cannot beat the user's HDR/DV pick.
+    const checkWinner = () => {
+      if (winnerSettled) return;
+      const best = lowestConfirmedIndex();
+      if (best === -1) return;
+      const higherPending =
+        preferenceGraceMs > 0 &&
+        results.slice(0, best).some((result) => result === undefined);
+      if (!higherPending) {
+        finish(best);
+        return;
+      }
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          const idx = lowestConfirmedIndex();
+          if (idx !== -1) finish(idx);
+        }, preferenceGraceMs);
+        graceTimer.unref();
+      }
+    };
     const probes = batch.map((s, index) => {
       const probing = probeRealResolution(
         s,
@@ -1113,19 +1241,23 @@ async function selectVideoWithProbe(
       probing.then(
         (result) => {
           results[index] = { status: 'fulfilled', value: result };
-          if (result.real) resolveWinner(index);
+          checkWinner();
         },
         (reason) => {
           results[index] = { status: 'rejected', reason };
+          checkWinner();
         }
       );
       return probing;
     });
     const allSettled = Promise.allSettled(probes);
-    const winnerIndex = await Promise.race([
-      firstWinner,
-      allSettled.then(() => null),
-    ]);
+    const allSettledForRace = allSettled.then(() => {
+      // Rejected siblings can unblock a confirmed winner without a grace wait.
+      checkWinner();
+      return null;
+    });
+    const winnerIndex = await Promise.race([firstWinner, allSettledForRace]);
+    clearGrace();
     signal?.removeEventListener('abort', onParentAbort);
     throwIfSelectionAborted(signal, diag);
     if (winnerIndex !== null) {
@@ -1210,7 +1342,7 @@ async function selectVideoWithProbe(
         failures,
       };
     }
-    if (!reprioritized) {
+    if (!reprioritized && (!preserveOrder || attempted >= PROBE_CANDIDATES * 2)) {
       reprioritized = true;
       // Only 720/1080p triggers this stable partition of known <=1080p files.
       const shouldReprioritize = remaining.some((stream) => {
@@ -1238,6 +1370,8 @@ interface AudioTrackProbe {
   languages: string[];
   hasAudio: boolean;
   assumed: boolean;
+  /** Probed container duration in seconds, when ffprobe reported it. */
+  duration?: number;
   resolvedUrl?: string;
 }
 
@@ -1367,6 +1501,9 @@ function selectAudioTrack(
       languages,
       hasAudio: audios.length > 0,
       assumed,
+      ...(typeof info?.duration === 'number' && Number.isFinite(info.duration)
+        ? { duration: info.duration }
+        : {}),
     },
   };
 }
@@ -1637,11 +1774,20 @@ interface CandidateFailure {
  * tracks are actually confirmed: video needs a real probed resolution, audio
  * needs a probed track in one of the preferred languages.
  */
+export interface MuxAudioSource {
+  url: string;
+  headers?: Record<string, string>;
+  trackIndex: number | null;
+  filename?: string;
+}
+
 export interface MuxPair {
   video: ParsedStream;
   audio: ParsedStream;
   audioTrackIndex: number;
   audioLanguage: string;
+  /** Confirmed target-language donors for playback failover, distinct origins first. */
+  backupAudios?: MuxAudioSource[];
 }
 
 export interface StreamMergeOptions extends StreamMergePoolOptions {
@@ -1651,6 +1797,8 @@ export interface StreamMergeOptions extends StreamMergePoolOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   trustedAudioAddons?: string[];
+  /** Keep the caller's (Sorter) video order instead of re-scoring candidates. */
+  preserveVideoOrder?: boolean;
 }
 
 export async function selectMuxPairAsync(
@@ -1683,11 +1831,48 @@ export async function selectMuxPairAsync(
   }
 }
 
+/**
+ * Confirmed target-language donors for playback failover: distinct origins
+ * first, never the primary audio, capped at two.
+ */
+function collectBackupAudios(
+  primaryUrl: string,
+  entries: Array<{ audio: ParsedStream; probe: AudioTrackProbe }>
+): MuxAudioSource[] {
+  const primaryOrigin = probeOrigin(primaryUrl);
+  const seen = new Set<string>([primaryUrl]);
+  const diffOrigin: MuxAudioSource[] = [];
+  const sameOrigin: MuxAudioSource[] = [];
+  for (const entry of entries) {
+    if (!entry.audio.url || entry.probe.index === null) continue;
+    if (entry.probe.language === null) continue;
+    const effectiveUrl =
+      entry.probe.resolvedUrl && entry.probe.resolvedUrl !== entry.audio.url
+        ? entry.probe.resolvedUrl
+        : entry.audio.url;
+    if (seen.has(entry.audio.url) || seen.has(effectiveUrl)) continue;
+    seen.add(entry.audio.url);
+    seen.add(effectiveUrl);
+    const item: MuxAudioSource = {
+      url: effectiveUrl,
+      headers: entry.audio.requestHeaders ?? entry.audio.responseHeaders,
+      trackIndex: entry.probe.index,
+      filename: entry.audio.filename,
+    };
+    const origin = probeOrigin(entry.audio.url) ?? probeOrigin(effectiveUrl);
+    if (primaryOrigin && origin && origin === primaryOrigin) {
+      sameOrigin.push(item);
+    } else {
+      diffOrigin.push(item);
+    }
+  }
+  return [...diffOrigin, ...sameOrigin].slice(0, 2);
+}
+
 async function selectMuxPairWithProbe(
   streams: ParsedStream[],
   options: StreamMergeOptions
-): Promise<MuxPair | null> {
-  const preferred = preferredLanguagesOf(options.languages, options.language);
+): Promise<MuxPair | null> {  const preferred = preferredLanguagesOf(options.languages, options.language);
   const withUrl = streams.filter((s) => !!s.url);
   const ptStreams = withUrl.filter(isPortuguese);
   logger.debug(
@@ -1720,15 +1905,32 @@ async function selectMuxPairWithProbe(
     return null;
   }
 
-  const ranked = rankMuxCandidates(videoPool, options.filters);
+  const ranked = rankMuxCandidates(
+    videoPool,
+    options.filters,
+    options.preserveVideoOrder
+  );
   // One origin open per URL per selection; a later role reuses its probe cache.
   const opened = new Set<string>();
+  const videoGraceMs =
+    options.preserveVideoOrder &&
+    (options.timeoutMs === undefined ||
+      options.timeoutMs > VIDEO_PREFERENCE_GRACE_MS * 2)
+      ? VIDEO_PREFERENCE_GRACE_MS
+      : 0;
   const {
     video,
     resolvedUrl: videoResolvedUrl,
     attempted: videoCandidatesAttempted,
     failures: videoFailures,
-  } = await selectVideoWithProbe(ranked, diag, options.signal, opened);
+  } = await selectVideoWithProbe(
+    ranked,
+    diag,
+    options.signal,
+    opened,
+    videoGraceMs,
+    Boolean(options.preserveVideoOrder)
+  );
   if (!video) {
     diag.emit('no_video');
     logger.warn(
@@ -1752,6 +1954,7 @@ async function selectMuxPairWithProbe(
   // Video uses the global score; audio uses language relevance, then the
   // audio preferred tier, then that score.
   diag.video(video);
+  const videoDurationSec = streamDurationSeconds(video);
   const audioRanked = rankMuxCandidates(
     streams.filter(
       (s) => (s.url || s.torrent?.infoHash) && isMergeAudioCandidate(s, options)
@@ -1781,6 +1984,8 @@ async function selectMuxPairWithProbe(
   let audioCandidatesAttempted = 0;
   const audioFailures: CandidateFailure[] = [];
   const audioCircuit = new ProbeOriginCircuit('audio');
+  const confirmedAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe }> =
+    [];
   while (
     audioRemaining.length > 0 &&
     audioCandidatesAttempted < MAX_PROBE_CANDIDATES
@@ -1805,10 +2010,36 @@ async function selectMuxPairWithProbe(
     else
       options.signal?.addEventListener('abort', onParentAbort, { once: true });
     const results: (PromiseSettledResult<AudioTrackProbe> | undefined)[] = [];
-    let resolveWinner!: (index: number) => void;
-    const firstWinner = new Promise<number>((resolve) => {
-      resolveWinner = resolve;
+    const confirmed: number[] = [];
+    let settledWinner = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let resolveWinner!: (index: number | null) => void;
+    const winnerPromise = new Promise<number | null>((resolve) => {
+      resolveWinner = (index) => {
+        if (settledWinner) return;
+        settledWinner = true;
+        if (graceTimer) clearTimeout(graceTimer);
+        resolve(index);
+      };
     });
+    const pickBestConfirmed = (): number | null => {
+      if (confirmed.length === 0) return null;
+      return [...confirmed].sort((a, b) => {
+        const resA = results[a];
+        const resB = results[b];
+        const durA =
+          resA?.status === 'fulfilled'
+            ? (resA.value.duration ?? streamDurationSeconds(batch[a]))
+            : streamDurationSeconds(batch[a]);
+        const durB =
+          resB?.status === 'fulfilled'
+            ? (resB.value.duration ?? streamDurationSeconds(batch[b]))
+            : streamDurationSeconds(batch[b]);
+        const cA = durationCloseness(durA, videoDurationSec);
+        const cB = durationCloseness(durB, videoDurationSec);
+        return cA.tier - cB.tier || cA.diff - cB.diff || a - b;
+      })[0]!;
+    };
     const probes = batch.map((audio, index) => {
       const probing = probeAudioTrackIndex(
         audio,
@@ -1822,7 +2053,27 @@ async function selectMuxPairWithProbe(
         (value) => {
           results[index] = { status: 'fulfilled', value };
           if (value.hasAudio && (value.index !== null || value.assumed)) {
-            resolveWinner(index);
+            const audioDur = value.duration ?? streamDurationSeconds(audio);
+            if (
+              exceedsAudioDurationLimit(
+                audioDur,
+                videoDurationSec,
+                Boolean(value.assumed)
+              ) === null
+            ) {
+              confirmed.push(index);
+              const closeness = durationCloseness(audioDur, videoDurationSec);
+              if (closeness.tier <= 1) {
+                resolveWinner(index);
+              } else if (batch.length > 1 && !graceTimer && !settledWinner) {
+                // Confirmed mismatch: give a duration-matching sibling a
+                // short window instead of spending 90 s of playback on it.
+                graceTimer = setTimeout(() => {
+                  resolveWinner(pickBestConfirmed());
+                }, AUDIO_DURATION_GRACE_MS);
+                graceTimer.unref();
+              }
+            }
           }
         },
         (reason) => {
@@ -1832,19 +2083,28 @@ async function selectMuxPairWithProbe(
       return probing;
     });
     const allSettled = Promise.allSettled(probes);
-    const winner = await Promise.race([
-      firstWinner,
-      allSettled.then(() => null),
-    ]);
+    void allSettled.then(() => resolveWinner(pickBestConfirmed()));
+    const winner = await winnerPromise;
+    if (graceTimer) clearTimeout(graceTimer);
     options.signal?.removeEventListener('abort', onParentAbort);
     throwIfSelectionAborted(options.signal, diag);
     if (winner !== null) {
       for (const [index, result] of results.entries()) {
         if (index === winner || !result) continue;
-        diag.audio(
-          batch[index],
-          result.status === 'fulfilled' ? result.value : undefined
-        );
+        const probe = result.status === 'fulfilled' ? result.value : undefined;
+        const statusOverride =
+          probe &&
+          probe.hasAudio &&
+          probe.index !== null &&
+          probe.language !== null &&
+          exceedsAudioDurationLimit(
+            probe.duration ?? streamDurationSeconds(batch[index]),
+            videoDurationSec,
+            Boolean(probe.assumed)
+          ) !== null
+            ? 'duration_mismatch'
+            : undefined;
+        diag.audio(batch[index], probe, statusOverride);
       }
       controller.abort();
     }
@@ -1909,10 +2169,52 @@ async function selectMuxPairWithProbe(
         );
         continue;
       }
+      const audioDurationSec =
+        audioTrack.duration ?? streamDurationSeconds(audio);
+      const durationDiff = exceedsAudioDurationLimit(
+        audioDurationSec,
+        videoDurationSec,
+        Boolean(audioTrack.assumed)
+      );
+      if (durationDiff !== null) {
+        audioCircuit.record(audio, null);
+        audioFailures.push({
+          filename: audio.filename,
+          url: makeUrlLogSafe(audio.url!),
+          reason: 'duration_mismatch',
+        });
+        diag.audio(audio, audioTrack, 'duration_mismatch');
+        logger.warn(
+          {
+            filename: audio.filename,
+            url: makeUrlLogSafe(audio.url!),
+            videoDurationSec:
+              videoDurationSec !== undefined
+                ? Math.round(videoDurationSec * 100) / 100
+                : undefined,
+            audioDurationSec:
+              audioDurationSec !== undefined
+                ? Math.round(audioDurationSec * 100) / 100
+                : undefined,
+            durationDiffSec: Math.round(durationDiff * 100) / 100,
+            assumedUnlabelled: Boolean(audioTrack.assumed),
+            reason: 'duration_mismatch',
+          },
+          'selectMuxPairAsync: audio candidate rejected'
+        );
+        continue;
+      }
       audioCircuit.record(audio, null);
       diag.audio(audio, audioTrack);
       diag.selected(video, audio, audioTrack.index, audioTrack.language);
       diag.emit('pair');
+      for (const index of confirmed) {
+        const result = results[index];
+        if (result?.status === 'fulfilled') {
+          confirmedAudios.push({ audio: batch[index], probe: result.value });
+        }
+      }
+      const backupAudios = collectBackupAudios(audio.url!, confirmedAudios);
       logger.debug(
         {
           videoUrl: makeUrlLogSafe(video.url!),
@@ -1925,6 +2227,21 @@ async function selectMuxPairWithProbe(
           audioDiagnostic: audioTrack.assumed
             ? 'assumed_unlabelled'
             : 'confirmed',
+          ...(videoDurationSec !== undefined
+            ? { videoDurationSec: Math.round(videoDurationSec * 100) / 100 }
+            : {}),
+          ...(audioDurationSec !== undefined
+            ? { audioDurationSec: Math.round(audioDurationSec * 100) / 100 }
+            : {}),
+          ...(videoDurationSec !== undefined && audioDurationSec !== undefined
+            ? {
+                durationDiffSec:
+                  Math.round(
+                    Math.abs(videoDurationSec - audioDurationSec) * 100
+                  ) / 100,
+              }
+            : {}),
+          backupAudiosCount: backupAudios.length,
         },
         'selectMuxPairAsync: mux pair selected: video + audio track'
       );
@@ -1939,6 +2256,7 @@ async function selectMuxPairWithProbe(
             : audio,
         audioTrackIndex: audioTrack.index,
         audioLanguage: audioTrack.language,
+        ...(backupAudios.length > 0 ? { backupAudios } : {}),
       };
     }
   }
@@ -1982,6 +2300,8 @@ interface MuxSession {
   audioTrackIndex: number | null;
   videoHeaders?: Record<string, string>;
   audioHeaders?: Record<string, string>;
+  /** Confirmed failover audio donors produced by the selection. */
+  backupAudios?: MuxAudioSource[];
   createdAt: number;
   pending?: Promise<PendingMuxSelection>;
   factory?: () => Promise<MuxPair | null>;
@@ -2097,12 +2417,13 @@ export class MuxRegistry {
       return null;
     }
 
-    const { video, audio, audioTrackIndex } = result.selection;
+    const { video, audio, audioTrackIndex, backupAudios } = result.selection;
     session.videoUrl = video.url!;
     session.audioUrl = audio.url!;
     session.videoHeaders = video.requestHeaders ?? video.responseHeaders;
     session.audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
     session.audioTrackIndex = audioTrackIndex;
+    session.backupAudios = backupAudios;
     delete session.pending;
     delete session.factory;
     return session;
