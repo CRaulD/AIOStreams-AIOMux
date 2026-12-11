@@ -425,9 +425,227 @@ function namedResolution(stream: ParsedStream): number {
   );
 }
 
-function videoScore(stream: ParsedStream): number[] {
+/** One tri-state stream merge bucket, mirroring `UserData.streamMerge.filters`. */
+export interface StreamMergeFilterBucket {
+  required?: string[];
+  excluded?: string[];
+  preferred?: string[];
+}
+
+/** Merge-scoped buckets: video metadata, then audio metadata. */
+export interface StreamMergeBucketFilters {
+  qualities?: StreamMergeFilterBucket;
+  videoCodecs?: StreamMergeFilterBucket;
+  visualTags?: StreamMergeFilterBucket;
+  audioCodecs?: StreamMergeFilterBucket;
+  audioChannels?: StreamMergeFilterBucket;
+}
+
+/** Merge-scoped pool eligibility shared by injection and selection. */
+export interface StreamMergePoolOptions {
+  minResolution?: string;
+  maxResolution?: string;
+  videoAddons?: string[];
+  audioAddons?: string[];
+  streamTypes?: string[];
+  filters?: StreamMergeBucketFilters;
+}
+
+type StreamMergeBucketCategory =
+  | 'qualities'
+  | 'videoCodecs'
+  | 'visualTags'
+  | 'audioCodecs'
+  | 'audioChannels';
+
+const VIDEO_MERGE_BUCKETS = [
+  'qualities',
+  'videoCodecs',
+  'visualTags',
+] as const;
+const AUDIO_MERGE_BUCKETS = ['audioCodecs', 'audioChannels'] as const;
+
+function normalisedValues(values: string[] | undefined): Set<string> {
+  return new Set(
+    (values ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean)
+  );
+}
+
+function bucketFieldValues(
+  stream: ParsedStream,
+  category: StreamMergeBucketCategory
+): string[] | undefined {
+  const parsed = stream.parsedFile;
+  if (!parsed) return undefined;
+  switch (category) {
+    case 'qualities':
+      return parsed.quality ? [parsed.quality] : [];
+    case 'videoCodecs':
+      return parsed.encode ? [parsed.encode] : [];
+    case 'visualTags':
+      return parsed.visualTags ?? [];
+    case 'audioCodecs':
+      return parsed.audioTags ?? [];
+    case 'audioChannels':
+      return parsed.audioChannels ?? [];
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * `excluded` beats `required`; a required list fails open when the candidate
+ * carries no parsed metadata, and empty lists never restrict anything.
+ */
+function passesMergeBucket(
+  stream: ParsedStream,
+  category: StreamMergeBucketCategory,
+  bucket: StreamMergeFilterBucket | undefined
+): boolean {
+  if (!bucket) return true;
+  const values = bucketFieldValues(stream, category);
+  const excluded = normalisedValues(bucket.excluded);
+  if (
+    values !== undefined &&
+    values.some((value) => excluded.has(value.trim().toLowerCase()))
+  ) {
+    return false;
+  }
+  const required = normalisedValues(bucket.required);
+  if (required.size === 0) return true;
+  if (values === undefined) return true;
+  return values.some((value) => required.has(value.trim().toLowerCase()));
+}
+
+function passesMergeBuckets(
+  stream: ParsedStream,
+  filters: StreamMergeBucketFilters | undefined,
+  categories: readonly StreamMergeBucketCategory[]
+): boolean {
+  return categories.every((category) =>
+    passesMergeBucket(stream, category, filters?.[category])
+  );
+}
+
+/** Mirrors {@link isTrustedAudioAddon}: match any addon identifier, case-insensitively. */
+function matchesMergeAddonAllowList(
+  stream: ParsedStream,
+  addons: string[] | undefined
+): boolean {
+  const allowed = normalisedValues(addons);
+  if (allowed.size === 0) return true;
+  const identifiers = [
+    stream.addon?.instanceId,
+    stream.addon?.name,
+    stream.addon?.preset?.id,
+    stream.addon?.preset?.type,
+  ].filter(
+    (value): value is string => typeof value === 'string' && value.length > 0
+  );
+  // No identifier at all: the candidate cannot be proven ineligible.
+  if (identifiers.length === 0) return true;
+  return identifiers.some((value) => allowed.has(value.trim().toLowerCase()));
+}
+
+function matchesMergeStreamTypes(
+  stream: ParsedStream,
+  streamTypes: string[] | undefined
+): boolean {
+  const allowed = normalisedValues(streamTypes);
+  if (allowed.size === 0) return true;
+  return allowed.has(String(stream.type).trim().toLowerCase());
+}
+
+/** Pixels, as the ranking sees them; unknown or zero means unbounded (fail open). */
+function withinMergeResolutionBounds(
+  stream: ParsedStream,
+  minResolution: string | undefined,
+  maxResolution: string | undefined
+): boolean {
+  const value = namedResolution(stream);
+  if (value <= 0) return true;
+  const min = resolutionValue(minResolution);
+  const max = resolutionValue(maxResolution);
+  if (min > 0 && value < min) return false;
+  if (max > 0 && value > max) return false;
+  return true;
+}
+
+/** Eligibility of a stream as a video donor for the merge. */
+export function isMergeVideoCandidate(
+  stream: ParsedStream,
+  options: StreamMergePoolOptions = {}
+): boolean {
+  return (
+    matchesMergeStreamTypes(stream, options.streamTypes) &&
+    withinMergeResolutionBounds(
+      stream,
+      options.minResolution,
+      options.maxResolution
+    ) &&
+    matchesMergeAddonAllowList(stream, options.videoAddons) &&
+    passesMergeBuckets(stream, options.filters, VIDEO_MERGE_BUCKETS)
+  );
+}
+
+/** Eligibility of a stream as an audio donor for the merge. */
+export function isMergeAudioCandidate(
+  stream: ParsedStream,
+  options: StreamMergePoolOptions = {}
+): boolean {
+  return (
+    matchesMergeStreamTypes(stream, options.streamTypes) &&
+    matchesMergeAddonAllowList(stream, options.audioAddons) &&
+    passesMergeBuckets(stream, options.filters, AUDIO_MERGE_BUCKETS)
+  );
+}
+
+function hasPreferredMergeValue(
+  stream: ParsedStream,
+  categories: readonly StreamMergeBucketCategory[],
+  filters: StreamMergeBucketFilters | undefined
+): boolean {
+  if (!filters) return false;
+  return categories.some((category) => {
+    const preferred = normalisedValues(filters[category]?.preferred);
+    if (preferred.size === 0) return false;
+    return (bucketFieldValues(stream, category) ?? []).some((value) =>
+      preferred.has(value.trim().toLowerCase())
+    );
+  });
+}
+
+/**
+ * Descending score: resolution, then the `preferred` tier, then
+ * quality/encode/seeders. Empty preferred buckets keep every component
+ * constant, so the order is exactly the pre-redesign one.
+ */
+function videoScore(
+  stream: ParsedStream,
+  filters?: StreamMergeBucketFilters
+): number[] {
   return [
     namedResolution(stream),
+    hasPreferredMergeValue(stream, VIDEO_MERGE_BUCKETS, filters) ? 1 : 0,
+    -rankOf(stream.parsedFile?.quality, QUALITY_ORDER),
+    -rankOf(stream.parsedFile?.encode, ENCODE_ORDER),
+    stream.torrent?.seeders ?? 0,
+  ];
+}
+
+/**
+ * Audio ranking: the language/trusted tier first, then resolution, the
+ * `preferred` tier (audio codecs/channels), quality, encode and seeders.
+ */
+function audioScore(
+  stream: ParsedStream,
+  priority: number,
+  filters?: StreamMergeBucketFilters
+): number[] {
+  return [
+    priority,
+    namedResolution(stream),
+    hasPreferredMergeValue(stream, AUDIO_MERGE_BUCKETS, filters) ? 1 : 0,
     -rankOf(stream.parsedFile?.quality, QUALITY_ORDER),
     -rankOf(stream.parsedFile?.encode, ENCODE_ORDER),
     stream.torrent?.seeders ?? 0,
@@ -442,15 +660,28 @@ function compareScores(a: number[], b: number[]): number {
   return 0;
 }
 
-function rankMuxCandidates(streams: ParsedStream[]): ParsedStream[] {
+function rankMuxCandidates(
+  streams: ParsedStream[],
+  filters?: StreamMergeBucketFilters
+): ParsedStream[] {
   return streams
     .filter((stream) => stream.url || stream.torrent?.infoHash)
-    .sort((a, b) => compareScores(videoScore(a), videoScore(b)));
+    .sort((a, b) =>
+      compareScores(videoScore(a, filters), videoScore(b, filters))
+    );
 }
 
 /** Presentation only: playback still requires the strict async selection. */
-export function bestMuxVideo(streams: ParsedStream[]): ParsedStream | null {
-  return rankMuxCandidates(streams).find((stream) => !!stream.url) ?? null;
+export function bestMuxVideo(
+  streams: ParsedStream[],
+  options: StreamMergePoolOptions = {}
+): ParsedStream | null {
+  const pool = streams.filter((stream) =>
+    isMergeVideoCandidate(stream, options)
+  );
+  return rankMuxCandidates(pool, options.filters).find(
+    (stream) => !!stream.url
+  ) ?? null;
 }
 
 const probeResolutionCache = new Map<string, number>();
@@ -1350,7 +1581,7 @@ export interface MuxPair {
   audioLanguage: string;
 }
 
-export interface StreamMergeOptions {
+export interface StreamMergeOptions extends StreamMergePoolOptions {
   languages?: string[];
   language?: string;
   requireLanguageTrack?: boolean;
@@ -1407,7 +1638,9 @@ async function selectMuxPairWithProbe(
 
   const diag = new MuxDiagnostics();
   throwIfSelectionAborted(options.signal, diag);
-  const videoPool = streams.filter((s) => s.url || s.torrent?.infoHash);
+  const videoPool = streams.filter(
+    (s) => (s.url || s.torrent?.infoHash) && isMergeVideoCandidate(s, options)
+  );
   if (withUrl.length === 0) {
     logger.warn(
       {
@@ -1424,7 +1657,7 @@ async function selectMuxPairWithProbe(
     return null;
   }
 
-  const ranked = rankMuxCandidates(videoPool);
+  const ranked = rankMuxCandidates(videoPool, options.filters);
   const {
     video,
     resolvedUrl: videoResolvedUrl,
@@ -1451,10 +1684,16 @@ async function selectMuxPairWithProbe(
     return null;
   }
 
-  // Video uses the global score; audio uses language relevance, then that score.
-  // The stable sort preserves the ranked order within each audio priority.
+  // Video uses the global score; audio uses language relevance, then the
+  // audio preferred tier, then that score.
   diag.video(video);
-  const audioPool = ranked
+  const audioRanked = rankMuxCandidates(
+    streams.filter(
+      (s) => (s.url || s.torrent?.infoHash) && isMergeAudioCandidate(s, options)
+    ),
+    options.filters
+  );
+  const audioPool = audioRanked
     .filter((s) => s !== video && !!s.url)
     .map((stream) => ({
       stream,
@@ -1466,7 +1705,11 @@ async function selectMuxPairWithProbe(
           ? 1
           : 0,
     }))
-    .sort((a, b) => b.priority - a.priority)
+    .map(({ stream, priority }) => ({
+      stream,
+      score: audioScore(stream, priority, options.filters),
+    }))
+    .sort((a, b) => compareScores(a.score, b.score))
     .map(({ stream }) => stream);
   let audioRemaining = audioPool;
   let audioCandidatesAttempted = 0;
@@ -1489,7 +1732,7 @@ async function selectMuxPairWithProbe(
     if (batch.length === 0) break;
     audioCandidatesAttempted += batch.length;
     for (const audio of batch)
-      diag.add(audio, 'audio', ranked.indexOf(audio) + 1);
+      diag.add(audio, 'audio', audioRanked.indexOf(audio) + 1);
     const controller = new AbortController();
     const onParentAbort = () => controller.abort(options.signal?.reason);
     if (options.signal?.aborted) onParentAbort();

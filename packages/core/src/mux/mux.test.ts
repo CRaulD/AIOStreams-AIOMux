@@ -20,6 +20,7 @@ import {
   type MuxPair,
   muxRegistry,
   muxProbe,
+  bestMuxVideo,
 } from './index.js';
 import { buildClientMergeStream } from './inject.js';
 import { httpReader, httpSequentialReader } from '../media-info/readers.js';
@@ -36,6 +37,7 @@ function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
     type: 'http',
     url: 'https://example.com/file.mkv',
     addon: {
+      instanceId: 'test',
       preset: { id: 'test', type: 'test', options: {} },
       manifestUrl: 'https://example.com/manifest.json',
       enabled: true,
@@ -125,6 +127,143 @@ describe('buildClientMergeStream', () => {
     );
     assert.equal(unpinned.filename, 'Stream Merge Portuguese');
     assert.equal(unpinned.addon.pinPosition, undefined);
+  });
+});
+
+describe('stream merge preferred ranking', () => {
+  const videoMetadata = {
+    audioChannels: [],
+    visualTags: [],
+    audioTags: [],
+    languages: ['English'],
+    resolution: '1080p',
+  };
+
+  it('keeps the plain order with empty preferred buckets and boosts preferred video metadata', () => {
+    const bluray = makeStream({
+      id: 'bluray',
+      filename: 'Movie.1080p.BluRay.mkv',
+      parsedFile: { ...videoMetadata, quality: 'BluRay', encode: 'H.264' },
+    });
+    const web = makeStream({
+      id: 'web',
+      filename: 'Movie.1080p.WEB-DL.mkv',
+      parsedFile: { ...videoMetadata, quality: 'WEB-DL', encode: 'HEVC' },
+    });
+
+    assert.equal(
+      bestMuxVideo([web, bluray])?.id,
+      'bluray',
+      'quality order is unchanged'
+    );
+    assert.equal(
+      bestMuxVideo([web, bluray], {
+        filters: {
+          qualities: { preferred: [] },
+          videoCodecs: { preferred: [] },
+        },
+      })?.id,
+      'bluray',
+      'empty preferred buckets leave the order untouched'
+    );
+    assert.equal(
+      bestMuxVideo([web, bluray], {
+        filters: { qualities: { preferred: ['WEB-DL'] } },
+      })?.id,
+      'web',
+      'a preferred quality outranks a better quality tier'
+    );
+    assert.equal(
+      bestMuxVideo([web, bluray], {
+        filters: { videoCodecs: { preferred: ['HEVC'] } },
+      })?.id,
+      'web',
+      'a preferred codec outranks a better quality tier'
+    );
+
+    const preferred720 = makeStream({
+      id: 'preferred-720',
+      filename: 'Movie.720p.BluRay.mkv',
+      parsedFile: {
+        ...videoMetadata,
+        resolution: '720p',
+        quality: 'BluRay',
+        encode: 'H.264',
+      },
+    });
+    assert.equal(
+      bestMuxVideo([web, preferred720], {
+        filters: { qualities: { preferred: ['BluRay'] } },
+      })?.id,
+      'web',
+      'resolution still outranks the preferred tier'
+    );
+  });
+
+  it('boosts preferred audio channels after the language and trusted tiers', async (t) => {
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size: 17 * 1024 * 1024,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.includes('/video')
+        ? {
+            chapters: false,
+            tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+          }
+        : {
+            chapters: false,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+              },
+            ],
+          }
+    );
+
+    const base = 'https://preferred-audio.test';
+    const video = makeStream({
+      url: `${base}/video.mkv`,
+      filename: 'Movie.2160p.mkv',
+      parsedFile: {
+        ...videoMetadata,
+        resolution: '2160p',
+        quality: 'BluRay',
+      },
+    });
+    const donor = (name: string, channels: string, seeders: number) =>
+      makeStream({
+        url: `${base}/${name}.mkv`,
+        filename: `Movie.${name}.mkv`,
+        parsedFile: {
+          audioChannels: [channels],
+          visualTags: [],
+          audioTags: [],
+          languages: ['Portuguese'],
+          audioTracks: [{ lang: 'por', channels }],
+        },
+        torrent: { seeders },
+      });
+    const fiveOne = donor('5-1', '5.1', 1);
+    const sevenOne = donor('7-1', '7.1', 9);
+
+    const plain = await selectMuxPairAsync([video, fiveOne, sevenOne]);
+    assert.ok(plain);
+    assert.equal(plain.audio, sevenOne, 'seeders decide with no preference');
+
+    const preferred = await selectMuxPairAsync([video, fiveOne, sevenOne], {
+      filters: { audioChannels: { preferred: ['5.1'] } },
+    });
+    assert.ok(preferred);
+    assert.equal(preferred.audio, fiveOne);
   });
 });
 

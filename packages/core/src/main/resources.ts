@@ -376,20 +376,29 @@ export async function processStreams(
     ctx.userData.streamMerge?.enabled === true &&
     process.env.STREAM_MERGE_ENABLED === '1'
   ) {
-    const explicitLanguage = ctx.userData.streamMerge.language;
+    const streamMerge = ctx.userData.streamMerge;
     const preferredLanguages = ctx.userData.preferredLanguages ?? [];
     try {
       processedStreams = await injectStreamMergeStreams(
         processedStreams,
         appConfig.bootstrap.baseUrl,
-        explicitLanguage,
-        explicitLanguage !== undefined
+        streamMerge.language,
+        streamMerge.language !== undefined
           ? undefined
           : [...new Set([...preferredLanguages, 'Portuguese' as const])],
-        ctx.userData.streamMerge.pinToTop === true,
-        ctx.userData.streamMerge.trustedAudioAddons,
+        streamMerge.pinToTop === true,
+        streamMerge.trustedAudioAddons,
         refreshStreams,
-        ctx.userData.streamMerge.mode ?? 'server'
+        streamMerge.mode ?? 'server',
+        {
+          onlyMerged: streamMerge.onlyMerged === true,
+          minResolution: streamMerge.minResolution,
+          maxResolution: streamMerge.maxResolution,
+          videoAddons: streamMerge.videoAddons,
+          audioAddons: streamMerge.audioAddons,
+          streamTypes: streamMerge.streamTypes,
+          filters: streamMerge.filters,
+        }
       );
     } catch (error) {
       logger.error(

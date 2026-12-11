@@ -54,6 +54,22 @@ function resolveMerge(stream: ParsedStream) {
   return muxRegistry.resolve(stream.id.replace('stream-merge-', ''));
 }
 
+function findMerge(streams: ParsedStream[]): ParsedStream | undefined {
+  return streams.find((stream) => stream.indexer === 'streammerge');
+}
+
+function parsedFile(
+  overrides: Partial<NonNullable<ParsedStream['parsedFile']>> = {}
+): NonNullable<ParsedStream['parsedFile']> {
+  return {
+    audioChannels: [],
+    visualTags: [],
+    audioTags: [],
+    languages: ['English'],
+    ...overrides,
+  };
+}
+
 function hasBinary(name: string): boolean {
   try {
     execFileSync('which', [name], { stdio: 'ignore' });
@@ -727,5 +743,340 @@ describe('Stream Merge pipeline', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('keeps the pending list and pair identical with neutral merge defaults', async (t) => {
+    setServerGate(t, true);
+    const base = 'https://neutral-defaults.test';
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size: 1_048_576,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.endsWith('/video.mkv')
+        ? {
+            chapters: false,
+            tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+          }
+        : {
+            chapters: false,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+              },
+            ],
+          }
+    );
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio.mkv`;
+
+    const bare = await runPipeline([video, audio], { enabled: true });
+    const explicit = await runPipeline([video, audio], {
+      enabled: true,
+      onlyMerged: false,
+      minResolution: undefined,
+      maxResolution: undefined,
+      videoAddons: [],
+      audioAddons: [],
+      streamTypes: [],
+      filters: {
+        qualities: { required: [], excluded: [], preferred: [] },
+        videoCodecs: { required: [], excluded: [], preferred: [] },
+        visualTags: { required: [], excluded: [], preferred: [] },
+        audioCodecs: { required: [], excluded: [], preferred: [] },
+        audioChannels: { required: [], excluded: [], preferred: [] },
+      },
+    });
+
+    const bareMerge = findMerge(bare.sortedStreams);
+    const explicitMerge = findMerge(explicit.sortedStreams);
+    assert.ok(bareMerge);
+    assert.ok(explicitMerge);
+    const shape = (list: ParsedStream[], merge: ParsedStream) =>
+      list.map((stream) => (stream === merge ? 'merge' : stream.id));
+    assert.deepEqual(
+      shape(explicit.sortedStreams, explicitMerge),
+      shape(bare.sortedStreams, bareMerge)
+    );
+    assert.equal(explicitMerge.filename, bareMerge.filename);
+
+    const [barePair, explicitPair] = await Promise.all([
+      resolveMerge(bareMerge),
+      resolveMerge(explicitMerge),
+    ]);
+    assert.ok(barePair);
+    assert.ok(explicitPair);
+    assert.equal(explicitPair.videoUrl, barePair.videoUrl);
+    assert.equal(explicitPair.audioUrl, barePair.audioUrl);
+  });
+
+  it('exposes only the injected merge when onlyMerged is on', async (t) => {
+    setServerGate(t, true);
+    const streams = [makeStream(), port1Audio('Portuguese', 'por')];
+    const { sortedStreams } = await runPipeline(streams, {
+      enabled: true,
+      onlyMerged: true,
+    });
+    assert.equal(sortedStreams.length, 1);
+    assert.equal(sortedStreams[0].indexer, 'streammerge');
+    assert.match(sortedStreams[0].id, /^stream-merge-/);
+  });
+
+  it('filters candidates by streamTypes', async (t) => {
+    setServerGate(t, true);
+    const httpVideo = makeStream({
+      url: 'https://stream-types.test/http.mkv',
+      filename: 'HTTP.2160p.mkv',
+      type: 'http',
+      parsedFile: parsedFile({ resolution: '2160p' }),
+    });
+    const usenet = makeStream({
+      url: 'https://stream-types.test/usenet.mkv',
+      filename: 'Usenet.1080p.mkv',
+      type: 'usenet',
+      parsedFile: parsedFile({ resolution: '1080p' }),
+    });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://stream-types.test/audio.mkv';
+
+    const usenetOnly = await runPipeline([httpVideo, usenet, audio], {
+      enabled: true,
+      streamTypes: ['usenet'],
+    });
+    assert.equal(
+      findMerge(usenetOnly.sortedStreams)?.filename,
+      usenet.filename
+    );
+
+    const httpOnly = await runPipeline([httpVideo, usenet, audio], {
+      enabled: true,
+      streamTypes: ['http'],
+    });
+    assert.equal(findMerge(httpOnly.sortedStreams)?.filename, httpVideo.filename);
+  });
+
+  it('applies resolution bounds and fails open on unknown resolution', async (t) => {
+    setServerGate(t, true);
+    const uhd = makeStream({
+      url: 'https://bounds.test/uhd.mkv',
+      filename: 'Movie.2160p.mkv',
+      parsedFile: parsedFile({ resolution: '2160p' }),
+    });
+    const hd = makeStream({
+      url: 'https://bounds.test/hd.mkv',
+      filename: 'Movie.1080p.mkv',
+      parsedFile: parsedFile({ resolution: '1080p' }),
+    });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://bounds.test/audio.mkv';
+
+    const min = await runPipeline([uhd, hd, audio], {
+      enabled: true,
+      minResolution: '2160p',
+    });
+    assert.equal(findMerge(min.sortedStreams)?.filename, uhd.filename);
+
+    const max = await runPipeline([uhd, hd, audio], {
+      enabled: true,
+      maxResolution: '1080p',
+    });
+    assert.equal(findMerge(max.sortedStreams)?.filename, hd.filename);
+
+    const unknown = makeStream({
+      url: 'https://bounds.test/unknown.mkv',
+      filename: 'Movie.mkv',
+      parsedFile: parsedFile(),
+    });
+    const failOpen = await runPipeline([unknown, audio], {
+      enabled: true,
+      minResolution: '2160p',
+      maxResolution: '2160p',
+    });
+    assert.equal(findMerge(failOpen.sortedStreams)?.filename, unknown.filename);
+  });
+
+  it('filters the video pool by addon allow-list and keeps unidentified candidates', async (t) => {
+    setServerGate(t, true);
+    const video = makeStream({ url: 'https://addons.test/video.mkv' });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://addons.test/audio.mkv';
+
+    const blocked = await runPipeline([video, audio], {
+      enabled: true,
+      videoAddons: ['other'],
+    });
+    assert.equal(findMerge(blocked.sortedStreams), undefined);
+
+    const allowed = await runPipeline([video, audio], {
+      enabled: true,
+      videoAddons: ['video'],
+    });
+    assert.ok(findMerge(allowed.sortedStreams));
+
+    const hashed = makeStream({
+      url: 'https://addons.test/hashed.mkv',
+      addon: {
+        ...video.addon,
+        instanceId: 'hashed',
+        name: 'Hashed',
+        preset: { id: 'video', type: 'test', options: {} },
+      },
+    });
+    const byPreset = await runPipeline([hashed, audio], {
+      enabled: true,
+      videoAddons: ['video'],
+    });
+    assert.ok(findMerge(byPreset.sortedStreams));
+
+    const anonymous = makeStream({
+      url: 'https://addons.test/anonymous.mkv',
+      addon: {
+        manifestUrl: 'https://example.com/anonymous/manifest.json',
+        enabled: true,
+        name: '',
+        timeout: 60,
+        preset: { id: '', type: '', options: {} },
+      },
+    });
+    const failOpen = await runPipeline([anonymous, audio], {
+      enabled: true,
+      videoAddons: ['video'],
+    });
+    assert.equal(findMerge(failOpen.sortedStreams)?.filename, anonymous.filename);
+  });
+
+  it('filters the audio pool by audioAddons and audio buckets', async (t) => {
+    setServerGate(t, true);
+    const base = 'https://audio-addons.test';
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size: 1_048_576,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.endsWith('/video.mkv')
+        ? {
+            chapters: false,
+            tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+          }
+        : {
+            chapters: false,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+              },
+            ],
+          }
+    );
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio.mkv`;
+
+    const blocked = await runPipeline([video, audio], {
+      enabled: true,
+      audioAddons: ['other'],
+    });
+    const blockedMerge = findMerge(blocked.sortedStreams);
+    assert.ok(blockedMerge);
+    assert.equal(await resolveMerge(blockedMerge), null);
+
+    const allowed = await runPipeline([video, audio], {
+      enabled: true,
+      audioAddons: ['audio'],
+    });
+    const allowedMerge = findMerge(allowed.sortedStreams);
+    assert.ok(allowedMerge);
+    const pair = await resolveMerge(allowedMerge);
+    assert.ok(pair);
+    assert.equal(pair.audioUrl, audio.url);
+
+    const channels = await runPipeline([video, audio], {
+      enabled: true,
+      filters: { audioChannels: { required: ['6.1'] } },
+    });
+    const channelsMerge = findMerge(channels.sortedStreams);
+    assert.ok(channelsMerge);
+    assert.equal(await resolveMerge(channelsMerge), null);
+  });
+
+  it('applies required and excluded filter buckets and fails open without parsedFile', async (t) => {
+    setServerGate(t, true);
+    const bluray = makeStream({
+      url: 'https://buckets.test/bluray.mkv',
+      filename: 'BluRay.1080p.mkv',
+      parsedFile: parsedFile({ resolution: '1080p', quality: 'BluRay' }),
+    });
+    const web = makeStream({
+      url: 'https://buckets.test/web.mkv',
+      filename: 'WEB.1080p.mkv',
+      parsedFile: parsedFile({ resolution: '1080p', quality: 'WEB-DL' }),
+    });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://buckets.test/audio.mkv';
+
+    const required = await runPipeline([bluray, web, audio], {
+      enabled: true,
+      filters: { qualities: { required: ['BluRay'] } },
+    });
+    assert.equal(findMerge(required.sortedStreams)?.filename, bluray.filename);
+
+    const excluded = await runPipeline([bluray, web, audio], {
+      enabled: true,
+      filters: { qualities: { excluded: ['BluRay'] } },
+    });
+    assert.equal(findMerge(excluded.sortedStreams)?.filename, web.filename);
+
+    const none = await runPipeline([web, audio], {
+      enabled: true,
+      filters: { qualities: { required: ['BluRay'] } },
+    });
+    assert.equal(findMerge(none.sortedStreams), undefined);
+
+    const noMetadata = makeStream({
+      url: 'https://buckets.test/no-metadata.mkv',
+      filename: 'NoMetadata.mkv',
+      parsedFile: undefined,
+    });
+    const failOpen = await runPipeline([noMetadata, audio], {
+      enabled: true,
+      filters: { qualities: { required: ['BluRay'], excluded: ['BluRay'] } },
+    });
+    assert.equal(
+      findMerge(failOpen.sortedStreams)?.filename,
+      noMetadata.filename
+    );
+  });
+
+  it('keeps candidates when only a preferred bucket is set', async (t) => {
+    setServerGate(t, true);
+    const web = makeStream({
+      url: 'https://preferred-keep.test/web.mkv',
+      filename: 'Movie.1080p.WEB-DL.mkv',
+      parsedFile: parsedFile({ resolution: '1080p', quality: 'WEB-DL' }),
+    });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://preferred-keep.test/audio.mkv';
+
+    const { sortedStreams } = await runPipeline([web, audio], {
+      enabled: true,
+      filters: { qualities: { preferred: ['BluRay'] } },
+    });
+    assert.equal(findMerge(sortedStreams)?.filename, web.filename);
   });
 });

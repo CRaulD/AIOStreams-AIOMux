@@ -5,6 +5,7 @@ import {
   muxRegistry,
   selectMuxPairAsync,
   type MuxPair,
+  type StreamMergePoolOptions,
 } from './index.js';
 
 const logger = createLogger('mux');
@@ -152,6 +153,12 @@ export function buildClientMergeStream(
   };
 }
 
+/** Merge-scoped options on top of the positional arguments kept for callers. */
+export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
+  /** Expose only the injected merge stream, not the donor candidates. */
+  onlyMerged?: boolean;
+}
+
 export async function injectStreamMergeStreams(
   streams: ParsedStream[],
   baseUrl: string,
@@ -160,33 +167,41 @@ export async function injectStreamMergeStreams(
   pinToTop = false,
   trustedAudioAddons?: string[],
   refreshStreams?: () => Promise<ParsedStream[]>,
-  mode: 'server' | 'client' | 'hls' = 'server'
+  mode: 'server' | 'client' | 'hls' = 'server',
+  options: StreamMergeInjectionOptions = {}
 ): Promise<ParsedStream[]> {
   const preferred = language
     ? [language]
     : languages?.filter(Boolean) ?? [];
-  const candidates = streams.filter(
-    (stream) =>
-      !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
-      !['streammerge', 'streammux'].includes(stream.indexer ?? '')
-  );
-  const video = bestMuxVideo(candidates);
+  const isDonor = (stream: ParsedStream): boolean =>
+    !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
+    !['streammerge', 'streammux'].includes(stream.indexer ?? '');
+  const poolOptions: StreamMergePoolOptions = {
+    minResolution: options.minResolution,
+    maxResolution: options.maxResolution,
+    videoAddons: options.videoAddons,
+    audioAddons: options.audioAddons,
+    streamTypes: options.streamTypes,
+    filters: options.filters,
+  };
+  const selectionOptions = {
+    language,
+    languages: preferred.length > 0 ? preferred : undefined,
+    trustedAudioAddons,
+    ...poolOptions,
+  };
+  const candidates = streams.filter(isDonor);
+  const video = bestMuxVideo(candidates, poolOptions);
   if (!video) return streams;
   const label = language ?? preferred[0] ?? 'Portuguese';
 
   if (mode === 'client') {
     try {
       const refreshed = refreshStreams ? await refreshStreams() : streams;
-      const candidates = refreshed.filter(
-        (stream) =>
-          !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
-          !['streammerge', 'streammux'].includes(stream.indexer ?? '')
-      );
-      const pair = await selectMuxPairAsync(candidates, {
-        language,
-        languages: preferred.length > 0 ? preferred : undefined,
+      const refreshedCandidates = refreshed.filter(isDonor);
+      const pair = await selectMuxPairAsync(refreshedCandidates, {
+        ...selectionOptions,
         timeoutMs: 15_000,
-        trustedAudioAddons,
       });
       if (!pair) {
         logger.warn(
@@ -203,7 +218,8 @@ export async function injectStreamMergeStreams(
         },
         'injecting client Stream Merge stream'
       );
-      return [...streams, buildClientMergeStream(pair, label, pinToTop)];
+      const mergeStream = buildClientMergeStream(pair, label, pinToTop);
+      return options.onlyMerged ? [mergeStream] : [...streams, mergeStream];
     } catch (error) {
       logger.warn(
         {
@@ -218,16 +234,10 @@ export async function injectStreamMergeStreams(
 
   const sessionId = muxRegistry.createPending(async () => {
     const refreshed = refreshStreams ? await refreshStreams() : streams;
-    const candidates = refreshed.filter(
-      (stream) =>
-        !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
-        !['streammerge', 'streammux'].includes(stream.indexer ?? '')
-    );
-    return selectMuxPairAsync(candidates, {
-      language,
-      languages: preferred.length > 0 ? preferred : undefined,
+    const refreshedCandidates = refreshed.filter(isDonor);
+    return selectMuxPairAsync(refreshedCandidates, {
+      ...selectionOptions,
       timeoutMs: STREAM_MERGE_SELECTION_TIMEOUT_MS,
-      trustedAudioAddons,
     });
   }, mode === 'hls');
 
@@ -295,5 +305,5 @@ export async function injectStreamMergeStreams(
     bitrate: video.bitrate,
   };
 
-  return [...streams, mergeStream];
+  return options.onlyMerged ? [mergeStream] : [...streams, mergeStream];
 }
