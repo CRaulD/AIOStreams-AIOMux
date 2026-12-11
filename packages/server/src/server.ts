@@ -9,6 +9,7 @@ import {
   stopMetricsHistory,
 } from './utils/system-metrics.js';
 import { attachPartyRelay, closePartyRelay } from './party/relay.js';
+import { closeAllHlsSessions } from './routes/mux.js';
 import { startNfsShare, stopNfsShare } from './nfs.js';
 import { startFuseMount, stopFuseMount } from './fuse.js';
 
@@ -492,6 +493,8 @@ async function shutdown() {
   RegexAccess.cleanup();
   SelAccess.cleanup();
   await closeDb();
+  // Close live HLS follow-seek sessions so their ffmpeg/cache children die.
+  await closeAllHlsSessions().catch(() => undefined);
 }
 
 process.on('unhandledRejection', (reason) => {
