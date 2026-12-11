@@ -292,7 +292,7 @@ app.get('/logo.png', staticRateLimiter, (req, res, next) => {
   );
   if (filePath.startsWith(frontendRoot) && fs.existsSync(filePath)) {
     res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.sendFile(filePath);
+    res.sendFile(filePath, { dotfiles: 'allow' });
     return;
   }
   next();
@@ -381,7 +381,7 @@ app.get('*splat', staticRateLimiter, (req, res, next) => {
     res
       .status(status)
       .setHeader('Cache-Control', 'no-cache')
-      .sendFile(indexPath);
+      .sendFile(indexPath, { dotfiles: 'allow' });
     return;
   }
   next();
