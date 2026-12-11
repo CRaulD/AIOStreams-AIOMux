@@ -6,6 +6,8 @@ export interface Row {
   id: string;
   label: string;
   icon?: IconType;
+  /** Optional right-aligned value preview for drill-in rows. */
+  summary?: string;
   onOpen: () => void;
 }
 
@@ -29,6 +31,11 @@ export function RowList({ title, rows }: { title?: string; rows: Row[] }) {
               <span className="min-w-0 flex-1 truncate text-sm text-white">
                 {row.label}
               </span>
+              {row.summary && (
+                <span className="hidden max-w-[50%] shrink-0 truncate text-right text-xs text-[--muted] sm:inline">
+                  {row.summary}
+                </span>
+              )}
               <LuChevronRight className="h-4 w-4 shrink-0 text-[--muted]" />
             </button>
           </li>
