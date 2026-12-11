@@ -483,7 +483,8 @@ function buildPlaylist(segments: readonly Mp4Segment[], target: number): string 
     '#EXT-X-INDEPENDENT-SEGMENTS',
   ];
   for (const segment of segments) {
-    lines.push(`#EXTINF:${(segment.end - segment.start).toFixed(6)},`, `segment${segment.index}.ts`);
+    // Must match the server route: /mux/:sessionId/segment/:n.ts
+    lines.push(`#EXTINF:${(segment.end - segment.start).toFixed(6)},`, `segment/${segment.index}.ts`);
   }
   lines.push('#EXT-X-ENDLIST');
   return lines.join('\n') + '\n';

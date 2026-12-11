@@ -1,0 +1,280 @@
+import { after, before, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import express from 'express';
+
+process.env.NODE_ENV ??= 'test';
+process.env.SECRET_KEY ??= '0'.repeat(64);
+process.env.BASE_URL = 'http://localhost:3000';
+process.env.LOG_LEVEL ??= 'error';
+// Only the stateless playlist uses the hold; keep the worst case short here.
+process.env.HLS_HOLD_MAX_MS = '2000';
+
+let root: string;
+let cacheDir: string;
+let server: Server;
+let baseUrl: string;
+let muxRegistry: typeof import('@aiostreams/core').muxRegistry;
+let muxRouter: typeof import('./mux.js').default;
+let closeAllHlsSessions: typeof import('./mux.js').closeAllHlsSessions;
+let rangedOrigin: { url: (path: string) => string; close: () => Promise<void> };
+let plainOrigin: { url: (path: string) => string; close: () => Promise<void> };
+
+interface Origin {
+  url: (path: string) => string;
+  close: () => Promise<void>;
+}
+
+/**
+ * Same fake origin pattern as mux.test.ts, but with an option to answer Range
+ * requests with a full 200 so httpReader takes its sequential fallback.
+ */
+function startOrigin(
+  bodies: Map<string, Buffer>,
+  allowRange: boolean
+): Promise<Origin> {
+  const httpServer = createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const body = bodies.get(pathname);
+    if (!body) {
+      res.writeHead(404).end();
+      return;
+    }
+    const match = allowRange
+      ? /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? '').trim())
+      : null;
+    if (!match) {
+      // No Range, or a host without ranged reads: the whole file with 200.
+      res.writeHead(200, {
+        'content-length': String(body.length),
+        ...(allowRange ? { 'accept-ranges': 'bytes' } : {}),
+      });
+      res.end(body);
+      return;
+    }
+    const start = match[1]
+      ? Number(match[1])
+      : Math.max(0, body.length - Number(match[2]));
+    const end = match[2]
+      ? Math.min(body.length - 1, Number(match[2]))
+      : body.length - 1;
+    if (start < 0 || end < start || end >= body.length) {
+      res.writeHead(416, { 'content-range': `bytes */${body.length}` }).end();
+      return;
+    }
+    res.writeHead(206, {
+      'accept-ranges': 'bytes',
+      'content-length': String(end - start + 1),
+      'content-range': `bytes ${start}-${end}/${body.length}`,
+    });
+    res.end(body.subarray(start, end + 1));
+  });
+  return new Promise<Origin>((resolve) => {
+    httpServer.listen(0, '127.0.0.1', () => {
+      const { port } = httpServer.address() as AddressInfo;
+      resolve({
+        url: (path) => `http://127.0.0.1:${port}${path}`,
+        close: async () => {
+          httpServer.closeAllConnections();
+          await new Promise<void>((done) => httpServer.close(() => done()));
+        },
+      });
+    });
+  });
+}
+
+function createSession(videoUrl: string, audioUrl: string): string {
+  return muxRegistry.create(videoUrl, audioUrl, undefined, undefined, 0);
+}
+
+/**
+ * A follow-seek cache key only gets index.json once the session engine has
+ * indexed the container, so failed openings (which still mkdir) are ignored.
+ */
+function readyFollowSessions(): number {
+  const dir = join(cacheDir, 'follow-seek');
+  return readdirSync(dir).filter((name) =>
+    existsSync(join(dir, name, 'index.json'))
+  ).length;
+}
+
+before(async () => {
+  root = mkdtempSync(join(tmpdir(), 'mux-follow-seek-test-'));
+  cacheDir = join(root, 'cache');
+  mkdirSync(cacheDir, { recursive: true });
+  process.env.MUX_HLS_CACHE_DIR = cacheDir;
+  const core = await import('@aiostreams/core');
+  muxRegistry = core.muxRegistry;
+  await core.initDb(`sqlite://${join(root, 'db.sqlite')}`);
+  await core.initialiseConfig();
+  ({ default: muxRouter, closeAllHlsSessions } = await import('./mux.js'));
+
+  const videoFile = join(root, 'video.mp4');
+  const audioFile = join(root, 'audio.m4a');
+  execFileSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=12:duration=16',
+    '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+    '-g', '48', '-keyint_min', '48', '-sc_threshold', '0',
+    '-movflags', '+faststart', videoFile,
+  ]);
+  execFileSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=16',
+    '-vn', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', audioFile,
+  ]);
+  // httpReader refuses files under 16 MiB; trailing bytes are ignored by ffmpeg.
+  const pad = Buffer.alloc(17 * 1024 * 1024);
+  const bodies = new Map<string, Buffer>([
+    ['/video.mp4', Buffer.concat([readFileSync(videoFile), pad])],
+    ['/audio.m4a', Buffer.concat([readFileSync(audioFile), pad])],
+  ]);
+  rangedOrigin = await startOrigin(bodies, true);
+  plainOrigin = await startOrigin(bodies, false);
+
+  const app = express();
+  app.use('/mux', muxRouter);
+  server = createServer(app);
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mux`;
+});
+
+after(async () => {
+  await closeAllHlsSessions().catch(() => undefined);
+  server.closeAllConnections();
+  await new Promise<void>((done) => server.close(() => done()));
+  await rangedOrigin.close();
+  await plainOrigin.close();
+  const { closeDb } = await import('@aiostreams/core');
+  await closeDb();
+  rmSync(root, { recursive: true, force: true });
+});
+
+it(
+  '?warm=1 returns 204 and opens the follow-seek session',
+  { timeout: 120_000 },
+  async () => {
+    const id = createSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    const warm = await fetch(`${baseUrl}/${id}/index.m3u8?warm=1`);
+    assert.equal(warm.status, 204);
+    assert.equal(await warm.text(), '');
+
+    // The session engine was used: its own cache root holds the container index.
+    assert.ok(
+      readyFollowSessions() > 0,
+      'follow-seek session did not persist an index'
+    );
+
+    // The warmed session is reused, not consumed, by the real playlist request.
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    assert.match(playlist.headers.get('content-type') ?? '', /mpegurl/i);
+    const text = await playlist.text();
+    assert.match(text, /#EXT-X-PLAYLIST-TYPE:VOD/);
+    assert.match(text, /#EXT-X-ENDLIST/);
+    assert.match(text, /^segment\/0\.ts$/m);
+  }
+);
+
+it(
+  'serves the playlist and segments from the follow-seek session',
+  { timeout: 120_000 },
+  async () => {
+    const id = createSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    const text = await playlist.text();
+    assert.match(text, /#EXT-X-PLAYLIST-TYPE:VOD/);
+    assert.match(text, /#EXT-X-ENDLIST/);
+    const positions = [...text.matchAll(/^segment\/(\d+)\.ts$/gm)].map(
+      (match) => Number(match[1])
+    );
+    assert.ok(positions.length >= 2, 'playlist has too few segments');
+    const durations = [...text.matchAll(/#EXTINF:([0-9.]+),/g)].map((match) =>
+      Number(match[1])
+    );
+    assert.equal(durations.length, positions.length);
+
+    const index = positions[Math.floor(positions.length / 2)];
+    const segment = await fetch(`${baseUrl}/${id}/segment/${index}.ts`);
+    assert.equal(segment.status, 200);
+    assert.match(segment.headers.get('content-type') ?? '', /^video\/mp2t/);
+    assert.equal(segment.headers.get('accept-ranges'), 'bytes');
+    assert.match(
+      segment.headers.get('cache-control') ?? '',
+      /immutable/
+    );
+    const body = Buffer.from(await segment.arrayBuffer());
+    assert.ok(body.length > 0);
+    assert.equal(body[0], 0x47);
+    assert.equal(
+      Number(segment.headers.get('content-length')),
+      body.length,
+      'content-length does not match the served segment'
+    );
+
+    // HLS players fetch segments with Range: bytes=0-; that is a full 200.
+    const ranged = await fetch(`${baseUrl}/${id}/segment/${index}.ts`, {
+      headers: { Range: 'bytes=0-' },
+    });
+    assert.equal(ranged.status, 200);
+    const rangedBody = Buffer.from(await ranged.arrayBuffer());
+    assert.equal(rangedBody.length, body.length);
+    assert.equal(
+      Number(ranged.headers.get('content-length')),
+      rangedBody.length
+    );
+  }
+);
+
+it(
+  'falls back to the stateless index when the session cannot be built',
+  { timeout: 120_000 },
+  async () => {
+    // This origin answers Range with 200, so httpReader finds no ranged reads
+    // and createHlsSession fails; the stateless index/segment path must serve.
+    const followDir = join(cacheDir, 'follow-seek');
+    const ready = readyFollowSessions();
+    const id = createSession(
+      plainOrigin.url('/video.mp4'),
+      plainOrigin.url('/audio.m4a')
+    );
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    assert.match(playlist.headers.get('content-type') ?? '', /mpegurl/i);
+    const text = await playlist.text();
+    assert.match(text, /#EXT-X-ENDLIST/);
+    assert.match(text, /^segment\/0\.ts$/m);
+    assert.ok(existsSync(followDir));
+    assert.equal(
+      readyFollowSessions(),
+      ready,
+      'fallback must not open a follow-seek session'
+    );
+
+    const segment = await fetch(`${baseUrl}/${id}/segment/0.ts`);
+    assert.equal(segment.status, 200);
+    assert.match(segment.headers.get('content-type') ?? '', /^video\/mp2t/);
+    const body = Buffer.from(await segment.arrayBuffer());
+    assert.ok(body.length > 0);
+    assert.equal(body[0], 0x47);
+  }
+);

@@ -372,7 +372,7 @@ describe('HLS VOD controller (fase 8B)', () => {
       const extinf = [...playlist.matchAll(/#EXTINF:([\d.]+),/g)].map((m) => Number(m[1]));
       assert.ok(extinf.length >= 4, `only ${extinf.length} segments`);
       assert.equal(extinf.length, session.segments.length);
-      const names = [...playlist.matchAll(/^segment(\d+)\.ts$/gm)].map((m) => Number(m[1]));
+      const names = [...playlist.matchAll(/^segment\/(\d+)\.ts$/gm)].map((m) => Number(m[1]));
       assert.deepEqual(names, session.segments.map((s) => s.index));
       assert.ok(Math.abs(extinf.reduce((a, b) => a + b, 0) - fixtureDuration) <= 0.01);
       const longest = Math.max(...extinf);
