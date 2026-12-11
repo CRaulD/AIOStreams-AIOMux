@@ -36,6 +36,15 @@ function masked(url: string): string {
   }
 }
 
+/** An error message safe for logs: no URLs, no newlines, bounded length. */
+function safeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .replace(/https?:\/\/\S+/gi, '[redacted URL]')
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 500);
+}
+
 async function openMuxInput(
   url: string,
   signal: AbortSignal,
@@ -203,11 +212,11 @@ function hlsError(
   error: unknown,
   operation: string
 ): void {
-  const detail = error instanceof Error ? error.message : String(error);
+  const detail = safeError(error);
   logger.error({ sessionId, err: detail }, `HLS ${operation} failed`);
   if (res.destroyed) return;
   if (error instanceof HlsCopyError) {
-    res.status(422).json({ error: detail });
+    res.status(422).json({ error: error.message });
     return;
   }
   res.status(502).json({ error: `HLS ${operation} failed` });
@@ -355,7 +364,7 @@ router.get('/:sessionId', async (req: Request, res: Response) => {
       return;
     }
     logger.error(
-      { sessionId, err: String(err) },
+      { sessionId, err: safeError(err) },
       `mux input fetch failed for ${masked(session.videoUrl)}`
     );
     const originStatus = /read failed \((401|403|404|410)\)/.exec(

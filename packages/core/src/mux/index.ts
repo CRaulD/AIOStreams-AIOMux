@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { ParsedStream } from '../db/schemas.js';
 import {
   createLogger,
@@ -31,6 +32,38 @@ const PROBE_TIMEOUT_MS = 8_000;
 const OPEN_TIMEOUT_MS = 60_000;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
+
+export const DEFAULT_HLS_CACHE_MAX_BYTES = 5 * 1024 ** 3;
+
+/** Opt-in switch for the HLS session manager (`./hls-session.js`). */
+export function muxHlsEnabled(): boolean {
+  return process.env.MUX_HLS_ENABLED === '1';
+}
+
+export function muxHlsPrefetch(): boolean {
+  return process.env.MUX_HLS_PREFETCH === '1';
+}
+
+export function muxHlsCacheDir(): string {
+  return path.resolve(
+    process.env.MUX_HLS_CACHE_DIR ||
+      path.join(process.cwd(), 'data', 'mux-hls-cache')
+  );
+}
+
+export function muxHlsCacheMaxBytes(): number {
+  const raw = process.env.MUX_HLS_CACHE_MAX_BYTES?.trim();
+  if (!raw) return DEFAULT_HLS_CACHE_MAX_BYTES;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value <= 0) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid MUX_HLS_CACHE_MAX_BYTES; using default'
+    );
+    return DEFAULT_HLS_CACHE_MAX_BYTES;
+  }
+  return value;
+}
 
 /** The candidate's terminal state in a selection summary; naming it never re-ranks. */
 type MuxDiagnosticStatus =
@@ -727,19 +760,74 @@ export async function openProbedInput(
 export const muxProbe = { open: openProbedInput, mediaInfo: probeMediaInfo };
 
 /**
- * Real vertical resolution via a partial ffprobe over Range requests. Only a
- * positive probed height confirms a video; failures are never cached.
+ * Real vertical resolution via a partial ffprobe over Range requests. Each
+ * selection opens the origin once, so a dead signed URL is caught even when the
+ * resolution is already cached; a second role in the same selection reuses the
+ * probe caches instead of opening it again. Only a positive probed height
+ * confirms a video and failures are never cached.
  */
 async function probeRealResolution(
   stream: ParsedStream,
-  parentSignal?: AbortSignal
+  parentSignal?: AbortSignal,
+  opened?: Set<string>
 ): Promise<number | null> {
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
-  let input: Awaited<ReturnType<typeof openProbedInput>>;
+  // A reuse path always returns below, before the input is read.
+  let input!: Awaited<ReturnType<typeof openProbedInput>>;
   const cached = probeResolutionCache.get(url);
-  if (cached !== undefined && cached > 0) return cached;
   const known = probeMediaInfoCache.get(url);
+  const reuseCache =
+    opened?.has(url) === true && (cached !== undefined || known !== undefined);
+  const controller = new AbortController();
+  const signal = parentSignal
+    ? AbortSignal.any([controller.signal, parentSignal])
+    : controller.signal;
+  if (!reuseCache) {
+    // A cold CDN spent the old shared 8s opening the file, so ffprobe started
+    // already aborted; only the probe is on that clock now.
+    const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
+    const openStarted = Date.now();
+    mergeSnapshot(url, {
+      openFailed: null,
+      probeFailed: null,
+      probeMs: null,
+      cached: false,
+    });
+    try {
+      input = await muxProbe.open(url, signal, headers);
+    } catch (error) {
+      const reason =
+        isAbortError(error) ||
+        (controller.signal.aborted && !parentSignal?.aborted)
+          ? 'open_timeout'
+          : 'open_failed';
+      mergeSnapshot(url, {
+        openMs: Date.now() - openStarted,
+        openFailed: reason,
+      });
+      if (parentSignal?.aborted) throw error;
+      throw new ProbeFailureError(reason, error);
+    } finally {
+      clearTimeout(openTimeout);
+    }
+    mergeSnapshot(url, {
+      openMs: Date.now() - openStarted,
+      resolvedUrl: input.file.resolvedUrl,
+    });
+    if (input.file.hlsUrl) {
+      rememberBounded(
+        probeHlsUrlCache,
+        url,
+        input.file.hlsUrl,
+        MAX_PROBE_SNAPSHOTS
+      );
+    }
+    opened?.add(url);
+  }
+  // The open above already revalidated the origin; a cached result only spares
+  // the ffprobe, it never turns a dead origin into a playable candidate.
+  if (cached !== undefined && cached > 0) return cached;
   if (known) {
     const track = pickVideoTrack(known);
     mergeSnapshot(url, {
@@ -748,49 +836,6 @@ async function probeRealResolution(
       cached: true,
     });
     return track ? track.height || null : 0;
-  }
-  const controller = new AbortController();
-  const signal = parentSignal
-    ? AbortSignal.any([controller.signal, parentSignal])
-    : controller.signal;
-  // A cold CDN spent the old shared 8s opening the file, so ffprobe started
-  // already aborted; only the probe is on that clock now.
-  const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
-  const openStarted = Date.now();
-  mergeSnapshot(url, {
-    openFailed: null,
-    probeFailed: null,
-    probeMs: null,
-    cached: false,
-  });
-  try {
-    input = await muxProbe.open(url, signal, headers);
-  } catch (error) {
-    const reason =
-      isAbortError(error) ||
-      (controller.signal.aborted && !parentSignal?.aborted)
-        ? 'open_timeout'
-        : 'open_failed';
-    mergeSnapshot(url, {
-      openMs: Date.now() - openStarted,
-      openFailed: reason,
-    });
-    if (parentSignal?.aborted) throw error;
-    throw new ProbeFailureError(reason, error);
-  } finally {
-    clearTimeout(openTimeout);
-  }
-  mergeSnapshot(url, {
-    openMs: Date.now() - openStarted,
-    resolvedUrl: input.file.resolvedUrl,
-  });
-  if (input.file.hlsUrl) {
-    rememberBounded(
-      probeHlsUrlCache,
-      url,
-      input.file.hlsUrl,
-      MAX_PROBE_SNAPSHOTS
-    );
   }
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   const probeStarted = Date.now();
@@ -1014,7 +1059,8 @@ function throwIfSelectionAborted(
 async function selectVideoWithProbe(
   ranked: ParsedStream[],
   diag: MuxDiagnostics,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opened?: Set<string>
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -1054,7 +1100,11 @@ async function selectVideoWithProbe(
       resolveWinner = resolve;
     });
     const probes = batch.map((s, index) => {
-      const probing = probeRealResolution(s, controller.signal).then(
+      const probing = probeRealResolution(
+        s,
+        controller.signal,
+        opened
+      ).then(
         (real) => ({
           stream: s,
           real,
@@ -1348,14 +1398,18 @@ function mergeAudioSnapshot(
  * often a whole release (video + several audio tracks), and `-map 1:a:0`
  * would grab the first one, which may be another language. Throws on probe
  * failure; returns a probe with hasAudio=false/index=null when the file has
- * no matching track. Only successful probes are cached, per URL + languages.
+ * no matching track. Each selection opens the origin once, so a dead signed URL
+ * is caught even on a cache hit and a second role in the same selection reuses
+ * the caches instead of opening it again; only successful probes are cached,
+ * per URL + languages.
  */
 async function probeAudioTrackIndex(
   stream: ParsedStream,
   languages?: string[],
   language?: string,
   trustedAudioAddons: string[] = [],
-  parentSignal?: AbortSignal
+  parentSignal?: AbortSignal,
+  opened?: Set<string>
 ): Promise<AudioTrackProbe> {
   const preferred = preferredLanguagesOf(languages, language);
   const url = stream.url!;
@@ -1363,6 +1417,51 @@ async function probeAudioTrackIndex(
   const trusted = isTrustedAudioAddon(stream, trustedAudioAddons);
   const cacheKey = JSON.stringify([preferred, url, trusted]);
   const mediaInfo = probeMediaInfoCache.get(url);
+  const cached = probeAudioTrackCache.get(cacheKey);
+  const reuseCache =
+    opened?.has(url) === true &&
+    (mediaInfo !== undefined || cached !== undefined);
+  let input!: Awaited<ReturnType<typeof openProbedInput>>;
+  const controller = new AbortController();
+  const signal = parentSignal
+    ? AbortSignal.any([controller.signal, parentSignal])
+    : controller.signal;
+  if (!reuseCache) {
+    const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
+    const openStarted = Date.now();
+    mergeSnapshot(url, {
+      openFailed: null,
+      probeFailed: null,
+      probeMs: null,
+      cached: false,
+    });
+    input = await muxProbe
+      .open(url, signal, headers)
+      .catch((error) => {
+        const reason =
+          controller.signal.aborted && !parentSignal?.aborted
+            ? 'open_timeout'
+            : 'open_failed';
+        mergeSnapshot(url, { openFailed: reason });
+        throw new AudioTrackProbeError(error, reason);
+      })
+      .finally(() => {
+        clearTimeout(openTimeout);
+        mergeSnapshot(url, { openMs: Date.now() - openStarted });
+      });
+    mergeSnapshot(url, { resolvedUrl: input.file.resolvedUrl });
+    if (input.file.hlsUrl) {
+      rememberBounded(
+        probeHlsUrlCache,
+        url,
+        input.file.hlsUrl,
+        MAX_PROBE_SNAPSHOTS
+      );
+    }
+    opened?.add(url);
+  }
+  // The open above already revalidated the origin; the caches only spare the
+  // ffprobe, they never turn a dead origin into a usable audio donor.
   if (mediaInfo) {
     rememberBounded(probeMediaInfoCache, url, mediaInfo, MAX_PROBE_SNAPSHOTS);
     const selection = selectAudioTrack(mediaInfo, preferred, trusted);
@@ -1381,45 +1480,9 @@ async function probeAudioTrackIndex(
     }
     return result;
   }
-  const cached = probeAudioTrackCache.get(cacheKey);
   if (cached !== undefined) {
     mergeSnapshot(url, { cached: true });
     return cached;
-  }
-  const controller = new AbortController();
-  const signal = parentSignal
-    ? AbortSignal.any([controller.signal, parentSignal])
-    : controller.signal;
-  const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
-  const openStarted = Date.now();
-  mergeSnapshot(url, {
-    openFailed: null,
-    probeFailed: null,
-    probeMs: null,
-    cached: false,
-  });
-  const input = await muxProbe
-    .open(url, signal, headers)
-    .catch((error) => {
-      const reason =
-        controller.signal.aborted && !parentSignal?.aborted
-          ? 'open_timeout'
-          : 'open_failed';
-      mergeSnapshot(url, { openFailed: reason });
-      throw new AudioTrackProbeError(error, reason);
-    })
-    .finally(() => {
-      clearTimeout(openTimeout);
-      mergeSnapshot(url, { openMs: Date.now() - openStarted });
-    });
-  mergeSnapshot(url, { resolvedUrl: input.file.resolvedUrl });
-  if (input.file.hlsUrl) {
-    rememberBounded(
-      probeHlsUrlCache,
-      url,
-      input.file.hlsUrl,
-      MAX_PROBE_SNAPSHOTS
-    );
   }
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   const probeStarted = Date.now();
@@ -1658,12 +1721,14 @@ async function selectMuxPairWithProbe(
   }
 
   const ranked = rankMuxCandidates(videoPool, options.filters);
+  // One origin open per URL per selection; a later role reuses its probe cache.
+  const opened = new Set<string>();
   const {
     video,
     resolvedUrl: videoResolvedUrl,
     attempted: videoCandidatesAttempted,
     failures: videoFailures,
-  } = await selectVideoWithProbe(ranked, diag, options.signal);
+  } = await selectVideoWithProbe(ranked, diag, options.signal, opened);
   if (!video) {
     diag.emit('no_video');
     logger.warn(
@@ -1750,7 +1815,8 @@ async function selectMuxPairWithProbe(
         preferred,
         undefined,
         options.trustedAudioAddons,
-        controller.signal
+        controller.signal,
+        opened
       );
       probing.then(
         (value) => {

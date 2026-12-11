@@ -1,4 +1,4 @@
-import { describe, it, mock } from 'node:test';
+import { after, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
@@ -21,6 +21,11 @@ import {
   muxRegistry,
   muxProbe,
   bestMuxVideo,
+  DEFAULT_HLS_CACHE_MAX_BYTES,
+  muxHlsCacheDir,
+  muxHlsCacheMaxBytes,
+  muxHlsEnabled,
+  muxHlsPrefetch,
 } from './index.js';
 import { buildClientMergeStream } from './inject.js';
 import { httpReader, httpSequentialReader } from '../media-info/readers.js';
@@ -30,6 +35,7 @@ import { SettingsRepository } from '../db/repositories/settings.js';
 import type { ParsedStream } from '../db/schemas.js';
 import { logRingBuffer } from '../logging/ring-buffer.js';
 import { setLogLevel } from '../logging/logger.js';
+import { isAbsolute, resolve as resolvePath } from 'node:path';
 
 function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
   return {
@@ -2945,5 +2951,246 @@ describe('HLS origins (Fase 25)', () => {
       hls.server.closeAllConnections();
       await new Promise<void>((resolve) => hls.server.close(() => resolve()));
     }
+  });
+});
+
+// Ported from fix/mux-playback-fallback-20261210 (bf4654b): a mutable local
+// origin, so one test can flip a URL from alive to dead between selections.
+
+interface MutableLocalSource {
+  status: number;
+  body?: Buffer;
+  requiredHeader?: { name: string; value: string };
+}
+
+async function startMutableProbeServer(
+  sources: Record<string, MutableLocalSource>
+) {
+  const server = createServer((req, res) => {
+    const source = sources[req.url ?? ''];
+    if (!source) {
+      res.writeHead(404).end();
+      return;
+    }
+    const header = source.requiredHeader;
+    if (header && req.headers[header.name.toLowerCase()] !== header.value) {
+      res.writeHead(403).end();
+      return;
+    }
+    if (source.status !== 200) {
+      res.writeHead(source.status).end();
+      return;
+    }
+    const body = source.body;
+    if (!body) {
+      res.writeHead(404).end();
+      return;
+    }
+    const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+    if (!match) {
+      res.writeHead(200, { 'content-length': body.length }).end(body);
+      return;
+    }
+    const start = match[1] ? Number(match[1]) : body.length - Number(match[2]);
+    const end =
+      match[1] && match[2]
+        ? Math.min(body.length, Number(match[2]) + 1)
+        : body.length;
+    if (start >= body.length) {
+      res.writeHead(416, { 'content-range': `bytes */${body.length}` }).end();
+      return;
+    }
+    res
+      .writeHead(206, {
+        'content-length': end - start,
+        'content-range': `bytes ${start}-${end - 1}/${body.length}`,
+      })
+      .end(body.subarray(start, end));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return { server, base: `http://127.0.0.1:${port}` };
+}
+
+describe('selectMuxPairAsync origin revalidation', () => {
+  it('skips a 404 video and selects another video that opens, sending requestHeaders', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const media = getSelectionProbeMedia();
+    const { server, base } = await startMutableProbeServer({
+      '/dead-video.mkv': { status: 404 },
+      '/good-video.mp4': {
+        status: 200,
+        body: media.video,
+        requiredHeader: { name: 'x-source-key', value: 'request' },
+      },
+      '/pt-audio.mp4': {
+        status: 200,
+        body: media.audio,
+        requiredHeader: { name: 'x-source-key', value: 'response' },
+      },
+    });
+    try {
+      const deadVideo = makeStream({
+        url: `${base}/dead-video.mkv`,
+        filename: 'Movie.2160p.Remux.mkv',
+        parsedFile: {
+          audioChannels: ['5.1'],
+          visualTags: [],
+          audioTags: [],
+          languages: ['English'],
+          resolution: '2160p',
+          quality: 'Remux',
+        },
+      });
+      const goodVideo = makeStream({
+        url: `${base}/good-video.mp4`,
+        filename: 'Movie.1080p.WEB-DL.mkv',
+        requestHeaders: { 'x-source-key': 'request' },
+        responseHeaders: { 'x-source-key': 'wrong' },
+        parsedFile: {
+          audioChannels: ['5.1'],
+          visualTags: [],
+          audioTags: [],
+          languages: ['English'],
+          resolution: '1080p',
+          quality: 'WEB-DL',
+        },
+      });
+      const audioPt = makeStream({
+        url: `${base}/pt-audio.mp4`,
+        filename: 'Movie.PT-BR.mkv',
+        responseHeaders: { 'x-source-key': 'response' },
+        parsedFile: {
+          audioChannels: ['5.1'],
+          visualTags: [],
+          audioTags: [],
+          languages: ['Portuguese'],
+          audioTracks: [{ lang: 'pt', channels: '5.1' }],
+        },
+      });
+
+      const pair = await selectMuxPairAsync([deadVideo, goodVideo, audioPt]);
+      assert.ok(pair);
+      assert.equal(pair.video.url, `${base}/good-video.mp4`);
+      assert.equal(pair.audio.url, `${base}/pt-audio.mp4`);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('revalidates cached video and audio origins on every selection', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const media = getSelectionProbeMedia();
+    const sources: Record<string, MutableLocalSource> = {
+      '/video.mp4': { status: 200, body: media.video },
+      '/audio.mp4': { status: 200, body: media.audio },
+    };
+    const { server, base } = await startMutableProbeServer(sources);
+    try {
+      const video = makeStream({
+        url: `${base}/video.mp4`,
+        filename: 'Movie.1080p.WEB-DL.mkv',
+        parsedFile: {
+          audioChannels: ['5.1'],
+          visualTags: [],
+          audioTags: [],
+          languages: ['English'],
+          resolution: '1080p',
+        },
+      });
+      const audio = makeStream({
+        url: `${base}/audio.mp4`,
+        filename: 'Movie.PT-BR.mkv',
+        parsedFile: {
+          audioChannels: ['5.1'],
+          visualTags: [],
+          audioTags: [],
+          languages: ['Portuguese'],
+          audioTracks: [{ lang: 'pt', channels: '5.1' }],
+        },
+      });
+
+      assert.ok(await selectMuxPairAsync([video, audio]), 'first selection');
+
+      sources['/video.mp4'].status = 404;
+      assert.equal(
+        await selectMuxPairAsync([video, audio]),
+        null,
+        'a cached video resolution must not survive a dead origin'
+      );
+
+      sources['/video.mp4'].status = 200;
+      sources['/audio.mp4'].status = 404;
+      assert.equal(
+        await selectMuxPairAsync([video, audio]),
+        null,
+        'a cached audio probe must not survive a dead origin'
+      );
+
+      sources['/audio.mp4'].status = 200;
+      assert.ok(
+        await selectMuxPairAsync([video, audio]),
+        'recovered origins select again'
+      );
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe('MUX HLS env', () => {
+  const keys = [
+    'MUX_HLS_ENABLED',
+    'MUX_HLS_PREFETCH',
+    'MUX_HLS_CACHE_DIR',
+    'MUX_HLS_CACHE_MAX_BYTES',
+  ] as const;
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  after(() => {
+    for (const key of keys) {
+      const value = saved[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  it('defaults to disabled flags, an absolute cache dir and a 5 GiB budget', () => {
+    for (const key of keys) delete process.env[key];
+    assert.equal(muxHlsEnabled(), false);
+    assert.equal(muxHlsPrefetch(), false);
+    assert.equal(muxHlsCacheMaxBytes(), DEFAULT_HLS_CACHE_MAX_BYTES);
+    assert.ok(isAbsolute(muxHlsCacheDir()));
+    assert.equal(
+      muxHlsCacheDir(),
+      resolvePath(process.cwd(), 'data', 'mux-hls-cache')
+    );
+  });
+
+  it('accepts only "1" as an opt-in', () => {
+    process.env.MUX_HLS_ENABLED = 'true';
+    process.env.MUX_HLS_PREFETCH = '01';
+    assert.equal(muxHlsEnabled(), false);
+    assert.equal(muxHlsPrefetch(), false);
+    process.env.MUX_HLS_ENABLED = '1';
+    process.env.MUX_HLS_PREFETCH = '1';
+    assert.equal(muxHlsEnabled(), true);
+    assert.equal(muxHlsPrefetch(), true);
+  });
+
+  it('falls back to the default for invalid cache byte limits', () => {
+    for (const value of ['0', '-1', '1.5', 'NaN', 'Infinity', '12abc', '  ']) {
+      process.env.MUX_HLS_CACHE_MAX_BYTES = value;
+      assert.equal(muxHlsCacheMaxBytes(), DEFAULT_HLS_CACHE_MAX_BYTES);
+    }
+    process.env.MUX_HLS_CACHE_MAX_BYTES = '1024';
+    assert.equal(muxHlsCacheMaxBytes(), 1024);
   });
 });
