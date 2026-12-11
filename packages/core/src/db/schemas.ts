@@ -698,6 +698,45 @@ export const ParentConfigSchema = z.object({
 
 export type ParentConfig = z.infer<typeof ParentConfigSchema>;
 
+/** Fresh, empty tri-state bucket used as the neutral stream merge default. */
+function emptyStreamMergeFilterBucket() {
+  return { required: [], excluded: [], preferred: [] };
+}
+
+/**
+ * One tri-state bucket of stream merge filters. Each list defaults to empty so
+ * partial configurations keep the current (unfiltered) behaviour.
+ */
+function streamMergeFilterBucket<T extends z.ZodType>(values: T) {
+  return z
+    .object({
+      required: z.array(values).default([]),
+      excluded: z.array(values).default([]),
+      preferred: z.array(values).default([]),
+    })
+    .default(emptyStreamMergeFilterBucket);
+}
+
+/**
+ * Merge-scoped filters, applied on top of the global filters only when the
+ * corresponding metadata is available on the candidate stream.
+ */
+const StreamMergeFiltersSchema = z
+  .object({
+    qualities: streamMergeFilterBucket(Qualities),
+    videoCodecs: streamMergeFilterBucket(Encodes),
+    visualTags: streamMergeFilterBucket(VisualTags),
+    audioCodecs: streamMergeFilterBucket(AudioTags),
+    audioChannels: streamMergeFilterBucket(AudioChannels),
+  })
+  .default(() => ({
+    qualities: emptyStreamMergeFilterBucket(),
+    videoCodecs: emptyStreamMergeFilterBucket(),
+    visualTags: emptyStreamMergeFilterBucket(),
+    audioCodecs: emptyStreamMergeFilterBucket(),
+    audioChannels: emptyStreamMergeFilterBucket(),
+  }));
+
 export const UserDataSchema = z.object({
   uuid: z.string().uuid().optional(),
   parentConfig: ParentConfigSchema.optional(),
@@ -786,6 +825,16 @@ export const UserDataSchema = z.object({
       language: Languages.optional(),
       pinToTop: z.boolean().default(false),
       trustedAudioAddons: z.array(z.string().min(1)).max(20).optional(),
+      /** Only expose streams that can be merged, not every candidate. */
+      onlyMerged: z.boolean().default(false),
+      minResolution: Resolutions.optional(),
+      maxResolution: Resolutions.optional(),
+      /** Allow-list of video addons (`instanceId`) eligible for merging. */
+      videoAddons: z.array(z.string().min(1)).max(20).optional(),
+      /** Allow-list of audio addons (`instanceId`) eligible for merging. */
+      audioAddons: z.array(z.string().min(1)).max(20).optional(),
+      streamTypes: z.array(StreamTypes).optional(),
+      filters: StreamMergeFiltersSchema,
     })
     .optional(),
   excludedSubtitles: z.array(Languages).optional(),

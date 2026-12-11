@@ -60,6 +60,128 @@ describe('UserDataSchema streamMerge', () => {
     );
   });
 
+  it('applies neutral defaults to a legacy streamMerge config', () => {
+    const parsed = UserDataSchema.parse({
+      ...BASE,
+      streamMerge: { enabled: true },
+    });
+    const merge = parsed.streamMerge;
+    assert.equal(merge?.onlyMerged, false);
+    assert.equal(merge?.minResolution, undefined);
+    assert.equal(merge?.maxResolution, undefined);
+    assert.equal(merge?.videoAddons, undefined);
+    assert.equal(merge?.audioAddons, undefined);
+    assert.equal(merge?.streamTypes, undefined);
+    assert.deepEqual(merge?.filters, {
+      qualities: { required: [], excluded: [], preferred: [] },
+      videoCodecs: { required: [], excluded: [], preferred: [] },
+      visualTags: { required: [], excluded: [], preferred: [] },
+      audioCodecs: { required: [], excluded: [], preferred: [] },
+      audioChannels: { required: [], excluded: [], preferred: [] },
+    });
+  });
+
+  it('accepts onlyMerged', () => {
+    const parsed = UserDataSchema.parse({
+      ...BASE,
+      streamMerge: { onlyMerged: true },
+    });
+    assert.equal(parsed.streamMerge?.onlyMerged, true);
+  });
+
+  it('round-trips a full streamMerge config', () => {
+    const streamMerge = {
+      enabled: true,
+      mode: 'hls',
+      language: 'Portuguese',
+      pinToTop: true,
+      trustedAudioAddons: ['trusted-addon'],
+      onlyMerged: true,
+      minResolution: '1080p',
+      maxResolution: '2160p',
+      videoAddons: ['video-addon'],
+      audioAddons: ['audio-addon'],
+      streamTypes: ['http', 'debrid'],
+      filters: {
+        qualities: {
+          required: ['BluRay'],
+          excluded: ['CAM'],
+          preferred: ['WEB-DL'],
+        },
+        videoCodecs: {
+          required: ['HEVC'],
+          excluded: ['XviD'],
+          preferred: ['AV1'],
+        },
+        visualTags: {
+          required: ['HDR'],
+          excluded: ['3D'],
+          preferred: ['DV'],
+        },
+        audioCodecs: {
+          required: ['Atmos'],
+          excluded: ['DD'],
+          preferred: ['DTS-HD MA'],
+        },
+        audioChannels: {
+          required: ['7.1'],
+          excluded: ['2.0'],
+          preferred: ['5.1'],
+        },
+      },
+    };
+    const parsed = UserDataSchema.parse({ ...BASE, streamMerge });
+    assert.deepEqual(parsed.streamMerge, streamMerge);
+  });
+
+  it('defaults missing filter buckets to empty lists', () => {
+    const parsed = UserDataSchema.parse({
+      ...BASE,
+      streamMerge: {
+        filters: { audioCodecs: { required: ['Atmos'] } },
+      },
+    });
+    assert.deepEqual(parsed.streamMerge?.filters?.audioCodecs, {
+      required: ['Atmos'],
+      excluded: [],
+      preferred: [],
+    });
+    assert.deepEqual(parsed.streamMerge?.filters?.qualities, {
+      required: [],
+      excluded: [],
+      preferred: [],
+    });
+  });
+
+  it('rejects an invalid resolution', () => {
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: { minResolution: '4320p' },
+      }),
+    );
+  });
+
+  it('rejects a filter value outside its enum', () => {
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: {
+          filters: { qualities: { required: ['NotAQuality'] } },
+        },
+      }),
+    );
+  });
+
+  it('rejects an invalid stream type', () => {
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: { streamTypes: ['not-a-stream-type'] },
+      }),
+    );
+  });
+
   it('leaves streamMerge undefined when absent', () => {
     const parsed = UserDataSchema.parse(BASE);
     assert.equal(parsed.streamMerge, undefined);
