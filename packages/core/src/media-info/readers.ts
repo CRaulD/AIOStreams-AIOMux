@@ -20,6 +20,10 @@ import { detectHlsSource } from './hls.js';
 /** No probe reads more than this from a remote file, however it seeks. */
 const HTTP_READ_CAP = 96 * 1024 * 1024;
 
+const HLS_SKIP_MIN_SIZE_BYTES = 10 * 1024 * 1024;
+const HLS_CONTENT_TYPE_RE = /mpegurl/i;
+const HLS_URL_RE = /\.m3u8(?:[?#]|$)/i;
+
 const VIDEO_EXTENSION = /\.(mkv|mp4|m4v|avi|ts|m2ts|mov|webm|wmv|mpg|mpeg)$/i;
 
 export function engineReader(decoded: UsenetStreamToken): Promise<OpenedFile> {
@@ -231,7 +235,23 @@ export async function httpReader(
   );
   const target = head.url || url;
   const targetHeaders = finalHeaders(url, target, headers);
-  const hls = await detectHlsSource(target, signal, targetHeaders);
+  const headRange =
+    head.status === 206
+      ? contentRange(head.headers.get('content-range'))
+      : undefined;
+  const size =
+    headRange?.start === 0 && headRange.end === 0
+      ? headRange.size
+      : undefined;
+  const contentType = head.headers.get('content-type') ?? '';
+  const maybeHls =
+    size === undefined ||
+    size < HLS_SKIP_MIN_SIZE_BYTES ||
+    HLS_CONTENT_TYPE_RE.test(contentType) ||
+    HLS_URL_RE.test(target);
+  const hls = maybeHls
+    ? await detectHlsSource(target, signal, targetHeaders)
+    : null;
   if (hls) {
     await head.body?.cancel().catch(() => undefined);
     return {
@@ -242,14 +262,6 @@ export async function httpReader(
       },
     };
   }
-  const headRange =
-    head.status === 206
-      ? contentRange(head.headers.get('content-range'))
-      : undefined;
-  const size =
-    headRange?.start === 0 && headRange.end === 0
-      ? headRange.size
-      : undefined;
   if (!size) {
     if (head.status !== 200) {
       await head.body?.cancel().catch(() => undefined);

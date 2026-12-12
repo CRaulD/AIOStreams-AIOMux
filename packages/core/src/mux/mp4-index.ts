@@ -30,6 +30,11 @@ export interface Mp4IndexOptions {
   timeoutMs?: number;
   /** Mutated in place; defaults to a fresh counter set. */
   stats?: Mp4IndexReadStats;
+  /** Optional pre-fetched prefix from offset 0 and total size to skip HEAD/initial reads. */
+  initialHead?: Buffer;
+  fileSize?: number;
+  /** Optional read-ahead window for non-MP4 callers (e.g. MKV header walks). */
+  readAheadBytes?: number;
 }
 
 export interface Mp4IndexResult {
@@ -69,18 +74,38 @@ interface SttsTable {
 export class RangeReader {
   private fileSize = 0;
   private mdatPayload: Mp4IndexRead | null = null;
+  private readonly chunks: { start: number; data: Buffer }[] = [];
+  private readonly readAheadBytes: number;
 
   constructor(
     private readonly url: string,
     private readonly timeoutMs: number,
-    private readonly stats: Mp4IndexReadStats
-  ) {}
+    private readonly stats: Mp4IndexReadStats,
+    options?: {
+      initialHead?: Buffer;
+      fileSize?: number;
+      readAheadBytes?: number;
+    }
+  ) {
+    this.readAheadBytes = options?.readAheadBytes ?? 0;
+    if (
+      options?.initialHead &&
+      options.fileSize !== undefined &&
+      Number.isSafeInteger(options.fileSize) &&
+      options.fileSize > 0
+    ) {
+      this.fileSize = options.fileSize;
+      this.stats.size = options.fileSize;
+      this.chunks.push({ start: 0, data: options.initialHead });
+    }
+  }
 
   get size(): number {
     return this.fileSize;
   }
 
   async head(): Promise<void> {
+    if (this.fileSize > 0) return;
     this.stats.requests++;
     const response = await fetch(this.url, {
       method: 'HEAD',
@@ -120,29 +145,45 @@ export class RangeReader {
       throw new Error(`range ${start}-${end} intersects the mdat payload`);
     }
 
+    for (const chunk of this.chunks) {
+      if (start >= chunk.start && end < chunk.start + chunk.data.length) {
+        return chunk.data.subarray(start - chunk.start, end - chunk.start + 1);
+      }
+    }
+
+    const fetchEnd =
+      this.readAheadBytes > 0 && !this.mdatPayload && length < this.readAheadBytes
+        ? Math.min(this.fileSize - 1, start + this.readAheadBytes - 1)
+        : end;
+    const fetchLength = fetchEnd - start + 1;
+
     this.stats.requests++;
     this.stats.rangeRequests++;
-    this.stats.reads.push({ start, end });
+    this.stats.reads.push({ start, end: fetchEnd });
     const response = await fetch(this.url, {
       method: 'GET',
-      headers: { Range: `bytes=${start}-${end}` },
+      headers: { Range: `bytes=${start}-${fetchEnd}` },
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (response.status !== 206) {
       await response.body?.cancel().catch(() => undefined);
       throw new Error(`range read returned ${response.status}, expected 206`);
     }
-    const contentRange = `bytes ${start}-${end}/${this.fileSize}`;
+    const contentRange = `bytes ${start}-${fetchEnd}/${this.fileSize}`;
     if (response.headers.get('content-range') !== contentRange) {
       await response.body?.cancel().catch(() => undefined);
       throw new Error(`invalid Content-Range: ${response.headers.get('content-range')}`);
     }
     const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length !== length) {
-      throw new Error(`range ${start}-${end} returned ${buffer.length} bytes`);
+    if (buffer.length !== fetchLength) {
+      throw new Error(`range ${start}-${fetchEnd} returned ${buffer.length} bytes`);
     }
     this.stats.bytes += buffer.length;
-    return buffer;
+    if (this.readAheadBytes > 0 && !this.mdatPayload) {
+      this.chunks.push({ start, data: buffer });
+      if (this.chunks.length > 4) this.chunks.shift();
+    }
+    return fetchEnd === end ? buffer : buffer.subarray(0, length);
   }
 
   async header(offset: number): Promise<Mp4Box> {

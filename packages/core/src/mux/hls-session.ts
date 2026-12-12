@@ -19,7 +19,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 // The utils barrel must initialize before the readers' HTTP helpers.
 import { createLogger } from '../utils/index.js';
@@ -513,6 +513,7 @@ function timedReader(file: FileReader, timeoutMs: number): FileReader {
   };
 }
 
+const READ_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const READ_CACHE_HEAD_MAX_BYTES = 12 * 1024 * 1024;
 const READ_CACHE_NONHEAD_MAX_BYTES = 4 * 1024 * 1024;
 const WARM_HEAD_BYTES = 10 * 1024 * 1024;
@@ -597,6 +598,7 @@ function resilientHttpReader(
 
       const requested = end - start;
       const isHead = start === 0;
+      const extendsHead = !isHead && cache.head != null && start === cache.headSize && cache.headSize < READ_CACHE_HEAD_MAX_BYTES;
       // MKV/read-ahead: for head reads extend contiguously up to 12MiB; for small
       // contiguous non-head reads allow 1MiB read-ahead (capped to 12MiB head / 4MiB non-head cache).
       let readEnd = end;
@@ -606,7 +608,9 @@ function resilientHttpReader(
       } else if (!isHead && requested > 0 && requested <= MKV_READ_AHEAD_BYTES) {
         readEnd = Math.min(end, start + MKV_READ_AHEAD_BYTES);
       }
-      const shouldBuffer = (isHead && (readEnd - start) <= READ_CACHE_HEAD_MAX_BYTES) || (!isHead && (readEnd - start) <= READ_CACHE_NONHEAD_MAX_BYTES);
+      const shouldBuffer = (isHead && (readEnd - start) <= READ_CACHE_HEAD_MAX_BYTES)
+        || (extendsHead && (cache.headSize + (readEnd - start)) <= READ_CACHE_HEAD_MAX_BYTES)
+        || (!isHead && !extendsHead && (readEnd - start) <= READ_CACHE_NONHEAD_MAX_BYTES);
 
       const stream = await base.open(start, readEnd, signal) as NodeJS.ReadableStream & { actualRange?: { start: number; end: number } };
       if (!shouldBuffer) return stream;
@@ -615,6 +619,9 @@ function resilientHttpReader(
       const actualEnd = start + buf.length;
       if (isHead) {
         cacheHead(cache, Buffer.from(buf));
+      } else if (extendsHead) {
+        const merged = Buffer.concat([cache.head!, Buffer.from(buf)], cache.headSize + buf.length);
+        cacheHead(cache, merged);
       } else {
         setNonHead(cache, start, actualEnd, Buffer.from(buf));
       }
@@ -634,6 +641,287 @@ async function openAudioInput(
   return resilientHttpReader(base);
 }
 
+/**
+ * Per-session LRU RAM cache (bounded to 16 MiB total; <=12 MiB head prefix at
+ * start=0 for moov/MKV headers, <=2 MiB for non-head ranges like Cues) so
+ * concurrent or restarted FFmpeg jobs do not re-fetch headers over HTTP.
+ */
+export function cachedRangeReader(
+  file: FileReader,
+  role?: 'video' | 'audio'
+): FileReader {
+  if (file.hlsUrl || file.size <= 0) return file;
+  const entries = new Map<number, Buffer>();
+  let totalBytes = 0;
+
+  const findCover = (start: number, end: number): Buffer | null => {
+    let bestStart = -1;
+    let bestBuf: Buffer | null = null;
+    let bestLen = 0;
+    for (const [entryStart, buf] of entries) {
+      if (entryStart <= start && start < entryStart + buf.length) {
+        const coverLen = Math.min(entryStart + buf.length, end) - start;
+        if (coverLen > bestLen) {
+          bestStart = entryStart;
+          bestBuf = buf;
+          bestLen = coverLen;
+        }
+      }
+    }
+    if (!bestBuf) return null;
+    entries.delete(bestStart);
+    entries.set(bestStart, bestBuf);
+    const offset = start - bestStart;
+    return bestBuf.subarray(offset, offset + bestLen);
+  };
+
+  const store = (start: number, buf: Buffer): void => {
+    const maxBytes =
+      start === 0 ? READ_CACHE_HEAD_MAX_BYTES : READ_CACHE_NONHEAD_MAX_BYTES;
+    if (buf.length === 0 || buf.length > maxBytes) return;
+    const existing = entries.get(start);
+    if (existing) {
+      if (existing.length >= buf.length) return;
+      totalBytes -= existing.length;
+      entries.delete(start);
+    }
+    entries.set(start, buf);
+    totalBytes += buf.length;
+    while (totalBytes > READ_CACHE_MAX_BYTES) {
+      let victimKey: number | undefined;
+      for (const key of entries.keys()) {
+        if (key !== 0) {
+          victimKey = key;
+          break;
+        }
+      }
+      if (victimKey === undefined) victimKey = entries.keys().next().value;
+      if (victimKey === undefined) break;
+      const old = entries.get(victimKey);
+      entries.delete(victimKey);
+      if (old) totalBytes -= old.length;
+    }
+  };
+
+  return {
+    size: file.size,
+    hlsUrl: file.hlsUrl,
+    onRead: file.onRead,
+    open: async (start, end, signal) => {
+      const hit = findCover(start, end);
+      if (hit && role) {
+        logger.debug(
+          {
+            role,
+            start,
+            end,
+            hitBytes: hit.length,
+            cacheHit: start + hit.length >= end ? 'full' : 'prefix',
+          },
+          'HLS loopback cache hit'
+        );
+      }
+      if (hit && start + hit.length >= end) {
+        return Object.assign(Readable.from([hit]), {
+          actualRange: { start, end },
+        });
+      }
+      if (hit && start + hit.length < end) {
+        let hitOffset = 0;
+        let tailOpened = false;
+        const extendHead =
+          start === 0 && hit.length < READ_CACHE_HEAD_MAX_BYTES;
+        const remaining = extendHead
+          ? READ_CACHE_HEAD_MAX_BYTES - hit.length
+          : 0;
+        const tailChunks: Buffer[] = [];
+        let tailBuffered = 0;
+        let tailCommitted = false;
+        let tailNetErr = false;
+        const commitTail = () => {
+          if (
+            !extendHead ||
+            tailCommitted ||
+            tailNetErr ||
+            tailBuffered === 0
+          ) {
+            return;
+          }
+          tailCommitted = true;
+          store(
+            0,
+            Buffer.concat([hit, ...tailChunks], hit.length + tailBuffered)
+          );
+          tailChunks.length = 0;
+        };
+        let upstream:
+          | (Readable & { actualRange?: { start: number; end: number } })
+          | undefined;
+        let stream!: Readable & {
+          actualRange?: { start: number; end: number };
+        };
+        const onAbort = () => stream.destroy();
+        stream = new Readable({
+          read() {
+            if (hitOffset < hit.length) {
+              const next = Math.min(hit.length, hitOffset + 64 * 1024);
+              const slice = hit.subarray(hitOffset, next);
+              hitOffset = next;
+              this.push(slice);
+              return;
+            }
+            if (upstream) {
+              upstream.resume();
+              return;
+            }
+            if (tailOpened || signal.aborted) {
+              if (signal.aborted && !this.destroyed) this.destroy();
+              return;
+            }
+            tailOpened = true;
+            file
+              .open(start + hit.length, end, signal)
+              .then((up) => {
+                if (stream.destroyed) {
+                  up.destroy();
+                  return;
+                }
+                upstream = up;
+                up.on('data', (chunk: Buffer) => {
+                  if (extendHead && !tailCommitted) {
+                    if (tailBuffered + chunk.length >= remaining) {
+                      const needed = remaining - tailBuffered;
+                      if (needed > 0) tailChunks.push(chunk.subarray(0, needed));
+                      tailBuffered = remaining;
+                      commitTail();
+                    } else {
+                      tailChunks.push(chunk);
+                      tailBuffered += chunk.length;
+                    }
+                  }
+                  if (!stream.push(chunk)) up.pause();
+                });
+                up.on('end', () => {
+                  commitTail();
+                  stream.push(null);
+                });
+                up.on('error', (err) => {
+                  if (!signal.aborted) tailNetErr = true;
+                  if (!stream.destroyed) stream.destroy(err);
+                });
+              })
+              .catch((err) => {
+                if (!stream.destroyed) stream.destroy(err);
+              });
+          },
+          destroy(err, cb) {
+            signal.removeEventListener('abort', onAbort);
+            upstream?.destroy();
+            commitTail();
+            cb(err);
+          },
+        }) as Readable & { actualRange?: { start: number; end: number } };
+        signal.addEventListener('abort', onAbort, { once: true });
+        stream.actualRange = { start, end };
+        return stream;
+      }
+
+      const upstream = await file.open(start, end, signal);
+      const actualStart = upstream.actualRange?.start ?? start;
+      const isHead = actualStart === 0;
+      const headPrefix = !isHead ? entries.get(0) : undefined;
+      const extendsHead =
+        !isHead &&
+        headPrefix !== undefined &&
+        actualStart === headPrefix.length &&
+        headPrefix.length < READ_CACHE_HEAD_MAX_BYTES;
+      const maxBytes = isHead
+        ? READ_CACHE_HEAD_MAX_BYTES
+        : extendsHead
+          ? READ_CACHE_HEAD_MAX_BYTES
+          : READ_CACHE_NONHEAD_MAX_BYTES;
+      const chunks: Buffer[] = [];
+      let buffered = extendsHead ? headPrefix!.length : 0;
+      let overflowed = false;
+      let committed = false;
+      let networkError = false;
+      const commit = () => {
+        if (committed || overflowed) return;
+        if (extendsHead) {
+          if (chunks.length === 0) return;
+          committed = true;
+          const merged = Buffer.concat([headPrefix!, ...chunks], buffered);
+          chunks.length = 0;
+          store(0, merged);
+          return;
+        }
+        if (chunks.length === 0) return;
+        committed = true;
+        const merged = Buffer.concat(chunks, buffered);
+        chunks.length = 0;
+        store(actualStart, merged);
+      };
+      const tee = new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          if (!committed && !overflowed) {
+            if (isHead) {
+              if (buffered + chunk.length >= maxBytes) {
+                const needed = maxBytes - buffered;
+                if (needed > 0) chunks.push(chunk.subarray(0, needed));
+                buffered = maxBytes;
+                commit();
+              } else {
+                chunks.push(chunk);
+                buffered += chunk.length;
+              }
+            } else if (extendsHead) {
+              if (buffered + chunk.length >= maxBytes) {
+                const needed = maxBytes - buffered;
+                if (needed > 0) chunks.push(chunk.subarray(0, needed));
+                buffered = maxBytes;
+                commit();
+              } else {
+                chunks.push(chunk);
+                buffered += chunk.length;
+              }
+            } else if (buffered + chunk.length > maxBytes) {
+              overflowed = true;
+              chunks.length = 0;
+            } else {
+              chunks.push(chunk);
+              buffered += chunk.length;
+            }
+          }
+          done(null, chunk);
+        },
+        flush(done) {
+          commit();
+          done();
+        },
+        destroy(err, done) {
+          upstream.destroy();
+          if (!networkError && signal.aborted) commit();
+          done(err);
+        },
+      });
+      tee.on('error', () => {
+        if (!signal.aborted) networkError = true;
+      });
+      upstream.on('error', (err) => {
+        if (!signal.aborted) networkError = true;
+        if (!tee.destroyed) tee.destroy(err);
+      });
+      if (upstream.actualRange) {
+        (tee as Readable & { actualRange?: { start: number; end: number } }).actualRange =
+          upstream.actualRange;
+      }
+      return upstream.pipe(tee) as Readable & {
+        actualRange?: { start: number; end: number };
+      };
+    },
+  };
+}
+
 async function warmHead(reader: FileReader, signal: AbortSignal): Promise<void> {
   const size = reader.size;
   const end = Math.min(size > 0 ? size : WARM_HEAD_BYTES, WARM_HEAD_BYTES);
@@ -645,19 +933,32 @@ async function warmHead(reader: FileReader, signal: AbortSignal): Promise<void> 
   }
 }
 
-async function detectContainer(url: string, timeoutMs: number): Promise<'mp4' | 'mkv'> {
+async function detectContainer(
+  url: string,
+  timeoutMs: number
+): Promise<{ container: 'mp4' | 'mkv'; headChunk?: Buffer; fileSize?: number }> {
   const response = await fetch(url, {
-    headers: { Range: 'bytes=0-7' },
+    headers: { Range: 'bytes=0-131071' },
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (response.status !== 206) {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(`container probe returned ${response.status}, expected 206`);
   }
+  const match = /^bytes 0-(\d+)\/(\d+)$/.exec(
+    response.headers.get('content-range') ?? ''
+  );
   const bytes = Buffer.from(await response.arrayBuffer());
   if (bytes.length < 8) throw new Error('container probe is truncated');
-  if (bytes.toString('latin1', 4, 8) === 'ftyp') return 'mp4';
-  if (bytes.readUInt32BE(0) === 0x1a45dfa3) return 'mkv';
+  const fileSize = match ? Number(match[2]) : undefined;
+  const headChunk =
+    fileSize && Number.isSafeInteger(fileSize) && fileSize > 0 ? bytes : undefined;
+  if (bytes.toString('latin1', 4, 8) === 'ftyp') {
+    return { container: 'mp4', headChunk, fileSize };
+  }
+  if (bytes.readUInt32BE(0) === 0x1a45dfa3) {
+    return { container: 'mkv', headChunk, fileSize };
+  }
   throw new Error('unsupported container; expected MP4 or Matroska');
 }
 
@@ -1252,10 +1553,15 @@ async function prepareContent(ctx: SessionContext, videoLoopback: string): Promi
   try {
     let meta = await readMetadata(dir);
     if (!meta) {
-      const container = await detectContainer(videoLoopback, ctx.readTimeoutMs);
+      const probe = await detectContainer(videoLoopback, ctx.readTimeoutMs);
       const index =
-        container === 'mkv'
-          ? await extractMkvIndex(videoLoopback, { timeoutMs: ctx.readTimeoutMs })
+        probe.container === 'mkv'
+          ? await extractMkvIndex(videoLoopback, {
+              timeoutMs: ctx.readTimeoutMs,
+              initialHead: probe.headChunk,
+              fileSize: probe.fileSize,
+              readAheadBytes: 1024 * 1024,
+            })
           : await extractMp4Index(videoLoopback, { timeoutMs: ctx.readTimeoutMs });
       const plan = makeSegments(index.keyframes, index.duration, TARGET_SECONDS);
       const now = Date.now();

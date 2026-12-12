@@ -300,7 +300,16 @@ export async function extractMkvIndex(
   options: Mp4IndexOptions = {}
 ): Promise<MkvIndexResult> {
   const stats = options.stats ?? newStats();
-  const reader = new RangeReader(url, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, stats);
+  const reader = new RangeReader(
+    url,
+    options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    stats,
+    {
+      initialHead: options.initialHead,
+      fileSize: options.fileSize,
+      readAheadBytes: options.readAheadBytes ?? 0,
+    }
+  );
   await reader.head();
 
   const ebmlHeader = await readHeader(reader, 0);

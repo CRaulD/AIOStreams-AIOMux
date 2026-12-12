@@ -32,8 +32,8 @@ const HLS_MUX_TTL_MS = 6 * 60 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 5_000;
 /** Opening only learns size/range; it must not eat the probe's budget. */
 const OPEN_TIMEOUT_MS = 5_000;
-/** First video batch opens faster to fail over quickly on dead links. */
-const FIRST_VIDEO_OPEN_TIMEOUT_MS = 5_000;
+/** First video batch gets the stable Antigravity grace; fallbacks stay at 5s. */
+const FIRST_VIDEO_OPEN_TIMEOUT_MS = 8_000;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
 const MAX_AUDIO_INFLIGHT_PER_ORIGIN = 2;
@@ -1485,6 +1485,70 @@ function isTrustedAudioAddon(
   );
 }
 
+const SUBTITLED_ONLY_RE = /\b(legendado|legendada|subtitled|subbed)\b/i;
+const DUBBED_OR_MULTI_RE =
+  /\b(dublado|dublada|dub|dual[\s.-]?audio|dual|multi|nacional)\b/i;
+const MULTI_OR_DUAL_RE = /\b(multi|dual[\s.-]?audio|dual)\b/i;
+
+function isSubtitledOnlyAudio(
+  stream: ParsedStream,
+  targetLanguage?: string
+): boolean {
+  if (
+    targetLanguage &&
+    (stream.parsedFile?.audioTracks ?? []).some((track) =>
+      languageMatches(track.lang, targetLanguage)
+    )
+  ) {
+    return false;
+  }
+  const text = [
+    stream.filename,
+    stream.folderName,
+    stream.parsedFile?.title,
+    stream.originalName,
+    stream.originalDescription,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return SUBTITLED_ONLY_RE.test(text) && !DUBBED_OR_MULTI_RE.test(text);
+}
+
+function isMultiOrDualAudio(stream: ParsedStream): boolean {
+  const langs = [
+    ...(stream.parsedFile?.languages ?? []),
+    ...(stream.parsedFile?.audioTracks ?? []).map((t) => t.lang ?? ''),
+  ].filter(Boolean);
+  if (langs.some((lang) => MULTI_OR_DUAL_RE.test(lang))) return true;
+  const text = [
+    stream.filename,
+    stream.folderName,
+    stream.parsedFile?.title,
+    stream.originalName,
+    stream.originalDescription,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return MULTI_OR_DUAL_RE.test(text);
+}
+
+function isPlausibleAudioCandidate(
+  stream: ParsedStream,
+  preferred: string[],
+  trustedAudioAddons: string[]
+): boolean {
+  if (preferred.every((target) => isSubtitledOnlyAudio(stream, target))) {
+    return false;
+  }
+  if (preferred.some((target) => hasTargetLanguage(stream, target))) {
+    return true;
+  }
+  if (isMultiOrDualAudio(stream)) {
+    return true;
+  }
+  return isTrustedAudioAddon(stream, trustedAudioAddons);
+}
+
 type ProbedVideoTrack = Extract<
   MediaInfoRecord['tracks'][number],
   { type: 'video' }
@@ -1845,6 +1909,8 @@ export interface StreamMergeOptions extends StreamMergePoolOptions {
   trustedAudioAddons?: string[];
   /** Keep the caller's (Sorter) video order instead of re-scoring candidates. */
   preserveVideoOrder?: boolean;
+  /** Start probing up to 3 plausible target-language audio candidates while video probes run. */
+  parallelAudioPrewarm?: boolean;
 }
 
 export async function selectMuxPairAsync(
@@ -1964,6 +2030,132 @@ async function selectMuxPairWithProbe(
       options.timeoutMs > VIDEO_PREFERENCE_GRACE_MS * 2)
       ? VIDEO_PREFERENCE_GRACE_MS
       : 0;
+  const prewarmController = options.parallelAudioPrewarm
+    ? new AbortController()
+    : undefined;
+  const prewarmSignal =
+    prewarmController && options.signal
+      ? AbortSignal.any([prewarmController.signal, options.signal])
+      : prewarmController?.signal ?? options.signal;
+  const prewarmInFlight = new Map<string, Promise<AudioTrackProbe>>();
+  const prewarmResolved = new Map<string, AudioTrackProbe>();
+  if (prewarmController && ranked.length > PROBE_CANDIDATES) {
+    const firstVideoUrls = new Set(
+      ranked
+        .slice(0, PROBE_CANDIDATES)
+        .map((s) => s.url)
+        .filter((u): u is string => Boolean(u))
+    );
+    const seenAudio = new Set<string>();
+    const prewarmPool = ranked
+      .filter((s) => {
+        if (!s.url || firstVideoUrls.has(s.url) || seenAudio.has(s.url)) {
+          return false;
+        }
+        if (
+          !isPlausibleAudioCandidate(
+            s,
+            preferred,
+            options.trustedAudioAddons ?? []
+          )
+        ) {
+          return false;
+        }
+        seenAudio.add(s.url);
+        return true;
+      })
+      .map((stream) => ({
+        stream,
+        priority: preferred.some((language) =>
+          hasTargetLanguage(stream, language)
+        )
+          ? 2
+          : isTrustedAudioAddon(stream, options.trustedAudioAddons ?? [])
+            ? 1
+            : 0,
+      }))
+      .sort(
+        (a, b) =>
+          b.priority - a.priority ||
+          compareScores(
+            audioScore(a.stream, a.priority, options.filters),
+            audioScore(b.stream, b.priority, options.filters)
+          )
+      )
+      .map(({ stream }) => stream);
+    const prewarmCandidates: ParsedStream[] = [];
+    const prewarmOrigins = new Set<string>();
+    for (const candidate of prewarmPool) {
+      if (prewarmCandidates.length >= 3) break;
+      const origin = candidate.url ? probeOrigin(candidate.url) : null;
+      if (origin && prewarmOrigins.has(origin)) continue;
+      if (origin) prewarmOrigins.add(origin);
+      prewarmCandidates.push(candidate);
+    }
+    if (prewarmCandidates.length < 3) {
+      const picked = new Set(prewarmCandidates);
+      for (const candidate of prewarmPool) {
+        if (prewarmCandidates.length >= 3) break;
+        if (picked.has(candidate)) continue;
+        prewarmCandidates.push(candidate);
+      }
+    }
+    for (const audio of prewarmCandidates) {
+      const p = probeAudioTrackIndex(
+        audio,
+        preferred,
+        undefined,
+        options.trustedAudioAddons,
+        prewarmSignal,
+        opened
+      );
+      prewarmInFlight.set(audio.url!, p);
+      p.then(
+        (value) => {
+          prewarmResolved.set(audio.url!, value);
+        },
+        () => {}
+      );
+    }
+  }
+  const probeAudioTrack = (
+    audio: ParsedStream,
+    signal?: AbortSignal
+  ): Promise<AudioTrackProbe> => {
+    const existing = audio.url ? prewarmInFlight.get(audio.url) : undefined;
+    if (existing) {
+      if (!signal) return existing;
+      if (signal.aborted) {
+        return Promise.reject(signal.reason ?? new Error('aborted'));
+      }
+      return new Promise<AudioTrackProbe>((resolve, reject) => {
+        const onAbort = () => {
+          signal.removeEventListener('abort', onAbort);
+          reject(signal.reason ?? new Error('aborted'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        existing.then(
+          (value) => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(value);
+          },
+          (error) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(error);
+          }
+        );
+      });
+    }
+    return probeAudioTrackIndex(
+      audio,
+      preferred,
+      undefined,
+      options.trustedAudioAddons,
+      signal,
+      opened
+    );
+  };
+  try {
   const {
     video,
     resolvedUrl: videoResolvedUrl,
@@ -2005,6 +2197,54 @@ async function selectMuxPairWithProbe(
   let selectedVideo: ParsedStream = video;
   let selectedVideoUrl = videoResolvedUrl;
   let videoDurationSec = streamDurationSeconds(video);
+
+  // Reuse the PT-BR track already present in the winning video without opening
+  // any external audio donor (probeMediaInfoCache was filled by the video probe).
+  const videoInfo = video.url ? probeMediaInfoCache.get(video.url) : undefined;
+  if (
+    videoInfo &&
+    isPlausibleAudioCandidate(video, preferred, options.trustedAudioAddons ?? [])
+  ) {
+    const selfAudio = selectAudioTrack(
+      videoInfo,
+      preferred,
+      isTrustedAudioAddon(video, options.trustedAudioAddons ?? [])
+    );
+    if (
+      selfAudio.result.hasAudio &&
+      selfAudio.result.index !== null &&
+      selfAudio.result.language !== null &&
+      !selfAudio.result.assumed
+    ) {
+      diag.selected(
+        video,
+        video,
+        selfAudio.result.index,
+        selfAudio.result.language
+      );
+      diag.emit('pair');
+      const resolvedVideo =
+        videoResolvedUrl && videoResolvedUrl !== video.url
+          ? { ...video, url: videoResolvedUrl }
+          : video;
+      logger.debug(
+        {
+          videoUrl: makeUrlLogSafe(video.url!),
+          videoFilename: video.filename,
+          audioTrackIndex: selfAudio.result.index,
+          audioLanguage: selfAudio.result.language,
+        },
+        'selectMuxPairAsync: winning video already has target audio, reusing'
+      );
+      return {
+        video: resolvedVideo,
+        audio: resolvedVideo,
+        audioTrackIndex: selfAudio.result.index,
+        audioLanguage: selfAudio.result.language,
+      };
+    }
+  }
+
   const audioRanked = rankMuxCandidates(
     streams.filter(
       (s) => (s.url || s.torrent?.infoHash) && isMergeAudioCandidate(s, options)
@@ -2024,10 +2264,18 @@ async function selectMuxPairWithProbe(
           ? 1
           : 0,
     }))
-    .map(({ stream, priority }) => ({
-      stream,
-      score: audioScore(stream, priority, options.filters),
-    }))
+    .map(({ stream, priority }) => {
+      const prewarmed = stream.url ? prewarmResolved.get(stream.url) : undefined;
+      const prewarmHit =
+        prewarmed &&
+        prewarmed.hasAudio &&
+        prewarmed.index !== null &&
+        prewarmed.language !== null;
+      return {
+        stream,
+        score: audioScore(stream, prewarmHit ? Math.max(priority, 2) + 1 : priority, options.filters),
+      };
+    })
     .sort((a, b) => compareScores(a.score, b.score))
     .map(({ stream }) => stream);
   let audioRemaining = audioPool;
@@ -2120,14 +2368,7 @@ async function selectMuxPairWithProbe(
     else options.signal?.addEventListener('abort', onParentAbort, { once: true });
     const timeout = setTimeout(() => controller.abort(new Error('audio_candidate_timeout')), AUDIO_CANDIDATE_TIMEOUT_MS);
     (timeout as any).unref?.();
-    const probing = probeAudioTrackIndex(
-      audio,
-      preferred,
-      undefined,
-      options.trustedAudioAddons,
-      controller.signal,
-      opened
-    );
+    const probing = probeAudioTrack(audio, controller.signal);
     const wrapped = probing.then(
       (value) => {
         results.set(audio, { status: 'fulfilled', value });
@@ -2429,6 +2670,9 @@ async function selectMuxPairWithProbe(
   );
   diag.emit('no_audio');
   return null;
+  } finally {
+    prewarmController?.abort();
+  }
 }
 
 type PendingMuxSelection = { selection: MuxPair | null } | { error: Error };

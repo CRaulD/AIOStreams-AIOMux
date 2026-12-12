@@ -348,6 +348,7 @@ export async function injectStreamMergeStreams(
       const pair = await selectMuxPairAsync(refreshedCandidates, {
         ...selectionOptions,
         timeoutMs: 15_000,
+        parallelAudioPrewarm: true,
       });
       if (!pair || videoHasTargetLanguage(pair.video, preferred, language)) {
         logger.warn(
@@ -386,6 +387,7 @@ export async function injectStreamMergeStreams(
       ...selectionOptions,
       timeoutMs:
         options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
+      parallelAudioPrewarm: true,
     });
     selectedPair = pair;
     return pair;
