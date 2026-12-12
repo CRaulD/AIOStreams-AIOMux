@@ -159,22 +159,22 @@ async function preloadMuxResolutions(
       if (!stream.url || !isStreamMerge(stream)) return;
       const sessionId = stream.url.match(/\/mux\/([^/]+)\/index\.m3u8$/)?.[1];
       if (!sessionId) return;
+      // Start warming the index immediately, in parallel with the selection.
+      // Awaiting muxRegistry.resolve() first would make the warm useless: the
+      // ~76s selection would finish before the ~9s index even started.
+      // warm=1 indexes only (deferBackground=true on the route); no ffmpeg.
+      const warmUrl = `${stream.url}?warm=1`;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 30_000);
+      timer.unref();
+      void fetch(warmUrl, { signal: ac.signal })
+        .catch(() => undefined)
+        .finally(() => clearTimeout(timer));
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const session = await muxRegistry.resolve(sessionId);
           if (session?.videoUrl && session.audioUrl) {
             confirmed.add(sessionId);
-            // Warm the HLS index in background so the first click doesn't pay
-            // the ~11s indexing cost. warm=1 indexes only (deferBackground=true
-            // on the route) and never spawns ffmpeg. Fire-and-forget; never log
-            // the signed URL.
-            const warmUrl = `${stream.url}?warm=1`;
-            const ac = new AbortController();
-            const timer = setTimeout(() => ac.abort(), 30_000);
-            timer.unref();
-            void fetch(warmUrl, { signal: ac.signal })
-              .catch(() => undefined)
-              .finally(() => clearTimeout(timer));
             return;
           }
         } catch {
