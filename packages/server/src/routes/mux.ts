@@ -97,6 +97,19 @@ function isAudioPromotionError(error: unknown): boolean {
   return /\b429\b/i.test(message) || /too many requests/i.test(message);
 }
 
+// A seek can retire the continuous background worker while a segment request
+// is in flight; the Antigravity route retried those transient races instead of
+// returning 502. The worker restarts at the requested index on the next try.
+function isTransientSegmentError(error: unknown): boolean {
+  const message = safeError(error);
+  return (
+    /superseded by seek/i.test(message) ||
+    /background HLS worker/i.test(message) ||
+    /This operation was aborted/i.test(message) ||
+    /AbortError/i.test(message)
+  );
+}
+
 async function resolveRouteSession(
   req: Request,
   res: Response
@@ -263,6 +276,7 @@ function hlsError(
  */
 const HLS_FOLLOW_WINDOW_SECONDS = 600;
 const HLS_SWEEP_MS = 60_000;
+const HLS_SEGMENT_TRANSIENT_RETRIES = 3;
 const HOLD_POLL_MS = 500;
 const HOLD_DEFAULT_MIN_SECONDS = 190;
 const HOLD_DEFAULT_MAX_MS = 150_000;
@@ -545,6 +559,7 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
     (await hlsFollowOpening.get(sessionId)) ??
     null;
   if (follow) {
+    let transientRetries = 0;
     for (;;) {
       try {
         if (segmentIndex >= follow.segments.length) {
@@ -587,6 +602,21 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
             if (!follow) break;
             continue;
           }
+        }
+        // A seek may retire the worker mid-request; retry on the restarted
+        // worker instead of failing the whole segment (Antigravity behaviour).
+        if (
+          !res.headersSent &&
+          follow &&
+          isTransientSegmentError(error) &&
+          transientRetries < HLS_SEGMENT_TRANSIENT_RETRIES
+        ) {
+          transientRetries++;
+          logger.debug(
+            { sessionId, segment: rawIndex, attempt: transientRetries },
+            'HLS segment retry after transient worker race'
+          );
+          continue;
         }
         failSegment(res, sessionId, rawIndex, error);
         return;
