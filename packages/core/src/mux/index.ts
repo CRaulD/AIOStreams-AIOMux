@@ -27,15 +27,17 @@ const logger = createLogger('mux');
 
 const MUX_TTL_MS = 10 * 60 * 1000;
 const HLS_MUX_TTL_MS = 6 * 60 * 60 * 1000;
-const PROBE_TIMEOUT_MS = 8_000;
+// Player startup watchdog is ~20s: a slow-to-open host must fail fast so the
+// next candidate confirms inside that window instead of stalling the playlist.
+const PROBE_TIMEOUT_MS = 5_000;
 /** Opening only learns size/range; it must not eat the probe's budget. */
-const OPEN_TIMEOUT_MS = 60_000;
+const OPEN_TIMEOUT_MS = 5_000;
 /** First video batch opens faster to fail over quickly on dead links. */
-const FIRST_VIDEO_OPEN_TIMEOUT_MS = 8_000;
+const FIRST_VIDEO_OPEN_TIMEOUT_MS = 5_000;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
 const MAX_AUDIO_INFLIGHT_PER_ORIGIN = 2;
-const VIDEO_PROBE_TIMEOUT_MS = 8_000;
+const VIDEO_PROBE_TIMEOUT_MS = 5_000;
 /** Grace for a better-ranked video candidate before a faster SDR sibling wins. */
 const VIDEO_PREFERENCE_GRACE_MS = 1_200;
 const DURATION_MATCH_TOLERANCE_S = 2;
@@ -1998,7 +2000,11 @@ async function selectMuxPairWithProbe(
   // Video uses the global score; audio uses language relevance, then the
   // audio preferred tier, then that score.
   diag.video(video);
-  const videoDurationSec = streamDurationSeconds(video);
+  // The duration-mismatch fallback below can swap in a same-resolution video;
+  // audio stays fixed. Keep narrowed locals for the emitted pair.
+  let selectedVideo: ParsedStream = video;
+  let selectedVideoUrl = videoResolvedUrl;
+  let videoDurationSec = streamDurationSeconds(video);
   const audioRanked = rankMuxCandidates(
     streams.filter(
       (s) => (s.url || s.torrent?.infoHash) && isMergeAudioCandidate(s, options)
@@ -2187,7 +2193,96 @@ async function selectMuxPairWithProbe(
     await Promise.allSettled([...inFlight.values()]);
   }
 
-  const winner = settledWinner ?? pickBestConfirmed();
+  let winner = settledWinner ?? pickBestConfirmed();
+
+  // A confirmed target-language audio can mismatch only the *first* confirmed
+  // video while a sibling of the same resolution matches it. Swap the video
+  // (never the audio) before the pair is pinned/emitted, using already opened
+  // candidates and cached durations so the selection budget is not spent on a
+  // second probe round. Exhaustion leaves the normal chunk-42 pending path.
+  const maybeSwapVideoForAudioDuration = () => {
+    if (!winner) {
+      // A >90s mismatch is held for the consensus path, so there is no normal
+      // winner. It is still the fixed audio donor this fallback must test.
+      const mismatch = [...consensusCandidates]
+        .filter((candidate) => candidate.probe.index !== null && candidate.probe.language !== null)
+        .sort((a, b) => a.diff - b.diff)[0];
+      if (!mismatch) return;
+      winner = mismatch.audio;
+    }
+    const settled = results.get(winner);
+    if (settled?.status !== 'fulfilled') return;
+    const audioSec = settled.value.duration ?? streamDurationSeconds(winner);
+    if (audioSec === undefined || videoDurationSec === undefined) return;
+    const assumed = Boolean(settled.value.assumed);
+    if (exceedsAudioDurationLimit(audioSec, videoDurationSec, assumed) === null) return;
+    const resolutionOf = (stream: ParsedStream) =>
+      (stream.url ? probeResolutionCache.get(stream.url) : undefined) ??
+      namedResolution(stream);
+    const selectedResolution = resolutionOf(selectedVideo);
+    if (!selectedResolution || selectedResolution <= 0) return;
+    const selectedIndex = ranked.indexOf(selectedVideo);
+    let swapped = false;
+    const alternates = ranked
+      .map((stream, index) => ({ stream, index }))
+      .filter(
+        ({ stream, index }) =>
+          stream !== selectedVideo &&
+          !!stream.url &&
+          index > selectedIndex &&
+          resolutionOf(stream) === selectedResolution &&
+          opened.has(stream.url) &&
+          streamDurationSeconds(stream) !== undefined
+      )
+      .map(({ stream, index }) => {
+        const durationSec = streamDurationSeconds(stream)!;
+        return { stream, index, durationSec, diff: Math.abs(durationSec - audioSec) };
+      })
+      .filter(
+        ({ durationSec }) =>
+          exceedsAudioDurationLimit(audioSec, durationSec, assumed) === null
+      )
+      .sort(
+        (a, b) =>
+          a.diff - b.diff ||
+          a.index - b.index ||
+          (a.stream.size ?? 0) - (b.stream.size ?? 0)
+      )
+      .slice(0, SAME_RES_VIDEO_FALLBACK_LIMIT);
+    for (const alternate of alternates) {
+      const resolved = alternate.stream.url
+        ? probeSnapshots.get(alternate.stream.url)?.resolvedUrl
+        : undefined;
+      logger.warn(
+        {
+          reason: 'duration_mismatch_video_fallback',
+          filename: alternate.stream.filename,
+          url: makeUrlLogSafe(alternate.stream.url!),
+          audioDurationSec: Math.round(audioSec * 100) / 100,
+          previousVideoDurationSec: Math.round(videoDurationSec * 100) / 100,
+          candidateDurationSec: Math.round(alternate.durationSec * 100) / 100,
+        },
+        'selectMuxPairAsync: switching video to same-resolution duration match'
+      );
+      selectedVideo = alternate.stream;
+      selectedVideoUrl = resolved;
+      videoDurationSec = alternate.durationSec;
+      diag.video(alternate.stream);
+      swapped = true;
+      break;
+    }
+    if (!swapped) {
+      logger.warn(
+        {
+          reason: 'duration_mismatch_video_fallback_exhausted',
+          selectedResolution,
+          attempted: alternates.length,
+        },
+        'selectMuxPairAsync: no same-resolution video matches the audio duration'
+      );
+    }
+  };
+  maybeSwapVideoForAudioDuration();
 
   const handleCandidate = (audio: ParsedStream): { accepted: boolean; backupAudios?: MuxAudioSource[] } => {
     const settled = results.get(audio);
@@ -2227,10 +2322,10 @@ async function selectMuxPairWithProbe(
     }
     audioCircuit.record(audio, null);
     diag.audio(audio, audioTrack);
-    diag.selected(video, audio, audioTrack.index, audioTrack.language);
+    diag.selected(selectedVideo, audio, audioTrack.index, audioTrack.language);
     diag.emit('pair');
     const backupAudios = collectBackupAudios(audio.url!, confirmedAudios);
-    logger.debug({ videoUrl: makeUrlLogSafe(video.url!), videoFilename: video.filename, audioUrl: makeUrlLogSafe(audio.url!), audioFilename: audio.filename, audioTrackIndex: audioTrack.index, audioLanguage: audioTrack.language, audioTrackLanguages: audioTrack.languages, audioDiagnostic: audioTrack.assumed ? 'assumed_unlabelled' : 'confirmed', ...(videoDurationSec !== undefined ? { videoDurationSec: Math.round(videoDurationSec * 100) / 100 } : {}), ...(audioDurationSec !== undefined ? { audioDurationSec: Math.round(audioDurationSec * 100) / 100 } : {}), ...(videoDurationSec !== undefined && audioDurationSec !== undefined ? { durationDiffSec: Math.round(Math.abs(videoDurationSec - audioDurationSec) * 100) / 100 } : {}), backupAudiosCount: backupAudios.length }, 'selectMuxPairAsync: mux pair selected: video + audio track');
+    logger.debug({ videoUrl: makeUrlLogSafe(selectedVideo.url!), videoFilename: selectedVideo.filename, audioUrl: makeUrlLogSafe(audio.url!), audioFilename: audio.filename, audioTrackIndex: audioTrack.index, audioLanguage: audioTrack.language, audioTrackLanguages: audioTrack.languages, audioDiagnostic: audioTrack.assumed ? 'assumed_unlabelled' : 'confirmed', ...(videoDurationSec !== undefined ? { videoDurationSec: Math.round(videoDurationSec * 100) / 100 } : {}), ...(audioDurationSec !== undefined ? { audioDurationSec: Math.round(audioDurationSec * 100) / 100 } : {}), ...(videoDurationSec !== undefined && audioDurationSec !== undefined ? { durationDiffSec: Math.round(Math.abs(videoDurationSec - audioDurationSec) * 100) / 100 } : {}), backupAudiosCount: backupAudios.length }, 'selectMuxPairAsync: mux pair selected: video + audio track');
     return { accepted: true, backupAudios };
   };
 
@@ -2247,7 +2342,7 @@ async function selectMuxPairWithProbe(
       const settled = results.get(winner)!;
       const audioTrack = (settled as PromiseFulfilledResult<AudioTrackProbe>).value;
       return {
-        video: videoResolvedUrl && videoResolvedUrl !== video.url ? { ...video, url: videoResolvedUrl } : video,
+        video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url ? { ...winner, url: audioTrack.resolvedUrl } : winner,
         audioTrackIndex: audioTrack.index!,
         audioLanguage: audioTrack.language!,
@@ -2290,12 +2385,12 @@ async function selectMuxPairWithProbe(
       const lang = probe.language as string;
       audioCircuit.record(audio, null);
       diag.audio(audio, probe);
-      diag.selected(video, audio, idx, lang);
+      diag.selected(selectedVideo, audio, idx, lang);
       diag.emit('pair');
       const backupAudios = collectBackupAudios(audio.url!, confirmedAudios);
       logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_consensus_fallback', diffSec: Math.round(Math.abs(consensusPick.dur - (videoDurationSec ?? consensusPick.dur)) * 100) / 100, donors: uniq.length }, 'selectMuxPairAsync: using <=300s confirmed consensus audio');
       return {
-        video: videoResolvedUrl && videoResolvedUrl !== video.url ? { ...video, url: videoResolvedUrl } : video,
+        video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: probe.resolvedUrl && probe.resolvedUrl !== audio.url ? { ...audio, url: probe.resolvedUrl } : audio,
         audioTrackIndex: idx,
         audioLanguage: lang,
