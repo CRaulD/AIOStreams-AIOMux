@@ -827,12 +827,13 @@ export async function openProbedInput(
   url: string,
   signal: AbortSignal,
   headers?: Record<string, string>,
-  readCap?: number
+  readCap?: number,
+  useBlockCache = true
 ) {
   try {
     const file = await httpReader(url, signal, headers, { readCap });
     return {
-      file: file.hlsUrl ? file : withBlockCache(file),
+      file: file.hlsUrl || !useBlockCache ? file : withBlockCache(file),
       sequential: false,
     };
   } catch (err) {
@@ -887,7 +888,7 @@ async function probeRealResolution(
       cached: false,
     });
     try {
-      input = await muxProbe.open(url, signal, headers);
+      input = await muxProbe.open(url, signal, headers, undefined, !/\.m3u8(\?|#|$)/i.test(url));
     } catch (error) {
       const reason =
         isAbortError(error) ||
@@ -1586,7 +1587,7 @@ async function probeAudioTrackIndex(
       cached: false,
     });
     input = await muxProbe
-      .open(url, signal, headers)
+      .open(url, signal, headers, undefined, !/\.m3u8(\?|#|$)/i.test(url))
       .catch((error) => {
         const reason =
           controller.signal.aborted && !parentSignal?.aborted

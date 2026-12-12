@@ -148,8 +148,7 @@ async function pingStreamUrls(
 
 /**
  * Confirm the mux pair for every Stream Merge HLS stream, retrying once on
- * failure, then warm its keyframe index without spawning ffmpeg (Phase A's
- * `?warm=1` returns 204). Returns the confirmed session ids.
+ * failure. Returns the confirmed session ids.
  */
 async function preloadMuxResolutions(
   streams: ParsedStream[]
@@ -165,13 +164,6 @@ async function preloadMuxResolutions(
           const session = await muxRegistry.resolve(sessionId);
           if (session?.videoUrl && session.audioUrl) {
             confirmed.add(sessionId);
-            const warmAbort = new AbortController();
-            const warmTimer = setTimeout(() => warmAbort.abort(), 15_000);
-            warmTimer.unref();
-            fetch(`${stream.url}?warm=1`, { signal: warmAbort.signal })
-              .then((response) => response.body?.cancel())
-              .catch(() => undefined)
-              .finally(() => clearTimeout(warmTimer));
             return;
           }
         } catch {
