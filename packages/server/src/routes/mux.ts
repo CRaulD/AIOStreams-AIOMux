@@ -69,6 +69,34 @@ async function openMuxInput(
 type MuxSession = NonNullable<ReturnType<typeof muxRegistry.get>>;
 type Ffmpeg = ReturnType<typeof spawnFfmpegMux>;
 
+function promoteBackupAudio(
+  session: MuxSession,
+  reason: string,
+  sessionId: string,
+  filename: number | string
+): boolean {
+  const next = session.backupAudios?.shift();
+  if (!next) return false;
+  session.audioUrl = next.url;
+  session.audioHeaders = next.headers;
+  session.audioTrackIndex = next.trackIndex ?? session.audioTrackIndex;
+  logger.warn(
+    { sessionId, reason, filename: String(filename) },
+    'Stream Merge switching to backup audio donor'
+  );
+  return true;
+}
+
+function isAudioPromotionError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null) {
+    const status = (error as { statusCode?: number; status?: number }).statusCode
+      ?? (error as { status?: number }).status;
+    if (status === 429) return true;
+  }
+  const message = safeError(error);
+  return /\b429\b/i.test(message) || /too many requests/i.test(message);
+}
+
 async function resolveRouteSession(
   req: Request,
   res: Response
@@ -266,7 +294,8 @@ function canFollowSeek(session: MuxSession): boolean {
  */
 function getOrOpenFollowSeekSession(
   sessionId: string,
-  session: MuxSession
+  session: MuxSession,
+  deferBackground = false
 ): Promise<HlsSession | null> {
   if (!canFollowSeek(session)) return Promise.resolve(null);
   const existing = hlsFollowSessions.get(sessionId);
@@ -292,6 +321,7 @@ function getOrOpenFollowSeekSession(
         prefetchAhead: muxHlsPrefetchAhead(),
         background: true,
         backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
+        deferBackground,
       });
       // The mux session may have expired while the index was being built.
       if (!muxRegistry.get(sessionId)) {
@@ -457,7 +487,8 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
   res.on('close', onClientClose);
   try {
     // Warm requests only open the session/index; they never send the playlist.
-    const follow = await getOrOpenFollowSeekSession(sessionId, session);
+    // Both warm and normal playlist open deferred: the worker starts on first segment.
+    const follow = await getOrOpenFollowSeekSession(sessionId, session, true);
     if (abort.signal.aborted) return;
     if (warmOnly) {
       if (!follow) await getHlsIndex(session, abort.signal);
@@ -509,36 +540,57 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
 
   // A playlist request opens the follow-seek session; its segments are served
   // from that session. Without one, the stateless path below is unchanged.
-  const follow =
+  let follow =
     hlsFollowSessions.get(sessionId) ??
     (await hlsFollowOpening.get(sessionId)) ??
     null;
   if (follow) {
-    try {
-      if (segmentIndex >= follow.segments.length) {
-        res.status(404).json({ error: 'HLS segment not found' });
+    for (;;) {
+      try {
+        if (segmentIndex >= follow.segments.length) {
+          res.status(404).json({ error: 'HLS segment not found' });
+          return;
+        }
+        await follow.ensureBackground();
+        const segment = await follow.getSegment(segmentIndex);
+        if (res.destroyed) return;
+        // HLS players ask for whole segments (Range: bytes=0-). Partial ranges
+        // are ignored on purpose: the whole file is served with 200.
+        res
+          .status(200)
+          .set('accept-ranges', 'bytes')
+          .set('content-length', String(segment.size))
+          .set('cache-control', 'public, max-age=31536000, immutable')
+          .type('video/mp2t');
+        const body = createReadStream(segment.file);
+        res.on('close', () => body.destroy());
+        body.on('error', (error) =>
+          failSegment(res, sessionId, rawIndex, error)
+        );
+        body.pipe(res);
+        return;
+      } catch (error) {
+        if (
+          !res.headersSent &&
+          isAudioPromotionError(error) &&
+          session.backupAudios?.length
+        ) {
+          const promoted = promoteBackupAudio(
+            session,
+            safeError(error),
+            sessionId,
+            rawIndex
+          );
+          if (promoted) {
+            await closeHlsSession(sessionId);
+            follow = await getOrOpenFollowSeekSession(sessionId, session, true);
+            if (!follow) break;
+            continue;
+          }
+        }
+        failSegment(res, sessionId, rawIndex, error);
         return;
       }
-      const segment = await follow.getSegment(segmentIndex);
-      if (res.destroyed) return;
-      // HLS players ask for whole segments (Range: bytes=0-). Partial ranges
-      // are ignored on purpose: the whole file is served with 200.
-      res
-        .status(200)
-        .set('accept-ranges', 'bytes')
-        .set('content-length', String(segment.size))
-        .set('cache-control', 'public, max-age=31536000, immutable')
-        .type('video/mp2t');
-      const body = createReadStream(segment.file);
-      res.on('close', () => body.destroy());
-      body.on('error', (error) =>
-        failSegment(res, sessionId, rawIndex, error)
-      );
-      body.pipe(res);
-      return;
-    } catch (error) {
-      failSegment(res, sessionId, rawIndex, error);
-      return;
     }
   }
 

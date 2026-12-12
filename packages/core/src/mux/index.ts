@@ -203,15 +203,28 @@ class ProbeFailureError extends Error {
 }
 
 // ponytail: deferral com fallback por seleção/papel; política persistente só com telemetria real.
+const PROBE_CIRCUIT_TTL_MS = 120_000;
+
 class ProbeOriginCircuit {
   private readonly failures = new Map<string, number>();
-  private readonly deferred = new Set<string>();
+  private readonly deferredUntil = new Map<string, number>();
 
   constructor(private readonly role: 'video' | 'audio') {}
 
+  private isDeferredOrigin(origin: string): boolean {
+    const until = this.deferredUntil.get(origin);
+    if (until === undefined) return false;
+    if (until <= Date.now()) {
+      this.deferredUntil.delete(origin);
+      this.failures.set(origin, 0);
+      return false;
+    }
+    return true;
+  }
+
   private isDeferred(stream: ParsedStream): boolean {
     const origin = stream.url ? probeOrigin(stream.url) : null;
-    return origin !== null && this.deferred.has(origin);
+    return origin !== null && this.isDeferredOrigin(origin);
   }
 
   /** Prefer other origins, but never strand candidates when only deferred ones remain. */
@@ -231,7 +244,7 @@ class ProbeOriginCircuit {
       batch
         .map((stream) => (stream.url ? probeOrigin(stream.url) : null))
         .filter(
-          (origin): origin is string => !!origin && this.deferred.has(origin)
+          (origin): origin is string => !!origin && this.isDeferredOrigin(origin)
         )
     );
     for (const origin of origins) {
@@ -259,15 +272,15 @@ class ProbeOriginCircuit {
       reason !== 'probe_timeout'
     ) {
       this.failures.set(origin, 0);
-      this.deferred.delete(origin);
+      this.deferredUntil.delete(origin);
       return;
     }
     const failures = (this.failures.get(origin) ?? 0) + 1;
     this.failures.set(origin, failures);
-    if (failures === 3) {
-      this.deferred.add(origin);
+    if (failures >= 3 && !this.isDeferredOrigin(origin)) {
+      this.deferredUntil.set(origin, Date.now() + PROBE_CIRCUIT_TTL_MS);
       logger.warn(
-        { reason: 'probe_circuit_open', origin, role: this.role, failures: 3 },
+        { reason: 'probe_circuit_open', origin, role: this.role, failures },
         'selectMuxPairAsync: probe circuit open'
       );
     }
