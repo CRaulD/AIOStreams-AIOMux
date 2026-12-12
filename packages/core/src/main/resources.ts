@@ -164,6 +164,17 @@ async function preloadMuxResolutions(
           const session = await muxRegistry.resolve(sessionId);
           if (session?.videoUrl && session.audioUrl) {
             confirmed.add(sessionId);
+            // Warm the HLS index in background so the first click doesn't pay
+            // the ~11s indexing cost. warm=1 indexes only (deferBackground=true
+            // on the route) and never spawns ffmpeg. Fire-and-forget; never log
+            // the signed URL.
+            const warmUrl = `${stream.url}?warm=1`;
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), 30_000);
+            timer.unref();
+            void fetch(warmUrl, { signal: ac.signal })
+              .catch(() => undefined)
+              .finally(() => clearTimeout(timer));
             return;
           }
         } catch {

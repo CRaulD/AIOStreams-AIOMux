@@ -481,17 +481,12 @@ export async function injectStreamMergeStreams(
         waitBudgetMs: options.waitBudgetMs,
         videoFilename: video.filename,
       },
-      'Stream Merge list wait budget elapsed, injecting pending stream while selection continues in background'
+      'Stream Merge list wait budget elapsed; selection continues in background and no pending card is injected'
     );
-    const pending = buildServerOrHlsMergeStream(
-      video,
-      sessionId,
-      baseUrl,
-      label,
-      mode,
-      pinToTop
-    );
-    return options.onlyMerged ? [pending] : [...streams, pending];
+    // No pending card: exposing a clickable-but-not-ready HLS merge lets the
+    // player hit the 20s startup watchdog before indexing/selection finishes.
+    // The selection keeps running in the registry; next listing returns confirmed.
+    return streams;
   }
 
   logger.info(

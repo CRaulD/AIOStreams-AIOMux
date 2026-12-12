@@ -1093,7 +1093,7 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     };
   }
 
-  it('injects a pending card after the wait budget and continues the same probes', async (t) => {
+  it('does not inject a pending card after the wait budget but continues the same probes', async (t) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -1128,6 +1128,9 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     const audio = port1Audio('Portuguese', 'por');
     audio.url = `${base}/audio.mkv`;
     const started = Date.now();
+    const sessionsBefore = new Set(
+      [...((muxRegistry as unknown as { sessions: Map<string, unknown> }).sessions.keys())]
+    );
     let result: ParsedStream[] = [];
     try {
       result = await injectStreamMergeStreams(
@@ -1146,16 +1149,21 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     }
     const elapsed = Date.now() - started;
     assert.ok(elapsed < 2_000, `listing returned within the budget (${elapsed}ms)`);
-    assert.equal(result.length, 3);
-    const merged = findMerge(result);
-    assert.ok(merged);
-    assert.match(merged.url!, /\/mux\/[0-9a-f-]+\/index\.m3u8$/);
-    assert.match(merged.originalDescription!, /Stream Merge pending/);
+    // No clickable pending card on HLS timeout: avoids the player's 20s startup
+    // watchdog firing before indexing/selection finishes. The next listing will
+    // return the confirmed card from the registry/cache.
+    assert.deepEqual(result, [video, audio]);
+    assert.equal(findMerge(result), undefined);
     // The singleshot probes started on the resolve, before the timeout.
     assert.equal(opened.filter((url) => url === video.url).length, 1);
     assert.equal(opened.filter((url) => url === audio.url).length, 1);
 
-    const ready = await resolveMerge(merged);
+    // Selection continued in background (no restart) and confirmed the pair.
+    const newSessionIds = [
+      ...((muxRegistry as unknown as { sessions: Map<string, unknown> }).sessions.keys()),
+    ].filter((id) => !sessionsBefore.has(id));
+    assert.equal(newSessionIds.length, 1);
+    const ready = await muxRegistry.resolve(newSessionIds[0]!);
     assert.ok(ready);
     assert.equal(ready.videoUrl, video.url);
     assert.equal(ready.audioUrl, audio.url);
