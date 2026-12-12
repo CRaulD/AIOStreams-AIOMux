@@ -582,11 +582,10 @@ describe('audio language and batch completion (Fase 39)', () => {
 
     assert.ok(pair);
     assert.equal(pair.audio, fast);
-    assert.deepEqual(siblingAbortSignals, [true, true]);
-    assert.deepEqual(
-      new Set(aborted),
-      new Set([slowHigher.url, slowLower.url])
-    );
+    // Sliding-window + MAX_AUDIO_INFLIGHT_PER_ORIGIN=2: same-origin pool starts
+    // 2 candidates (slowHigher + fast). Fast wins; only slowHigher was in-flight to abort.
+    assert.deepEqual(siblingAbortSignals, [true]);
+    assert.deepEqual(new Set(aborted), new Set([slowHigher.url]));
     assert.equal(parent.signal.aborted, false);
     assert.equal(rejectionLogs.length, 0);
     assert.equal(circuits.filter((event) => event.role === 'audio').length, 0);

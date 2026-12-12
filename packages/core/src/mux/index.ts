@@ -30,16 +30,23 @@ const HLS_MUX_TTL_MS = 6 * 60 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 8_000;
 /** Opening only learns size/range; it must not eat the probe's budget. */
 const OPEN_TIMEOUT_MS = 60_000;
+/** First video batch opens faster to fail over quickly on dead links. */
+const FIRST_VIDEO_OPEN_TIMEOUT_MS = 8_000;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
+const MAX_AUDIO_INFLIGHT_PER_ORIGIN = 2;
 const VIDEO_PROBE_TIMEOUT_MS = 8_000;
 /** Grace for a better-ranked video candidate before a faster SDR sibling wins. */
 const VIDEO_PREFERENCE_GRACE_MS = 1_200;
 const DURATION_MATCH_TOLERANCE_S = 2;
 /** Wait for a duration-matching sibling before accepting a confirmed mismatch. */
 const AUDIO_DURATION_GRACE_MS = 1_200;
+const AUDIO_CANDIDATE_TIMEOUT_MS = 6_000;
+const AUDIO_QUALITY_GRACE_MS = 1_000;
 const MAX_AUDIO_DURATION_DIFF_S = 90;
 const MAX_UNLABELLED_AUDIO_DURATION_DIFF_S = 15;
+const SAME_RES_VIDEO_FALLBACK_LIMIT = 2;
+const MAX_FALLBACK_AUDIO_DURATION_DIFF_S = 300;
 
 export const DEFAULT_HLS_CACHE_MAX_BYTES = 5 * 1024 ** 3;
 
@@ -211,6 +218,13 @@ class ProbeOriginCircuit {
 
   constructor(private readonly role: 'video' | 'audio') {}
 
+  /** True when this origin has already hit the strike cap (would be deferred). */
+  wouldExceedStrikeCap(stream: ParsedStream): boolean {
+    const origin = stream.url ? probeOrigin(stream.url) : null;
+    if (origin === null) return false;
+    return (this.failures.get(origin) ?? 0) >= 3;
+  }
+
   private isDeferredOrigin(origin: string): boolean {
     const until = this.deferredUntil.get(origin);
     if (until === undefined) return false;
@@ -259,6 +273,19 @@ class ProbeOriginCircuit {
       );
     }
     return batch;
+  }
+
+  /**
+   * Pick the next single candidate, preferring non-deferred origins and respecting
+   * the per-origin strike cap. Falls back to deferred origins only when nothing else remains.
+   */
+  takeNext(pool: ParsedStream[], exclude: Set<ParsedStream> = new Set()): ParsedStream | undefined {
+    const available = pool.filter((s) => !exclude.has(s) && !!s.url);
+    const primary = available.find((s) => !this.isDeferred(s) && !this.wouldExceedStrikeCap(s));
+    if (primary) return primary;
+    const relaxed = available.find((s) => !this.isDeferred(s));
+    if (relaxed) return relaxed;
+    return available.find((s) => true);
   }
 
   /** A completed probe resets the origin; only transport/probe failures strike. */
@@ -862,7 +889,8 @@ export const muxProbe = { open: openProbedInput, mediaInfo: probeMediaInfo };
 async function probeRealResolution(
   stream: ParsedStream,
   parentSignal?: AbortSignal,
-  opened?: Set<string>
+  opened?: Set<string>,
+  openTimeoutMs: number = OPEN_TIMEOUT_MS
 ): Promise<number | null> {
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
@@ -879,7 +907,7 @@ async function probeRealResolution(
   if (!reuseCache) {
     // A cold CDN spent the old shared 8s opening the file, so ffprobe started
     // already aborted; only the probe is on that clock now.
-    const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
+    const openTimeout = setTimeout(() => controller.abort(), openTimeoutMs);
     const openStarted = Date.now();
     mergeSnapshot(url, {
       openFailed: null,
@@ -1241,11 +1269,13 @@ async function selectVideoWithProbe(
         graceTimer.unref();
       }
     };
+    const batchOpenTimeoutMs = (attempted - batch.length) === 0 ? FIRST_VIDEO_OPEN_TIMEOUT_MS : OPEN_TIMEOUT_MS;
     const probes = batch.map((s, index) => {
       const probing = probeRealResolution(
         s,
         controller.signal,
-        opened
+        opened,
+        batchOpenTimeoutMs
       ).then(
         (real) => ({
           stream: s,
@@ -1998,282 +2028,282 @@ async function selectMuxPairWithProbe(
   let audioCandidatesAttempted = 0;
   const audioFailures: CandidateFailure[] = [];
   const audioCircuit = new ProbeOriginCircuit('audio');
-  const confirmedAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe }> =
-    [];
-  while (
-    audioRemaining.length > 0 &&
-    audioCandidatesAttempted < MAX_PROBE_CANDIDATES
-  ) {
-    throwIfSelectionAborted(options.signal, diag);
-    const batch = audioCircuit.take(
-      audioRemaining,
-      Math.min(
-        PROBE_CANDIDATES,
-        MAX_PROBE_CANDIDATES - audioCandidatesAttempted
-      )
-    );
-    const selected = new Set(batch);
-    audioRemaining = audioRemaining.filter((stream) => !selected.has(stream));
-    if (batch.length === 0) break;
-    audioCandidatesAttempted += batch.length;
-    for (const audio of batch)
-      diag.add(audio, 'audio', audioRanked.indexOf(audio) + 1);
+  const confirmedAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe }> = [];
+  const consensusCandidates: Array<{ audio: ParsedStream; probe: AudioTrackProbe; diff: number }> = [];
+
+  const audioChannelQuality = (s: ParsedStream): number => audioChannelsRank(s);
+
+  // Sliding-window audio pool: keep up to PROBE_CANDIDATES in flight, never more than
+  // MAX_AUDIO_INFLIGHT_PER_ORIGIN per origin. When a candidate fails, advance immediately.
+  const inFlight = new Map<ParsedStream, Promise<void>>();
+  const inFlightOrigins = new Map<string, number>();
+  const inFlightControllers = new Map<ParsedStream, AbortController>();
+  const results = new Map<ParsedStream, PromiseSettledResult<AudioTrackProbe>>();
+  const confirmed: ParsedStream[] = [];
+  let settledWinner: ParsedStream | null = null;
+  let qualityGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolvePool!: () => void;
+  const poolNotify = () => { try { resolvePool(); } catch { /* noop */ } };
+  let poolWait = new Promise<void>((r) => { resolvePool = r; });
+  const resetPoolWait = () => { poolWait = new Promise<void>((r) => { resolvePool = r; }); };
+  const abortInFlightExcept = (keep?: ParsedStream | null) => {
+    for (const [s, c] of inFlightControllers.entries()) {
+      if (keep && s === keep) continue;
+      try { c.abort(); } catch { /* noop */ }
+    }
+  };
+
+  const originOf = (s: ParsedStream) => (s.url ? probeOrigin(s.url) : null);
+  const canStart = (s: ParsedStream) => {
+    const o = originOf(s);
+    if (!o) return true;
+    return (inFlightOrigins.get(o) ?? 0) < MAX_AUDIO_INFLIGHT_PER_ORIGIN;
+  };
+  const incOrigin = (s: ParsedStream) => { const o = originOf(s); if (o) inFlightOrigins.set(o, (inFlightOrigins.get(o) ?? 0) + 1); };
+  const decOrigin = (s: ParsedStream) => { const o = originOf(s); if (o) inFlightOrigins.set(o, Math.max(0, (inFlightOrigins.get(o) ?? 1) - 1)); };
+
+  const pickBestConfirmed = (): ParsedStream | null => {
+    if (confirmed.length === 0) return null;
+    return [...confirmed].sort((a, b) => {
+      const resA = results.get(a);
+      const resB = results.get(b);
+      const durA = resA?.status === 'fulfilled' ? (resA.value.duration ?? streamDurationSeconds(a)) : streamDurationSeconds(a);
+      const durB = resB?.status === 'fulfilled' ? (resB.value.duration ?? streamDurationSeconds(b)) : streamDurationSeconds(b);
+      const cA = durationCloseness(durA, videoDurationSec);
+      const cB = durationCloseness(durB, videoDurationSec);
+      const qA = audioChannelQuality(a);
+      const qB = audioChannelQuality(b);
+      return cA.tier - cB.tier || cA.diff - cB.diff || qB - qA || audioRanked.indexOf(a) - audioRanked.indexOf(b);
+    })[0]!;
+  };
+
+  const maybeResolveOnQualityGrace = () => {
+    if (settledWinner || qualityGraceTimer) return;
+    const best = pickBestConfirmed();
+    if (!best) return;
+    const bestRes = results.get(best);
+    const bestDur = bestRes?.status === 'fulfilled' ? (bestRes.value.duration ?? streamDurationSeconds(best)) : streamDurationSeconds(best);
+    const bestClose = durationCloseness(bestDur, videoDurationSec);
+    if (bestClose.tier > 1) return;
+    const bestQ = audioChannelQuality(best);
+    const higherInFlight = [...inFlight.keys()].some((s) => audioChannelQuality(s) > Math.max(bestQ, 0));
+    if (bestQ > 0 && bestQ <= 2 && higherInFlight) {
+      qualityGraceTimer = setTimeout(() => {
+        qualityGraceTimer = undefined;
+        const b = pickBestConfirmed();
+        if (b && !settledWinner) { settledWinner = b; abortInFlightExcept(b); poolNotify(); }
+      }, AUDIO_QUALITY_GRACE_MS);
+      (qualityGraceTimer as any).unref?.();
+      return;
+    }
+    // If nothing higher in flight, or best is already good quality, accept now.
+    settledWinner = best;
+    abortInFlightExcept(best);
+    poolNotify();
+  };
+
+  const startOne = (audio: ParsedStream) => {
+    if (inFlight.has(audio)) return;
+    audioCandidatesAttempted += 1;
+    diag.add(audio, 'audio', audioRanked.indexOf(audio) + 1);
+    incOrigin(audio);
     const controller = new AbortController();
+    inFlightControllers.set(audio, controller);
     const onParentAbort = () => controller.abort(options.signal?.reason);
     if (options.signal?.aborted) onParentAbort();
-    else
-      options.signal?.addEventListener('abort', onParentAbort, { once: true });
-    const results: (PromiseSettledResult<AudioTrackProbe> | undefined)[] = [];
-    const confirmed: number[] = [];
-    let settledWinner = false;
-    let graceTimer: ReturnType<typeof setTimeout> | undefined;
-    let resolveWinner!: (index: number | null) => void;
-    const winnerPromise = new Promise<number | null>((resolve) => {
-      resolveWinner = (index) => {
-        if (settledWinner) return;
-        settledWinner = true;
-        if (graceTimer) clearTimeout(graceTimer);
-        resolve(index);
-      };
-    });
-    const pickBestConfirmed = (): number | null => {
-      if (confirmed.length === 0) return null;
-      return [...confirmed].sort((a, b) => {
-        const resA = results[a];
-        const resB = results[b];
-        const durA =
-          resA?.status === 'fulfilled'
-            ? (resA.value.duration ?? streamDurationSeconds(batch[a]))
-            : streamDurationSeconds(batch[a]);
-        const durB =
-          resB?.status === 'fulfilled'
-            ? (resB.value.duration ?? streamDurationSeconds(batch[b]))
-            : streamDurationSeconds(batch[b]);
-        const cA = durationCloseness(durA, videoDurationSec);
-        const cB = durationCloseness(durB, videoDurationSec);
-        return cA.tier - cB.tier || cA.diff - cB.diff || a - b;
-      })[0]!;
-    };
-    const probes = batch.map((audio, index) => {
-      const probing = probeAudioTrackIndex(
-        audio,
-        preferred,
-        undefined,
-        options.trustedAudioAddons,
-        controller.signal,
-        opened
-      );
-      probing.then(
-        (value) => {
-          results[index] = { status: 'fulfilled', value };
-          if (value.hasAudio && (value.index !== null || value.assumed)) {
-            const audioDur = value.duration ?? streamDurationSeconds(audio);
-            if (
-              exceedsAudioDurationLimit(
-                audioDur,
-                videoDurationSec,
-                Boolean(value.assumed)
-              ) === null
-            ) {
-              confirmed.push(index);
-              const closeness = durationCloseness(audioDur, videoDurationSec);
-              if (closeness.tier <= 1) {
-                resolveWinner(index);
-              } else if (batch.length > 1 && !graceTimer && !settledWinner) {
-                // Confirmed mismatch: give a duration-matching sibling a
-                // short window instead of spending 90 s of playback on it.
-                graceTimer = setTimeout(() => {
-                  resolveWinner(pickBestConfirmed());
-                }, AUDIO_DURATION_GRACE_MS);
-                graceTimer.unref();
-              }
-            }
+    else options.signal?.addEventListener('abort', onParentAbort, { once: true });
+    const timeout = setTimeout(() => controller.abort(new Error('audio_candidate_timeout')), AUDIO_CANDIDATE_TIMEOUT_MS);
+    (timeout as any).unref?.();
+    const probing = probeAudioTrackIndex(
+      audio,
+      preferred,
+      undefined,
+      options.trustedAudioAddons,
+      controller.signal,
+      opened
+    );
+    const wrapped = probing.then(
+      (value) => {
+        results.set(audio, { status: 'fulfilled', value });
+        if (value.hasAudio && (value.index !== null || value.assumed)) {
+          const audioDur = value.duration ?? streamDurationSeconds(audio);
+          const limitDiff = exceedsAudioDurationLimit(audioDur, videoDurationSec, Boolean(value.assumed));
+          if (limitDiff === null) {
+            confirmed.push(audio);
+            confirmedAudios.push({ audio, probe: value });
+            maybeResolveOnQualityGrace();
+          } else if (Math.abs((audioDur ?? 0) - (videoDurationSec ?? 0)) <= MAX_FALLBACK_AUDIO_DURATION_DIFF_S) {
+            // Keep as consensus candidate (<=300s) for fallback.
+            consensusCandidates.push({ audio, probe: value, diff: limitDiff });
           }
-        },
-        (reason) => {
-          results[index] = { status: 'rejected', reason };
         }
-      );
-      return probing;
+      },
+      (reason) => {
+        results.set(audio, { status: 'rejected', reason });
+      }
+    ).finally(() => {
+      clearTimeout(timeout);
+      options.signal?.removeEventListener('abort', onParentAbort);
+      inFlight.delete(audio);
+      inFlightControllers.delete(audio);
+      decOrigin(audio);
+      // Advance immediately past a slow/failed candidate.
+      poolNotify();
     });
-    const allSettled = Promise.allSettled(probes);
-    void allSettled.then(() => resolveWinner(pickBestConfirmed()));
-    const winner = await winnerPromise;
-    if (graceTimer) clearTimeout(graceTimer);
-    options.signal?.removeEventListener('abort', onParentAbort);
-    throwIfSelectionAborted(options.signal, diag);
-    if (winner !== null) {
-      for (const [index, result] of results.entries()) {
-        if (index === winner || !result) continue;
-        const probe = result.status === 'fulfilled' ? result.value : undefined;
-        const statusOverride =
-          probe &&
-          probe.hasAudio &&
-          probe.index !== null &&
-          probe.language !== null &&
-          exceedsAudioDurationLimit(
-            probe.duration ?? streamDurationSeconds(batch[index]),
-            videoDurationSec,
-            Boolean(probe.assumed)
-          ) !== null
-            ? 'duration_mismatch'
-            : undefined;
-        diag.audio(batch[index], probe, statusOverride);
-      }
-      controller.abort();
+    inFlight.set(audio, wrapped);
+  };
+
+  const tryFill = () => {
+    while (inFlight.size < PROBE_CANDIDATES && audioCandidatesAttempted < MAX_PROBE_CANDIDATES) {
+      const next = audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s) && !audioCircuit.wouldExceedStrikeCap(s));
+      const nextRelaxed = next ?? audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s));
+      const pick = nextRelaxed;
+      if (!pick) break;
+      // Remove from remaining so we don't pick again.
+      audioRemaining = audioRemaining.filter((s) => s !== pick);
+      startOne(pick);
     }
-    const probed = winner === null ? await allSettled : results;
-    for (const i of winner === null ? batch.keys() : [winner]) {
-      const audio = batch[i];
-      const settled = probed[i]!;
-      if (settled.status === 'rejected') {
-        const reason =
-          settled.reason instanceof AudioTrackProbeError
-            ? settled.reason.reason
-            : 'probe_failed';
-        audioCircuit.record(audio, reason);
-        audioFailures.push({
-          filename: audio.filename,
-          url: makeUrlLogSafe(audio.url!),
-          reason,
-          kind: reason,
-        });
-        diag.audio(audio, undefined);
-        logger.warn(
-          { filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason },
-          'selectMuxPairAsync: audio candidate rejected'
-        );
-        continue;
-      }
-      const audioTrack = settled.value;
-      if (!audioTrack.hasAudio) {
-        audioCircuit.record(audio, 'no_audio_track');
-        audioFailures.push({
-          filename: audio.filename,
-          url: makeUrlLogSafe(audio.url!),
-          reason: 'no_audio_track',
-        });
-        diag.audio(audio, audioTrack);
-        logger.warn(
-          {
-            filename: audio.filename,
-            url: makeUrlLogSafe(audio.url!),
-            reason: 'no_audio_track',
-          },
-          'selectMuxPairAsync: audio candidate rejected'
-        );
-        continue;
-      }
-      if (audioTrack.index === null || audioTrack.language === null) {
-        audioCircuit.record(audio, null);
-        audioFailures.push({
-          filename: audio.filename,
-          url: makeUrlLogSafe(audio.url!),
-          reason: 'no_matching_language',
-        });
-        diag.audio(audio, audioTrack);
-        logger.warn(
-          {
-            filename: audio.filename,
-            url: makeUrlLogSafe(audio.url!),
-            preferred,
-            reason: 'no_matching_language',
-          },
-          'selectMuxPairAsync: audio candidate rejected'
-        );
-        continue;
-      }
-      const audioDurationSec =
-        audioTrack.duration ?? streamDurationSeconds(audio);
-      const durationDiff = exceedsAudioDurationLimit(
-        audioDurationSec,
-        videoDurationSec,
-        Boolean(audioTrack.assumed)
-      );
-      if (durationDiff !== null) {
-        audioCircuit.record(audio, null);
-        audioFailures.push({
-          filename: audio.filename,
-          url: makeUrlLogSafe(audio.url!),
-          reason: 'duration_mismatch',
-        });
-        diag.audio(audio, audioTrack, 'duration_mismatch');
-        logger.warn(
-          {
-            filename: audio.filename,
-            url: makeUrlLogSafe(audio.url!),
-            videoDurationSec:
-              videoDurationSec !== undefined
-                ? Math.round(videoDurationSec * 100) / 100
-                : undefined,
-            audioDurationSec:
-              audioDurationSec !== undefined
-                ? Math.round(audioDurationSec * 100) / 100
-                : undefined,
-            durationDiffSec: Math.round(durationDiff * 100) / 100,
-            assumedUnlabelled: Boolean(audioTrack.assumed),
-            reason: 'duration_mismatch',
-          },
-          'selectMuxPairAsync: audio candidate rejected'
-        );
-        continue;
-      }
-      audioCircuit.record(audio, null);
+  };
+
+  tryFill();
+  while (inFlight.size > 0 && !settledWinner) {
+    throwIfSelectionAborted(options.signal, diag);
+    if (inFlight.size === 0) break;
+    await Promise.race([poolWait, ...[...inFlight.values()]]);
+    resetPoolWait();
+    // If a failure freed a slot, fill immediately.
+    if (!settledWinner) tryFill();
+    // If nothing can be started but some are in flight, keep waiting.
+    if (!settledWinner && inFlight.size === 0 && audioRemaining.length > 0) tryFill();
+  }
+  if (qualityGraceTimer) { clearTimeout(qualityGraceTimer); qualityGraceTimer = undefined; }
+
+  // Drain remaining in-flight if we settled early.
+  if (settledWinner) {
+    // Let in-flight settle in background? No, we need their results for diag/consensus.
+    // Await them briefly by giving them a moment; but to keep it simple, just await all.
+    await Promise.allSettled([...inFlight.values()]);
+  } else {
+    await Promise.allSettled([...inFlight.values()]);
+  }
+
+  const winner = settledWinner ?? pickBestConfirmed();
+
+  const handleCandidate = (audio: ParsedStream): { accepted: boolean; backupAudios?: MuxAudioSource[] } => {
+    const settled = results.get(audio);
+    if (!settled) return { accepted: false };
+    if (settled.status === 'rejected') {
+      const reason = settled.reason instanceof AudioTrackProbeError ? settled.reason.reason : 'probe_failed';
+      audioCircuit.record(audio, reason);
+      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason, kind: reason });
+      diag.audio(audio, undefined);
+      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason }, 'selectMuxPairAsync: audio candidate rejected');
+      return { accepted: false };
+    }
+    const audioTrack = settled.value;
+    if (!audioTrack.hasAudio) {
+      audioCircuit.record(audio, 'no_audio_track');
+      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_audio_track' });
       diag.audio(audio, audioTrack);
-      diag.selected(video, audio, audioTrack.index, audioTrack.language);
-      diag.emit('pair');
-      for (const index of confirmed) {
-        const result = results[index];
-        if (result?.status === 'fulfilled') {
-          confirmedAudios.push({ audio: batch[index], probe: result.value });
+      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_audio_track' }, 'selectMuxPairAsync: audio candidate rejected');
+      return { accepted: false };
+    }
+    if (audioTrack.index === null || audioTrack.language === null) {
+      audioCircuit.record(audio, null);
+      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_matching_language' });
+      diag.audio(audio, audioTrack);
+      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), preferred, reason: 'no_matching_language' }, 'selectMuxPairAsync: audio candidate rejected');
+      return { accepted: false };
+    }
+    const audioDurationSec = audioTrack.duration ?? streamDurationSeconds(audio);
+    const durationDiff = exceedsAudioDurationLimit(audioDurationSec, videoDurationSec, Boolean(audioTrack.assumed));
+    if (durationDiff !== null) {
+      // Allow <=300s only via consensus path handled below.
+      audioCircuit.record(audio, null);
+      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_mismatch' });
+      diag.audio(audio, audioTrack, 'duration_mismatch');
+      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), videoDurationSec: videoDurationSec !== undefined ? Math.round(videoDurationSec * 100) / 100 : undefined, audioDurationSec: audioDurationSec !== undefined ? Math.round(audioDurationSec * 100) / 100 : undefined, durationDiffSec: Math.round(durationDiff * 100) / 100, assumedUnlabelled: Boolean(audioTrack.assumed), reason: 'duration_mismatch' }, 'selectMuxPairAsync: audio candidate rejected');
+      return { accepted: false };
+    }
+    audioCircuit.record(audio, null);
+    diag.audio(audio, audioTrack);
+    diag.selected(video, audio, audioTrack.index, audioTrack.language);
+    diag.emit('pair');
+    const backupAudios = collectBackupAudios(audio.url!, confirmedAudios);
+    logger.debug({ videoUrl: makeUrlLogSafe(video.url!), videoFilename: video.filename, audioUrl: makeUrlLogSafe(audio.url!), audioFilename: audio.filename, audioTrackIndex: audioTrack.index, audioLanguage: audioTrack.language, audioTrackLanguages: audioTrack.languages, audioDiagnostic: audioTrack.assumed ? 'assumed_unlabelled' : 'confirmed', ...(videoDurationSec !== undefined ? { videoDurationSec: Math.round(videoDurationSec * 100) / 100 } : {}), ...(audioDurationSec !== undefined ? { audioDurationSec: Math.round(audioDurationSec * 100) / 100 } : {}), ...(videoDurationSec !== undefined && audioDurationSec !== undefined ? { durationDiffSec: Math.round(Math.abs(videoDurationSec - audioDurationSec) * 100) / 100 } : {}), backupAudiosCount: backupAudios.length }, 'selectMuxPairAsync: mux pair selected: video + audio track');
+    return { accepted: true, backupAudios };
+  };
+
+  if (winner) {
+    // Mark non-winner results for diag.
+    for (const [audio, result] of results.entries()) {
+      if (audio === winner) continue;
+      const probe = result.status === 'fulfilled' ? result.value : undefined;
+      const statusOverride = probe && probe.hasAudio && probe.index !== null && probe.language !== null && exceedsAudioDurationLimit(probe.duration ?? streamDurationSeconds(audio), videoDurationSec, Boolean(probe.assumed)) !== null ? 'duration_mismatch' : undefined;
+      diag.audio(audio, probe, statusOverride);
+    }
+    const outcome = handleCandidate(winner);
+    if (outcome.accepted) {
+      const settled = results.get(winner)!;
+      const audioTrack = (settled as PromiseFulfilledResult<AudioTrackProbe>).value;
+      return {
+        video: videoResolvedUrl && videoResolvedUrl !== video.url ? { ...video, url: videoResolvedUrl } : video,
+        audio: audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url ? { ...winner, url: audioTrack.resolvedUrl } : winner,
+        audioTrackIndex: audioTrack.index!,
+        audioLanguage: audioTrack.language!,
+        ...(outcome.backupAudios && outcome.backupAudios.length > 0 ? { backupAudios: outcome.backupAudios } : {}),
+      };
+    }
+  } else {
+    // No normal winner: evaluate all for diag/failures, then try consensus fallback.
+    for (const audio of [...results.keys()]) {
+      handleCandidate(audio);
+    }
+  }
+
+  // Consensus fallback: <=300s diff and >=2 distinct confirmed donor URLs agreeing within 2s.
+  if (consensusCandidates.length > 0) {
+    const byUrl = new Map<string, { audio: ParsedStream; probe: AudioTrackProbe; dur: number }>();
+    for (const c of consensusCandidates) {
+      if (c.probe.index === null || c.probe.language === null) continue;
+      const dur = c.probe.duration ?? streamDurationSeconds(c.audio);
+      if (dur === undefined) continue;
+      const u = c.probe.resolvedUrl ?? c.audio.url!;
+      if (!byUrl.has(u)) byUrl.set(u, { audio: c.audio, probe: c.probe, dur });
+    }
+    const uniq = [...byUrl.values()];
+    // find a cluster of >=2 agreeing within 2s
+    let consensusPick: { audio: ParsedStream; probe: AudioTrackProbe; dur: number } | null = null;
+    for (let i = 0; i < uniq.length && !consensusPick; i++) {
+      for (let j = i + 1; j < uniq.length; j++) {
+        if (Math.abs(uniq[i].dur - uniq[j].dur) <= DURATION_MATCH_TOLERANCE_S) {
+          // pick the one closer to video
+          const vd = videoDurationSec ?? uniq[i].dur;
+          consensusPick = Math.abs(uniq[i].dur - vd) <= Math.abs(uniq[j].dur - vd) ? uniq[i] : uniq[j];
+          break;
         }
       }
+    }
+    if (consensusPick && consensusPick.probe.index !== null && consensusPick.probe.language !== null) {
+      const { audio, probe } = consensusPick;
+      const idx = probe.index as number;
+      const lang = probe.language as string;
+      audioCircuit.record(audio, null);
+      diag.audio(audio, probe);
+      diag.selected(video, audio, idx, lang);
+      diag.emit('pair');
       const backupAudios = collectBackupAudios(audio.url!, confirmedAudios);
-      logger.debug(
-        {
-          videoUrl: makeUrlLogSafe(video.url!),
-          videoFilename: video.filename,
-          audioUrl: makeUrlLogSafe(audio.url!),
-          audioFilename: audio.filename,
-          audioTrackIndex: audioTrack.index,
-          audioLanguage: audioTrack.language,
-          audioTrackLanguages: audioTrack.languages,
-          audioDiagnostic: audioTrack.assumed
-            ? 'assumed_unlabelled'
-            : 'confirmed',
-          ...(videoDurationSec !== undefined
-            ? { videoDurationSec: Math.round(videoDurationSec * 100) / 100 }
-            : {}),
-          ...(audioDurationSec !== undefined
-            ? { audioDurationSec: Math.round(audioDurationSec * 100) / 100 }
-            : {}),
-          ...(videoDurationSec !== undefined && audioDurationSec !== undefined
-            ? {
-                durationDiffSec:
-                  Math.round(
-                    Math.abs(videoDurationSec - audioDurationSec) * 100
-                  ) / 100,
-              }
-            : {}),
-          backupAudiosCount: backupAudios.length,
-        },
-        'selectMuxPairAsync: mux pair selected: video + audio track'
-      );
+      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_consensus_fallback', diffSec: Math.round(Math.abs(consensusPick.dur - (videoDurationSec ?? consensusPick.dur)) * 100) / 100, donors: uniq.length }, 'selectMuxPairAsync: using <=300s confirmed consensus audio');
       return {
-        video:
-          videoResolvedUrl && videoResolvedUrl !== video.url
-            ? { ...video, url: videoResolvedUrl }
-            : video,
-        audio:
-          audioTrack.resolvedUrl && audioTrack.resolvedUrl !== audio.url
-            ? { ...audio, url: audioTrack.resolvedUrl }
-            : audio,
-        audioTrackIndex: audioTrack.index,
-        audioLanguage: audioTrack.language,
+        video: videoResolvedUrl && videoResolvedUrl !== video.url ? { ...video, url: videoResolvedUrl } : video,
+        audio: probe.resolvedUrl && probe.resolvedUrl !== audio.url ? { ...audio, url: probe.resolvedUrl } : audio,
+        audioTrackIndex: idx,
+        audioLanguage: lang,
         ...(backupAudios.length > 0 ? { backupAudios } : {}),
       };
     }
   }
+
   const reason =
     audioFailures.length === 0
       ? 'no_audio_track'

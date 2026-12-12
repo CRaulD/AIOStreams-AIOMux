@@ -6,6 +6,8 @@ import {
   CROSS_ORIGIN_SENSITIVE_HEADERS,
   makeRequest,
   rewriteRequestUrl,
+  RateLimitedError,
+  parseRetryAfter,
 } from '../utils/index.js';
 import type { UsenetStreamToken } from '../usenet/integration/tokens.js';
 import {
@@ -90,6 +92,104 @@ function finalHeaders(
 export interface HttpReaderOptions {
   /** Max bytes to read from the remote file. Defaults to the probe cap. */
   readCap?: number;
+  /** When true, retry transient 429/5xx/network errors. Defaults to false (probes stay fail-fast). */
+  retryTransient?: boolean;
+  /** Max total wait budget for transient retries. Defaults to 5_500 ms. */
+  retryMaxWaitMs?: number;
+}
+
+const DEFAULT_RETRY_MAX_WAIT_MS = 5_500;
+const RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      signal.removeEventListener('abort', onAbort);
+      reject(signal.reason ?? new Error('aborted'));
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isTransientNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as any).code;
+  const hay = `${error.message} ${String(code ?? '')}`.toLowerCase();
+  return (
+    hay.includes('econnreset') ||
+    hay.includes('etimedout') ||
+    hay.includes('epipe') ||
+    hay.includes('und_err_socket') ||
+    hay.includes('other side closed') ||
+    hay.includes('fetch failed')
+  );
+}
+
+async function readWithRetry(
+  doRead: () => Promise<Response>,
+  signal: AbortSignal,
+  retryTransient: boolean,
+  retryMaxWaitMs: number
+): Promise<Response> {
+  if (!retryTransient) return doRead();
+  let waited = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await doRead();
+      const status = response.status;
+      const canRetry = attempt < 2;
+      if (status === 429) {
+        const retrySec = parseRetryAfter(response.headers.get('retry-after')) ?? 5;
+        const wait = retrySec * 1000 + 100;
+        if (canRetry && wait <= retryMaxWaitMs && waited + wait <= retryMaxWaitMs) {
+          await response.body?.cancel().catch(() => undefined);
+          waited += wait;
+          await abortableSleep(wait, signal);
+          continue;
+        }
+        return response; // fail-fast (e.g. long Retry-After) to let caller trigger backup
+      }
+      if (status === 502 || status === 503 || status === 504) {
+        const wait = attempt === 0 ? 300 : 900;
+        if (canRetry && waited + wait <= retryMaxWaitMs) {
+          await response.body?.cancel().catch(() => undefined);
+          waited += wait;
+          await abortableSleep(wait, signal);
+          continue;
+        }
+        return response;
+      }
+      return response;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (error instanceof RateLimitedError) {
+        const wait = error.retryAfterSeconds * 1000 + 100;
+        if (attempt < 2 && waited + wait <= retryMaxWaitMs) {
+          waited += wait;
+          await abortableSleep(wait, signal);
+          continue;
+        }
+        throw error;
+      }
+      if (isTransientNetworkError(error)) {
+        const wait = attempt === 0 ? 300 : 900;
+        if (attempt < 2 && waited + wait <= retryMaxWaitMs) {
+          waited += wait;
+          await abortableSleep(wait, signal);
+          continue;
+        }
+      }
+      throw error;
+    }
+  }
+  return doRead();
 }
 
 export class NoRangedReadsError extends Error {
@@ -121,7 +221,14 @@ export async function httpReader(
       headers: { ...requestHeaders, Range: range },
       ignoreRecursion: true,
     });
-  const head = await read(url, 'bytes=0-0', signal);
+  const retryTransient = opts.retryTransient ?? false;
+  const retryMaxWaitMs = opts.retryMaxWaitMs ?? DEFAULT_RETRY_MAX_WAIT_MS;
+  const head = await readWithRetry(
+    () => read(url, 'bytes=0-0', signal),
+    signal,
+    retryTransient,
+    retryMaxWaitMs
+  );
   const target = head.url || url;
   const targetHeaders = finalHeaders(url, target, headers);
   const hls = await detectHlsSource(target, signal, targetHeaders);
@@ -174,28 +281,62 @@ export async function httpReader(
     name,
     resolvedUrl: target,
     open: async (start, end, rangeSignal) => {
-      const response = await read(
-        target,
-        `bytes=${start}-${end - 1}`,
-        AbortSignal.any([signal, rangeSignal]),
-        targetHeaders
-      );
-      const range = contentRange(response.headers.get('content-range'));
-      const validRange =
-        range?.start === start &&
-        range.end >= start &&
-        range.end < end &&
-        range.size === size;
-      if (response.status !== 206 || !response.body || !validRange) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new Error(
-          response.status === 206
-            ? 'range read failed (invalid Content-Range)'
-            : `range read failed (${response.status})`
+      const readSignal = AbortSignal.any([signal, rangeSignal]);
+      const formatRange = (mode: 'closed' | 'open' | 'chunked', s: number, e: number) => {
+        if (mode === 'open') return `bytes=${s}-`;
+        if (mode === 'chunked') return `bytes=${s}-${Math.min(e, s + RANGE_CHUNK_BYTES) - 1}`;
+        return `bytes=${s}-${e - 1}`;
+      };
+      const fetchRange = async (mode: 'closed' | 'open' | 'chunked', s: number, e: number) => {
+        const response = await readWithRetry(
+          () => read(target, formatRange(mode, s, e), readSignal, targetHeaders),
+          readSignal,
+          retryTransient,
+          retryMaxWaitMs
         );
+        const range = contentRange(response.headers.get('content-range'));
+        const maxEnd = Math.min(e, size);
+        const validRange =
+          range?.start === s &&
+          range.end >= s &&
+          range.end < maxEnd &&
+          range.size === size;
+        if (response.status !== 206 || !response.body || !validRange) {
+          const err: any = new Error(
+            response.status === 206
+              ? 'range read failed (invalid Content-Range)'
+              : `range read failed (${response.status})`
+          );
+          err.status = response.status;
+          await response.body?.cancel().catch(() => undefined);
+          throw err;
+        }
+        return { response, range };
+      };
+
+      // Try closed first; on 403/416 negotiate to open, then chunked+stitch.
+      let mode: 'closed' | 'open' | 'chunked' = 'closed';
+      let first: { response: any; range: { start: number; end: number; size: number } };
+      try {
+        first = await fetchRange('closed', start, end);
+      } catch (err: any) {
+        if (err?.status === 403 || err?.status === 416) {
+          try {
+            first = await fetchRange('open', start, end);
+            mode = 'open';
+          } catch (err2: any) {
+            if (err2?.status === 403 || err2?.status === 416) {
+              first = await fetchRange('chunked', start, end);
+              mode = 'chunked';
+            } else {
+              throw err2;
+            }
+          }
+        } else {
+          throw err;
+        }
       }
-      // Counted in a stage rather than a 'data' listener, which would start
-      // the flow before the loopback pipes it and drop the first chunks.
+
       const cap = opts.readCap ?? HTTP_READ_CAP;
       const counted = new Transform({
         transform(chunk: Buffer, _encoding, done) {
@@ -204,15 +345,41 @@ export async function httpReader(
           else done(null, chunk);
         },
       });
-      pipeline(
-        Readable.fromWeb(
-          response.body as unknown as WebReadableStream<Uint8Array>
-        ),
-        counted,
-        () => undefined
-      );
+
+      const pump = async () => {
+        let cursor = start;
+        let current = first;
+        for (;;) {
+          const body = current.response.body as unknown as WebReadableStream<Uint8Array>;
+          for await (const chunk of Readable.fromWeb(body)) {
+            if (!counted.write(chunk)) {
+              await new Promise<void>((resolve) => counted.once('drain', resolve));
+            }
+            cursor += (chunk as Buffer).length;
+          }
+          if (mode !== 'chunked' || cursor >= end) break;
+          const nextEnd = Math.min(end, cursor + RANGE_CHUNK_BYTES);
+          if (cursor >= nextEnd) break;
+          current = await fetchRange('chunked', cursor, nextEnd);
+        }
+        counted.end();
+      };
+
+      if (mode !== 'chunked') {
+        pipeline(
+          Readable.fromWeb(first.response.body as unknown as WebReadableStream<Uint8Array>),
+          counted,
+          () => undefined
+        );
+        const actualEnd = Math.min(first.range.end + 1, end);
+        return Object.assign(counted, {
+          actualRange: { start, end: actualEnd },
+        });
+      }
+
+      pump().catch((err) => counted.destroy(err));
       return Object.assign(counted, {
-        actualRange: { start, end: range.end + 1 },
+        actualRange: { start, end },
       });
     },
   };

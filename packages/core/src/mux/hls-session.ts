@@ -26,7 +26,6 @@ import { createLogger } from '../utils/index.js';
 import { httpReader } from '../media-info/readers.js';
 import { withLoopbackUrl, type FileReader } from '../media-info/loopback.js';
 import { makeRequest } from '../utils/http/request.js';
-import { parseRetryAfter } from '../utils/http/cooldown.js';
 import {
   extractMp4Index,
   makeSegments,
@@ -69,6 +68,8 @@ export interface HlsSessionOptions {
   backgroundSeconds?: number;
   /** When true, index the media but do not start the background worker until ensureBackground(). */
   deferBackground?: boolean;
+  /** Max wait for transient retry on audio reads (ms). Defaults to 5_500. */
+  audioRetryMaxWaitMs?: number;
 }
 
 export interface HlsSegment {
@@ -514,37 +515,9 @@ function timedReader(file: FileReader, timeoutMs: number): FileReader {
 
 const READ_CACHE_HEAD_MAX_BYTES = 12 * 1024 * 1024;
 const READ_CACHE_NONHEAD_MAX_BYTES = 4 * 1024 * 1024;
-const RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
-const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
-const RANGE_NEGOTIATION_STATUS = new Set([400, 403, 416]);
-const RETRY_MAX_WAIT_MS = 5_500;
-const RETRY_BASE_MS = 250;
-
-function contentRange(value: string | null): { start: number; end: number; size: number } | undefined {
-  const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/.exec(value ?? '');
-  if (!match) return undefined;
-  return { start: Number(match[1]), end: Number(match[2]), size: Number(match[3]) };
-}
-
-function waitMs(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason ?? new Error('aborted'));
-      return;
-    }
-    const t = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(t);
-      signal.removeEventListener('abort', onAbort);
-      reject(signal.reason ?? new Error('aborted'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
+const WARM_HEAD_BYTES = 10 * 1024 * 1024;
+const MKV_READ_AHEAD_BYTES = 1 * 1024 * 1024;
+const MKV_READ_AHEAD_MAX_BYTES = 12 * 1024 * 1024;
 
 interface ReadCache {
   head: Buffer | null;
@@ -594,24 +567,14 @@ function setNonHead(cache: ReadCache, start: number, end: number, buf: Buffer): 
   cache.nonHeadBytes += buf.length;
 }
 
-async function readResponseBuffer(response: { body: any; headers: any }, maxBytes: number, signal: AbortSignal): Promise<Buffer> {
-  const body = response.body;
-  if (!body) throw new Error('range read failed (empty body)');
+async function readStreamBuffer(stream: NodeJS.ReadableStream, maxBytes: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
-  const reader = (body as any).getReader();
-  try {
-    for (;;) {
-      if (signal.aborted) throw signal.reason ?? new Error('aborted');
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = Buffer.from(value);
-      total += chunk.length;
-      if (total > maxBytes) throw new Error('read cap reached');
-      chunks.push(chunk);
-    }
-  } finally {
-    try { reader.releaseLock(); } catch { /* ignore */ }
+  for await (const chunk of stream as AsyncIterable<Buffer | Uint8Array | string>) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as any);
+    total += buf.length;
+    if (total > maxBytes) throw new Error('read cap reached');
+    chunks.push(buf);
   }
   return Buffer.concat(chunks, total);
 }
@@ -622,159 +585,64 @@ function toNodeStream(buf: Buffer, actualRange?: { start: number; end: number })
   return stream;
 }
 
-async function resilientOpenRangeOnce(
-  url: string,
-  headers: Record<string, string>,
-  start: number,
-  end: number,
-  mode: 'closed' | 'open',
-  signal: AbortSignal
-): Promise<{ data: Buffer; actualEnd: number }> {
-  const rangeValue = mode === 'open' ? `bytes=${start}-` : `bytes=${start}-${end - 1}`;
-  const response = await makeRequest(url, {
-    timeout: 0,
-    signal,
-    headers: { ...headers, Range: rangeValue },
-    ignoreRecursion: true,
-  });
+function resilientHttpReader(
+  base: { size: number; name?: string; resolvedUrl?: string; open: FileReader['open'] },
+): FileReader {
+  const cache = createReadCache();
+  return {
+    size: base.size,
+    open: async (start, end, signal) => {
+      const cached = getCached(cache, start, end);
+      if (cached) return toNodeStream(Buffer.from(cached), { start, end: start + cached.length });
 
-  const status = response.status;
-  if (status !== 206) {
-    await response.body?.cancel().catch(() => undefined);
-    const err = new Error(`range read failed (${status})`) as Error & { statusCode?: number; retryAfterMs?: number };
-    err.statusCode = status;
-    if (status === 429) {
-      err.retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
-    }
-    throw err;
-  }
-
-  const range = contentRange(response.headers.get('content-range'));
-  if (!range || range.start !== start) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error('range read failed (invalid Content-Range)');
-  }
-
-  const maxBytes = Math.min(range.end - range.start + 1, end - start);
-  const buf = await readResponseBuffer(response as any, maxBytes, signal);
-  const actualEnd = range.start + buf.length;
-  return { data: buf, actualEnd };
-}
-
-async function resilientOpenRange(
-  url: string,
-  headers: Record<string, string>,
-  start: number,
-  end: number,
-  signal: AbortSignal,
-  cache: ReadCache,
-  fallbackOpen?: FileReader['open']
-): Promise<Readable & { actualRange?: { start: number; end: number } }> {
-  const cached = getCached(cache, start, end);
-  if (cached) {
-    return toNodeStream(Buffer.from(cached), { start, end });
-  }
-
-  const requested = end - start;
-  const shouldBuffer = (start === 0 && requested <= READ_CACHE_HEAD_MAX_BYTES) || (start !== 0 && requested <= READ_CACHE_NONHEAD_MAX_BYTES);
-
-  if (!shouldBuffer && fallbackOpen) {
-    let waited = 0;
-    let attempt = 0;
-    while (true) {
-      attempt++;
-      try {
-        return await fallbackOpen(start, end, signal) as Readable & { actualRange?: { start: number; end: number } };
-      } catch (error) {
-        const msg = safeMessage(error);
-        const retryable = /\b(429|502|503|504)\b/.test(msg);
-        if (!retryable) throw error;
-        const backoff = Math.min(2_000, RETRY_BASE_MS * Math.pow(2, Math.min(attempt - 1, 4)));
-        if (waited + backoff > RETRY_MAX_WAIT_MS) throw error;
-        waited += backoff;
-        await waitMs(backoff, signal);
+      const requested = end - start;
+      const isHead = start === 0;
+      // MKV/read-ahead: for head reads extend contiguously up to 12MiB; for small
+      // contiguous non-head reads allow 1MiB read-ahead (capped to 12MiB head / 4MiB non-head cache).
+      let readEnd = end;
+      if (isHead && requested < MKV_READ_AHEAD_MAX_BYTES) {
+        readEnd = Math.min(base.size || end, Math.max(end, Math.min(MKV_READ_AHEAD_MAX_BYTES, start + MKV_READ_AHEAD_MAX_BYTES)));
+        if (readEnd <= start) readEnd = end;
+      } else if (!isHead && requested > 0 && requested <= MKV_READ_AHEAD_BYTES) {
+        readEnd = Math.min(end, start + MKV_READ_AHEAD_BYTES);
       }
-    }
-  }
+      const shouldBuffer = (isHead && (readEnd - start) <= READ_CACHE_HEAD_MAX_BYTES) || (!isHead && (readEnd - start) <= READ_CACHE_NONHEAD_MAX_BYTES);
 
-  let mode: 'closed' | 'open' | 'chunked' = 'closed';
-  let waited = 0;
-  let attempt = 0;
+      const stream = await base.open(start, readEnd, signal) as NodeJS.ReadableStream & { actualRange?: { start: number; end: number } };
+      if (!shouldBuffer) return stream;
 
-  while (true) {
-    attempt++;
-    try {
-      if (mode === 'chunked') {
-        const out: Buffer[] = [];
-        let cursor = start;
-        while (cursor < end) {
-          const chunkEnd = Math.min(end, cursor + RANGE_CHUNK_BYTES);
-          const buf = await resilientOpenRangeOnce(url, headers, cursor, chunkEnd, 'closed', signal);
-          out.push(buf.data);
-          cursor = buf.actualEnd;
-          if (buf.actualEnd >= end) break;
-          if (buf.data.length === 0) break;
-        }
-        const joined = Buffer.concat(out);
-        const actualEnd = Math.min(end, start + joined.length);
-        const result = joined.subarray(0, actualEnd - start);
-        if (start === 0 && actualEnd <= READ_CACHE_HEAD_MAX_BYTES) {
-          cacheHead(cache, Buffer.from(result));
-        } else if (start !== 0) {
-          setNonHead(cache, start, actualEnd, Buffer.from(result));
-        }
-        return toNodeStream(Buffer.from(result), { start, end: actualEnd });
-      }
-
-      const once = await resilientOpenRangeOnce(url, headers, start, end, mode, signal);
-      const buf = once.data;
-      const actualEnd = once.actualEnd;
-      if (start === 0) {
-        const headLen = Math.min(buf.length, READ_CACHE_HEAD_MAX_BYTES);
-        if (headLen > 0) cacheHead(cache, Buffer.from(buf.subarray(0, headLen)));
+      const buf = await readStreamBuffer(stream, readEnd - start);
+      const actualEnd = start + buf.length;
+      if (isHead) {
+        cacheHead(cache, Buffer.from(buf));
       } else {
         setNonHead(cache, start, actualEnd, Buffer.from(buf));
       }
-      return toNodeStream(buf, { start, end: actualEnd });
-    } catch (error) {
-      const status = (error as { statusCode?: number }).statusCode;
-      if ((mode === 'closed' || mode === 'open') && status !== undefined && RANGE_NEGOTIATION_STATUS.has(status)) {
-        mode = mode === 'closed' ? 'open' : 'chunked';
-        continue;
-      }
-      if (status !== undefined && RETRYABLE_STATUS.has(status)) {
-        const retryAfterMs = (error as { retryAfterMs?: number }).retryAfterMs ?? 0;
-        const backoff = Math.min(2_000, RETRY_BASE_MS * Math.pow(2, Math.min(attempt - 1, 4)));
-        const delay = Math.max(backoff, retryAfterMs);
-        if (waited + delay > RETRY_MAX_WAIT_MS) throw error;
-        waited += delay;
-        await waitMs(delay, signal);
-        continue;
-      }
-      const msg = safeMessage(error);
-      if (/\b(429|502|503|504)\b/.test(msg)) {
-        const backoff = Math.min(2_000, RETRY_BASE_MS * Math.pow(2, Math.min(attempt - 1, 4)));
-        if (waited + backoff > RETRY_MAX_WAIT_MS) throw error;
-        waited += backoff;
-        await waitMs(backoff, signal);
-        continue;
-      }
-      throw error;
-    }
-  }
+      const outEnd = Math.min(actualEnd, end);
+      return toNodeStream(Buffer.from(buf.subarray(0, outEnd - start)), { start, end: outEnd });
+    },
+  } as FileReader;
 }
 
-function resilientHttpReader(
-  base: { size: number; name?: string; resolvedUrl?: string; open: FileReader['open'] },
+async function openAudioInput(
   url: string,
-  headers: Record<string, string>
-): FileReader {
-  const cache = createReadCache();
-  const target = base.resolvedUrl ?? url;
-  return {
-    size: base.size,
-    open: (start, end, signal) => resilientOpenRange(target, headers, start, end, signal, cache, base.open),
-  } as FileReader;
+  signal: AbortSignal,
+  headers: Record<string, string> = {},
+  retryMaxWaitMs = 5_500
+): Promise<FileReader> {
+  const base = await httpReader(url, signal, headers, { readCap: Infinity, retryTransient: true, retryMaxWaitMs });
+  return resilientHttpReader(base);
+}
+
+async function warmHead(reader: FileReader, signal: AbortSignal): Promise<void> {
+  const size = reader.size;
+  const end = Math.min(size > 0 ? size : WARM_HEAD_BYTES, WARM_HEAD_BYTES);
+  if (end <= 0) return;
+  const stream = await reader.open(0, end, signal);
+  // drain
+  for await (const _ of stream as AsyncIterable<unknown>) {
+    // consume to populate cache
+  }
 }
 
 async function detectContainer(url: string, timeoutMs: number): Promise<'mp4' | 'mkv'> {
@@ -1472,6 +1340,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     reject = fail;
   });
 
+  const audioRetryMaxWaitMs = options.audioRetryMaxWaitMs ?? 5_500;
   const ctx: SessionContext = {
     root,
     key,
@@ -1495,16 +1364,22 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
   let lifecyclePromise!: Promise<void>;
   lifecyclePromise = (async () => {
     ctx.videoUrl = '';
-    const videoBase = await httpReader(options.videoUrl, lifetime.signal, videoHeaders, { readCap: Infinity });
-    const audioBase = await httpReader(options.audioUrl, lifetime.signal, audioHeaders, { readCap: Infinity });
-    const video = resilientHttpReader(videoBase, options.videoUrl, videoHeaders);
-    const audio = resilientHttpReader(audioBase, options.audioUrl, audioHeaders);
+    const videoBase = await httpReader(options.videoUrl, lifetime.signal, videoHeaders, { readCap: Infinity, retryTransient: true, retryMaxWaitMs: 5_500 });
+    const video = resilientHttpReader(videoBase);
+    const audio = await openAudioInput(options.audioUrl, lifetime.signal, audioHeaders, audioRetryMaxWaitMs);
     ctx.lifecycle = lifecyclePromise;
+    // Warm the first 10 MiB of audio in parallel with content preparation (best-effort).
+    // Skip under tight read timeouts (test/diagnostic configs) to avoid starving index reads.
+    const warmHeadPromise = readTimeoutMs >= 1000
+      ? warmHead(audio, lifetime.signal).catch(() => undefined)
+      : Promise.resolve();
     await withLoopbackUrl(timedReader(video, readTimeoutMs), async (videoLoopback) => {
       await withLoopbackUrl(timedReader(audio, readTimeoutMs), async (audioLoopback) => {
         ctx.videoUrl = videoLoopback;
         ctx.audioUrl = audioLoopback;
         const session = await prepareContent(ctx, videoLoopback);
+        // Ensure warm finished (or failed) before serving; it only populates cache.
+        await warmHeadPromise;
         accepted = true;
         accept(session);
         await closing;

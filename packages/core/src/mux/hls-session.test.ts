@@ -69,7 +69,8 @@ interface Origin {
 }
 
 async function startOrigin(bodies: Map<string, Buffer>): Promise<Origin> {
-  let failNext = false;
+  let failNextCount = 0;
+  let failAll = false;
   let holdNext = false;
   let delayMs = 0;
   let holdAll = false;
@@ -120,7 +121,8 @@ async function startOrigin(bodies: Map<string, Buffer>): Promise<Origin> {
       if (holdAll) {
         heldAll.push(() => {
           if (res.destroyed) return;
-          if (failHeld) {
+          if (failHeld || failAll || failNextCount > 0) {
+            if (!failAll && failNextCount > 0) failNextCount--;
             res.writeHead(403).end();
             return;
           }
@@ -128,8 +130,8 @@ async function startOrigin(bodies: Map<string, Buffer>): Promise<Origin> {
         });
         return;
       }
-      if (failNext) {
-        failNext = false;
+      if (failAll || failNextCount > 0) {
+        if (!failAll && failNextCount > 0) failNextCount--;
         res.writeHead(403).end();
         return;
       }
@@ -149,7 +151,7 @@ async function startOrigin(bodies: Map<string, Buffer>): Promise<Origin> {
   return {
     url: (path) => `http://127.0.0.1:${port}${path}`,
     token: TOKEN,
-    failNextVideoRange: () => { failNext = true; },
+    failNextVideoRange: (n = 3) => { failNextCount = n; },
     holdNextVideoRange: () => { holdNext = true; },
     held: () => waiting.length,
     releaseHeld: () => {
@@ -161,10 +163,14 @@ async function startOrigin(bodies: Map<string, Buffer>): Promise<Origin> {
     releaseVideoRanges: (fail = false) => {
       holdAll = false;
       failHeld = fail;
+      failAll = fail;
+      if (!fail) failNextCount = 0;
       while (heldAll.length) heldAll.shift()?.();
       failHeld = false;
     },
     close: async () => {
+      failAll = false;
+      failNextCount = 0;
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
@@ -857,6 +863,7 @@ describe('HLS VOD controller (fase 8B)', () => {
       assert.match(failure.message, /background/);
       assert.doesNotMatch(failure.message, /https?:\/\//);
       assert.doesNotMatch(failure.message, new RegExp(TOKEN));
+      origin.releaseVideoRanges(); // clear sticky fail mode; origin recovers for cold fallback
       const retry = await session.getSegment(1);
       assert.ok(retry.size > 0);
       assert.equal(session.stats().jobs[1], 1, 'cold fallback job');
@@ -1031,6 +1038,7 @@ describe('HLS VOD controller (fase 8B)', () => {
       assert.match(failure.message, /background/);
       assert.doesNotMatch(failure.message, /https?:\/\//);
       assert.doesNotMatch(failure.message, new RegExp(TOKEN));
+      origin.releaseVideoRanges(); // clear sticky fail mode; origin recovers for cold fallback
       const retry = await session.getSegment(1);
       assert.ok(retry.size > 0);
       const afterRetry = session.stats();
