@@ -258,9 +258,11 @@ export async function probeMediaInfo(
   path: string,
   url: string,
   signal?: AbortSignal,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  fast = false
 ): Promise<MediaInfoRecord | undefined> {
   const inputArgs = [
+    ...(fast ? ['-analyzeduration', '1000000', '-probesize', '5000000'] : []),
     // Detection proved HLS even when the final URL has no extension/MIME.
     ...(hlsHeaders(url) ? ['-f', 'hls'] : []),
     ...(Object.keys(headers ?? {}).length
@@ -273,6 +275,23 @@ export async function probeMediaInfo(
       : []),
   ];
   let output: FfprobeOutput;
+  if (fast) {
+    // Stream Merge needs the track layout and container duration; skip chapters and frames.
+    output = await run(
+      path,
+      ['-show_format', '-show_streams', ...inputArgs, url],
+      signal
+    );
+    const tracks = (output.streams ?? [])
+      .map((s) => toTrack(s, undefined))
+      .filter((t): t is MediaTrack => t !== undefined)
+      .sort((a, b) => a.index - b.index);
+    if (tracks.length === 0) return undefined;
+    const duration = number(output.format?.duration);
+    return duration !== undefined
+      ? { duration, chapters: false, tracks }
+      : { chapters: false, tracks };
+  }
   try {
     output = await run(
       path,

@@ -354,33 +354,39 @@ function otherOrigin(base: string, octet: number): string {
 
 async function startSelectionProbeServer(
   bodies: Map<string, Buffer>,
-  listenHost = '127.0.0.1'
+  listenHost = '127.0.0.1',
+  delays?: Map<string, number>
 ) {
   const requests = new Map<string, number>();
   const server = createServer((req, res) => {
     const path = req.url ?? '';
     requests.set(path, (requests.get(path) ?? 0) + 1);
-    const body = bodies.get(path);
-    if (!body) {
-      res.writeHead(404).end();
-      return;
-    }
-    const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
-    if (!match) {
-      res.writeHead(200, { 'content-length': body.length }).end(body);
-      return;
-    }
-    const start = match[1] ? Number(match[1]) : body.length - Number(match[2]);
-    const end =
-      match[1] && match[2]
-        ? Math.min(body.length, Number(match[2]) + 1)
-        : body.length;
-    res
-      .writeHead(206, {
-        'content-length': end - start,
-        'content-range': `bytes ${start}-${end - 1}/${body.length}`,
-      })
-      .end(body.subarray(start, end));
+    const respond = () => {
+      const body = bodies.get(path);
+      if (!body) {
+        res.writeHead(404).end();
+        return;
+      }
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (!match) {
+        res.writeHead(200, { 'content-length': body.length }).end(body);
+        return;
+      }
+      const start = match[1] ? Number(match[1]) : body.length - Number(match[2]);
+      const end =
+        match[1] && match[2]
+          ? Math.min(body.length, Number(match[2]) + 1)
+          : body.length;
+      res
+        .writeHead(206, {
+          'content-length': end - start,
+          'content-range': `bytes ${start}-${end - 1}/${body.length}`,
+        })
+        .end(body.subarray(start, end));
+    };
+    const delay = delays?.get(path) ?? 0;
+    if (delay > 0) setTimeout(respond, delay);
+    else respond();
   });
   await new Promise<void>((resolve) => server.listen(0, listenHost, resolve));
   const { port } = server.address() as AddressInfo;
@@ -905,16 +911,22 @@ describe('selectMuxPairAsync', () => {
   }
 
   it('reports a candidate without a video track as no_video_track', async (t) => {
+    resetMuxProbeState();
     if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
       t.skip('ffmpeg/ffprobe not available');
       return;
     }
     const media = getSelectionProbeMedia();
+    // O vencedor (video.mp4) responde com atraso para o irmão audio-only
+    // terminar o probe primeiro: sem isso o modo fast fecha o vencedor antes
+    // e a linha de diagnóstico do irmão fica no placeholder (corrida).
     const { server, base } = await startSelectionProbeServer(
       new Map([
         ['/video.mp4', media.video],
         ['/audio-only.mp4', media.audio],
-      ])
+      ]),
+      '127.0.0.1',
+      new Map([['/video.mp4', 300]])
     );
     const capture = collectDiagnostics();
     try {

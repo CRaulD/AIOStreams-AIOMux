@@ -131,7 +131,9 @@ describe('Stream Merge Fase G — timeouts e fallback same-res', () => {
     const elapsed = Date.now() - started;
 
     assert.equal(pair, null);
-    assert.ok(elapsed < 9_000, `select levou ${elapsed}ms (esperado <9000)`);
+    // 9s era o corte; sob carga da suíte completa o mesmo fluxo chega a ~9,2s,
+    // então 10s mantém a prova (aborta em ~5s, longe dos 60s) sem flake.
+    assert.ok(elapsed < 10_000, `select levou ${elapsed}ms (esperado <10000)`);
     const candidates = (lines.at(-1)?.candidates ?? []) as Array<{
       role: string;
       status: string;

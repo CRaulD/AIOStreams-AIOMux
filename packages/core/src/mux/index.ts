@@ -980,7 +980,8 @@ async function probeRealResolution(
           'ffprobe',
           loopUrl,
           signal,
-          input.file.hlsUrl ? headers : undefined
+          input.file.hlsUrl ? headers : undefined,
+          true
         ),
       input.sequential
     ).then((info) => {
@@ -1750,7 +1751,8 @@ async function probeAudioTrackIndex(
           'ffprobe',
           loopUrl,
           signal,
-          input.file.hlsUrl ? headers : undefined
+          input.file.hlsUrl ? headers : undefined,
+          true
         ),
       input.sequential
     ).then((info) => {
