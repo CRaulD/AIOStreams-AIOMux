@@ -20,6 +20,7 @@ import {
   type MuxPair,
   muxRegistry,
   muxProbe,
+  resetMuxProbeState,
   bestMuxVideo,
   videoHasTargetLanguage,
   DEFAULT_HLS_CACHE_MAX_BYTES,
@@ -940,6 +941,7 @@ describe('selectMuxPairAsync', () => {
   });
 
   it('reports an untagged audio track as audio_present_unlabelled', async (t) => {
+    resetMuxProbeState();
     if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
       t.skip('ffmpeg/ffprobe not available');
       return;
@@ -1237,6 +1239,7 @@ describe('selectMuxPairAsync', () => {
   });
 
   it('tries the fourth video origin after the first three fail to open', async (t) => {
+    resetMuxProbeState();
     if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
       t.skip('ffmpeg/ffprobe not available');
       return;
@@ -1298,6 +1301,7 @@ describe('selectMuxPairAsync', () => {
   });
 
   it('rejects a proven audio-only fourth video candidate and keeps trying', async (t) => {
+    resetMuxProbeState();
     if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
       t.skip('ffmpeg/ffprobe not available');
       return;
@@ -1333,6 +1337,7 @@ describe('selectMuxPairAsync', () => {
   });
 
   it('tries at most nine video candidates and leaves the tenth alone', async (t) => {
+    resetMuxProbeState();
     const { server, base, requests } = await startSelectionProbeServer(
       new Map(),
       '0.0.0.0'

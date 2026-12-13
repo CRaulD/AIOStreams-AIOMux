@@ -43,7 +43,9 @@ const VIDEO_PREFERENCE_GRACE_MS = 1_200;
 const DURATION_MATCH_TOLERANCE_S = 2;
 /** Wait for a duration-matching sibling before accepting a confirmed mismatch. */
 const AUDIO_DURATION_GRACE_MS = 1_200;
-const AUDIO_CANDIDATE_TIMEOUT_MS = 6_000;
+// Open and probe have their own 5s clocks in sequence; a slow origin can open
+// in ~4s and ffprobe can take ~3.7s, so a 6s combined cap killed valid pairs.
+const AUDIO_CANDIDATE_TIMEOUT_MS = 8_000;
 const AUDIO_QUALITY_GRACE_MS = 1_000;
 const MAX_AUDIO_DURATION_DIFF_S = 90;
 const MAX_UNLABELLED_AUDIO_DURATION_DIFF_S = 15;
@@ -211,36 +213,41 @@ class ProbeFailureError extends Error {
   }
 }
 
-// ponytail: deferral com fallback por seleção/papel; política persistente só com telemetria real.
+// Persist across selections so a host in rate-limit (HTTP 429) or repeatedly
+// failing is not re-probed on every click/preload (A = negative cache, B =
+// circuit on rate-limit). Deferral is keyed by ORIGIN and shared across roles,
+// because rate-limit/transport failure hits the whole host, not one role.
+// Fail-open fallback in take() is unchanged; deferred origins auto-recover
+// after the TTL.
 const PROBE_CIRCUIT_TTL_MS = 120_000;
+const probeCircuitFailures = new Map<string, { count: number; lastFailure: number }>();
+const probeCircuitDeferred = new Map<string, number>(); // origin -> deferredUntil
+
+function isProbeOriginDeferred(origin: string): boolean {
+  const until = probeCircuitDeferred.get(origin);
+  if (until === undefined) return false;
+  if (until > Date.now()) return true;
+  // TTL expired: auto-recover the origin.
+  probeCircuitDeferred.delete(origin);
+  probeCircuitFailures.delete(origin);
+  return false;
+}
 
 class ProbeOriginCircuit {
-  private readonly failures = new Map<string, number>();
-  private readonly deferredUntil = new Map<string, number>();
-
   constructor(private readonly role: 'video' | 'audio') {}
 
   /** True when this origin has already hit the strike cap (would be deferred). */
   wouldExceedStrikeCap(stream: ParsedStream): boolean {
     const origin = stream.url ? probeOrigin(stream.url) : null;
     if (origin === null) return false;
-    return (this.failures.get(origin) ?? 0) >= 3;
-  }
-
-  private isDeferredOrigin(origin: string): boolean {
-    const until = this.deferredUntil.get(origin);
-    if (until === undefined) return false;
-    if (until <= Date.now()) {
-      this.deferredUntil.delete(origin);
-      this.failures.set(origin, 0);
-      return false;
-    }
-    return true;
+    // Opportunistic expiry so stale failures don't strand a recovered origin.
+    isProbeOriginDeferred(origin);
+    return (probeCircuitFailures.get(origin)?.count ?? 0) >= 3;
   }
 
   private isDeferred(stream: ParsedStream): boolean {
     const origin = stream.url ? probeOrigin(stream.url) : null;
-    return origin !== null && this.isDeferredOrigin(origin);
+    return origin !== null && isProbeOriginDeferred(origin);
   }
 
   /** Prefer other origins, but never strand candidates when only deferred ones remain. */
@@ -260,7 +267,7 @@ class ProbeOriginCircuit {
       batch
         .map((stream) => (stream.url ? probeOrigin(stream.url) : null))
         .filter(
-          (origin): origin is string => !!origin && this.isDeferredOrigin(origin)
+          (origin): origin is string => !!origin && probeCircuitDeferred.has(origin)
         )
     );
     for (const origin of origins) {
@@ -269,7 +276,7 @@ class ProbeOriginCircuit {
           reason: 'probe_circuit_fallback',
           origin,
           role: this.role,
-          failures: this.failures.get(origin) ?? 0,
+          failures: probeCircuitFailures.get(origin)?.count ?? 0,
         },
         'selectMuxPairAsync: probe circuit fallback'
       );
@@ -300,16 +307,16 @@ class ProbeOriginCircuit {
       reason !== 'probe_failed' &&
       reason !== 'probe_timeout'
     ) {
-      this.failures.set(origin, 0);
-      this.deferredUntil.delete(origin);
+      probeCircuitFailures.delete(origin);
+      probeCircuitDeferred.delete(origin);
       return;
     }
-    const failures = (this.failures.get(origin) ?? 0) + 1;
-    this.failures.set(origin, failures);
-    if (failures >= 3 && !this.isDeferredOrigin(origin)) {
-      this.deferredUntil.set(origin, Date.now() + PROBE_CIRCUIT_TTL_MS);
+    const count = (probeCircuitFailures.get(origin)?.count ?? 0) + 1;
+    probeCircuitFailures.set(origin, { count, lastFailure: Date.now() });
+    if (count === 3) {
+      probeCircuitDeferred.set(origin, Date.now() + PROBE_CIRCUIT_TTL_MS);
       logger.warn(
-        { reason: 'probe_circuit_open', origin, role: this.role, failures },
+        { reason: 'probe_circuit_open', origin, role: this.role, failures: 3 },
         'selectMuxPairAsync: probe circuit open'
       );
     }
@@ -850,6 +857,8 @@ export function resetMuxProbeState(): void {
   probeResolutionCache.clear();
   probeAudioTrackCache.clear();
   probeSnapshots.clear();
+  probeCircuitFailures.clear();
+  probeCircuitDeferred.clear();
 }
 
 export async function openProbedInput(
@@ -2085,19 +2094,29 @@ async function selectMuxPairWithProbe(
       .map(({ stream }) => stream);
     const prewarmCandidates: ParsedStream[] = [];
     const prewarmOrigins = new Set<string>();
-    for (const candidate of prewarmPool) {
-      if (prewarmCandidates.length >= 3) break;
+    const isDeferredCandidateOrigin = (candidate: ParsedStream): boolean => {
       const origin = candidate.url ? probeOrigin(candidate.url) : null;
-      if (origin && prewarmOrigins.has(origin)) continue;
-      if (origin) prewarmOrigins.add(origin);
-      prewarmCandidates.push(candidate);
-    }
-    if (prewarmCandidates.length < 3) {
-      const picked = new Set(prewarmCandidates);
+      return origin !== null && isProbeOriginDeferred(origin);
+    };
+    // Prefer non-deferred origins; if every origin is deferred, keep fail-open.
+    for (const deferredPass of [false, true] as const) {
+      if (prewarmCandidates.length >= 3) break;
       for (const candidate of prewarmPool) {
         if (prewarmCandidates.length >= 3) break;
-        if (picked.has(candidate)) continue;
+        if (isDeferredCandidateOrigin(candidate) !== deferredPass) continue;
+        const origin = candidate.url ? probeOrigin(candidate.url) : null;
+        if (origin && prewarmOrigins.has(origin)) continue;
+        if (origin) prewarmOrigins.add(origin);
         prewarmCandidates.push(candidate);
+      }
+      if (prewarmCandidates.length < 3) {
+        const picked = new Set(prewarmCandidates);
+        for (const candidate of prewarmPool) {
+          if (prewarmCandidates.length >= 3) break;
+          if (picked.has(candidate)) continue;
+          if (isDeferredCandidateOrigin(candidate) !== deferredPass) continue;
+          prewarmCandidates.push(candidate);
+        }
       }
     }
     for (const audio of prewarmCandidates) {
@@ -2402,9 +2421,17 @@ async function selectMuxPairWithProbe(
 
   const tryFill = () => {
     while (inFlight.size < PROBE_CANDIDATES && audioCandidatesAttempted < MAX_PROBE_CANDIDATES) {
-      const next = audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s) && !audioCircuit.wouldExceedStrikeCap(s));
-      const nextRelaxed = next ?? audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s));
-      const pick = nextRelaxed;
+      const isDeferredAudio = (s: ParsedStream) => {
+        const o = s.url ? probeOrigin(s.url) : null;
+        return o !== null && isProbeOriginDeferred(o);
+      };
+      const next = audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s) && !isDeferredAudio(s) && !audioCircuit.wouldExceedStrikeCap(s));
+      const nextRelaxed = next ?? audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s) && !isDeferredAudio(s));
+      // Fail-open only when no non-deferred candidate remains at all (including in-flight ones).
+      const hasNonDeferredRemaining =
+        audioRemaining.some((s) => !results.has(s) && !isDeferredAudio(s)) ||
+        [...inFlight.keys()].some((s) => !isDeferredAudio(s));
+      const pick = nextRelaxed ?? (hasNonDeferredRemaining ? undefined : audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s)));
       if (!pick) break;
       // Remove from remaining so we don't pick again.
       audioRemaining = audioRemaining.filter((s) => s !== pick);
@@ -2571,12 +2598,20 @@ async function selectMuxPairWithProbe(
   };
 
   if (winner) {
-    // Mark non-winner results for diag.
+    // Mark non-winner results for diag and record circuit outcomes so deferral
+    // persists across selections even when another candidate wins this one.
     for (const [audio, result] of results.entries()) {
       if (audio === winner) continue;
       const probe = result.status === 'fulfilled' ? result.value : undefined;
       const statusOverride = probe && probe.hasAudio && probe.index !== null && probe.language !== null && exceedsAudioDurationLimit(probe.duration ?? streamDurationSeconds(audio), videoDurationSec, Boolean(probe.assumed)) !== null ? 'duration_mismatch' : undefined;
       diag.audio(audio, probe, statusOverride);
+      if (result.status === 'rejected') {
+        const reason = result.reason instanceof AudioTrackProbeError ? result.reason.reason : 'probe_failed';
+        audioCircuit.record(audio, reason);
+      } else if (probe) {
+        if (!probe.hasAudio) audioCircuit.record(audio, 'no_audio_track');
+        else audioCircuit.record(audio, null);
+      }
     }
     const outcome = handleCandidate(winner);
     if (outcome.accepted) {
