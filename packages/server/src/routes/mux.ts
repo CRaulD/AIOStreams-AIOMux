@@ -91,10 +91,15 @@ function isAudioPromotionError(error: unknown): boolean {
   if (typeof error === 'object' && error !== null) {
     const status = (error as { statusCode?: number; status?: number }).statusCode
       ?? (error as { status?: number }).status;
-    if (status === 429) return true;
+    if (status && (status === 429 || status === 400 || status === 401 || status === 403 || status === 404 || status === 410 || status >= 500)) {
+      return true;
+    }
   }
   const message = safeError(error);
-  return /\b429\b/i.test(message) || /too many requests/i.test(message);
+  return (
+    /\b(400|401|403|404|410|429|502|503|504)\b/i.test(message) ||
+    /too many requests|no ranged reads|missing audio packets|stream ends prematurely/i.test(message)
+  );
 }
 
 // A seek can retire the continuous background worker while a segment request
@@ -330,38 +335,51 @@ function getOrOpenFollowSeekSession(
     if (peerOpening) await peerOpening.catch(() => undefined);
     const startedAt = Date.now();
     try {
-      // createHlsSession opens both inputs itself (httpReader + loopback) with
-      // these headers, so no signed URL ever reaches ffmpeg directly.
-      const hls = await createHlsSession({
-        videoUrl: session.videoUrl,
-        audioUrl: session.audioUrl,
-        videoHeaders: session.videoHeaders,
-        audioHeaders: session.audioHeaders,
-        audioTrackIndex: session.audioTrackIndex,
-        cacheRoot: hlsFollowCacheDir,
-        cacheMaxBytes: muxHlsCacheMaxBytes(),
-        prefetch: muxHlsPrefetch(),
-        prefetchAhead: muxHlsPrefetchAhead(),
-        background: true,
-        backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
-        deferBackground,
-      });
-      // The mux session may have expired while the index was being built.
-      if (!muxRegistry.get(sessionId)) {
-        await hls.close().catch(() => undefined);
-        return null;
+      for (;;) {
+        try {
+          // createHlsSession opens both inputs itself (httpReader + loopback) with
+          // these headers, so no signed URL ever reaches ffmpeg directly.
+          const hls = await createHlsSession({
+            videoUrl: session.videoUrl,
+            audioUrl: session.audioUrl,
+            videoHeaders: session.videoHeaders,
+            audioHeaders: session.audioHeaders,
+            audioTrackIndex: session.audioTrackIndex,
+            cacheRoot: hlsFollowCacheDir,
+            cacheMaxBytes: muxHlsCacheMaxBytes(),
+            prefetch: muxHlsPrefetch(),
+            prefetchAhead: muxHlsPrefetchAhead(),
+            background: true,
+            backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
+            deferBackground,
+          });
+          // The mux session may have expired while the index was being built.
+          if (!muxRegistry.get(sessionId)) {
+            await hls.close().catch(() => undefined);
+            return null;
+          }
+          hlsFollowSessions.set(sessionId, hls);
+          logger.info(
+            {
+              sessionId,
+              readyMs: Date.now() - startedAt,
+              segments: hls.segments.length,
+              targetDuration: hls.targetDuration,
+            },
+            'HLS follow-seek session ready'
+          );
+          return hls;
+        } catch (error) {
+          if (
+            session.backupAudios?.length &&
+            isAudioPromotionError(error) &&
+            promoteBackupAudio(session, safeError(error), sessionId, 'index.m3u8')
+          ) {
+            continue;
+          }
+          throw error;
+        }
       }
-      hlsFollowSessions.set(sessionId, hls);
-      logger.info(
-        {
-          sessionId,
-          readyMs: Date.now() - startedAt,
-          segments: hls.segments.length,
-          targetDuration: hls.targetDuration,
-        },
-        'HLS follow-seek session ready'
-      );
-      return hls;
     } catch (error) {
       logger.warn(
         { sessionId, err: safeError(error) },

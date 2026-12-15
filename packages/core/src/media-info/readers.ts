@@ -245,10 +245,12 @@ export async function httpReader(
       : undefined;
   const contentType = head.headers.get('content-type') ?? '';
   const maybeHls =
-    size === undefined ||
-    size < HLS_SKIP_MIN_SIZE_BYTES ||
-    HLS_CONTENT_TYPE_RE.test(contentType) ||
-    HLS_URL_RE.test(target);
+    head.status >= 200 &&
+    head.status < 300 &&
+    (size === undefined ||
+      size < HLS_SKIP_MIN_SIZE_BYTES ||
+      HLS_CONTENT_TYPE_RE.test(contentType) ||
+      HLS_URL_RE.test(target));
   const hls = maybeHls
     ? await detectHlsSource(target, signal, targetHeaders)
     : null;

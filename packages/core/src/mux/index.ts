@@ -2043,6 +2043,13 @@ async function selectMuxPairWithProbe(
     options.filters,
     options.preserveVideoOrder
   );
+  const audioRanked = rankMuxCandidates(
+    streams.filter(
+      (s) => (s.url || s.torrent?.infoHash) && isMergeAudioCandidate(s, options)
+    )
+    // No filters here: video preferred buckets must not leak into the base
+    // audio order; audioScore below applies only the audio buckets.
+  );
   // One origin open per URL per selection; a later role reuses its probe cache.
   const opened = new Set<string>();
   const videoGraceMs =
@@ -2060,7 +2067,7 @@ async function selectMuxPairWithProbe(
       : prewarmController?.signal ?? options.signal;
   const prewarmInFlight = new Map<string, Promise<AudioTrackProbe>>();
   const prewarmResolved = new Map<string, AudioTrackProbe>();
-  if (prewarmController && ranked.length > PROBE_CANDIDATES) {
+  if (prewarmController && audioRanked.length > 0) {
     const firstVideoUrls = new Set(
       ranked
         .slice(0, PROBE_CANDIDATES)
@@ -2068,7 +2075,7 @@ async function selectMuxPairWithProbe(
         .filter((u): u is string => Boolean(u))
     );
     const seenAudio = new Set<string>();
-    const prewarmPool = ranked
+    const prewarmPool = audioRanked
       .filter((s) => {
         if (!s.url || firstVideoUrls.has(s.url) || seenAudio.has(s.url)) {
           return false;
@@ -2276,13 +2283,6 @@ async function selectMuxPairWithProbe(
     }
   }
 
-  const audioRanked = rankMuxCandidates(
-    streams.filter(
-      (s) => (s.url || s.torrent?.infoHash) && isMergeAudioCandidate(s, options)
-    )
-    // No filters here: video preferred buckets must not leak into the base
-    // audio order; audioScore below applies only the audio buckets.
-  );
   const hasAudioLanguageHint = (stream: ParsedStream): boolean => {
     const langs = stream.parsedFile?.languages ?? [];
     if (langs.some((l) => /\b(multi|dual)\b/i.test(l))) return true;
@@ -2677,12 +2677,23 @@ async function selectMuxPairWithProbe(
     if (outcome.accepted) {
       const settled = results.get(winner)!;
       const audioTrack = (settled as PromiseFulfilledResult<AudioTrackProbe>).value;
+      // If the audio addon redirected to an ephemeral signed URL (e.g. duckdns token),
+      // keep the original addon URL as first backup so playback can re-resolve on 400/403.
+      const originalAudioBackup: MuxAudioSource[] =
+        audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url && winner.url
+          ? [{
+              url: winner.url,
+              headers: winner.requestHeaders ?? winner.responseHeaders,
+              trackIndex: audioTrack.index!,
+            }]
+          : [];
+      const backupAudios = [...originalAudioBackup, ...(outcome.backupAudios ?? [])];
       return {
         video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url ? { ...winner, url: audioTrack.resolvedUrl } : winner,
         audioTrackIndex: audioTrack.index!,
         audioLanguage: audioTrack.language!,
-        ...(outcome.backupAudios && outcome.backupAudios.length > 0 ? { backupAudios: outcome.backupAudios } : {}),
+        ...(backupAudios.length > 0 ? { backupAudios } : {}),
       };
     }
   } else {
@@ -2724,13 +2735,22 @@ async function selectMuxPairWithProbe(
       diag.selected(selectedVideo, audio, idx, lang);
       diag.emit('pair');
       const backupAudios = collectBackupAudios(audio.url!, confirmedAudios);
+      const originalConsensusBackup: MuxAudioSource[] =
+        probe.resolvedUrl && probe.resolvedUrl !== audio.url && audio.url
+          ? [{
+              url: audio.url,
+              headers: audio.requestHeaders ?? audio.responseHeaders,
+              trackIndex: idx,
+            }]
+          : [];
+      const allBackupAudios = [...originalConsensusBackup, ...backupAudios];
       logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_consensus_fallback', diffSec: Math.round(Math.abs(consensusPick.dur - (videoDurationSec ?? consensusPick.dur)) * 100) / 100, donors: uniq.length }, 'selectMuxPairAsync: using <=300s confirmed consensus audio');
       return {
         video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: probe.resolvedUrl && probe.resolvedUrl !== audio.url ? { ...audio, url: probe.resolvedUrl } : audio,
         audioTrackIndex: idx,
         audioLanguage: lang,
-        ...(backupAudios.length > 0 ? { backupAudios } : {}),
+        ...(allBackupAudios.length > 0 ? { backupAudios: allBackupAudios } : {}),
       };
     }
   }

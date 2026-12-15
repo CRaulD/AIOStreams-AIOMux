@@ -278,3 +278,28 @@ it(
     assert.equal(body[0], 0x47);
   }
 );
+
+it(
+  'promotes backup audio when the primary audio URL fails during follow-seek open',
+  { timeout: 120_000 },
+  async () => {
+    const id = createSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/expired-audio.m4a')
+    );
+    muxRegistry.get(id)!.backupAudios = [
+      { url: rangedOrigin.url('/audio.m4a'), trackIndex: 0 },
+    ];
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    const text = await playlist.text();
+    assert.match(text, /#EXT-X-PLAYLIST-TYPE:VOD/);
+    assert.match(text, /#EXT-X-ENDLIST/);
+    const segment = await fetch(`${baseUrl}/${id}/segment/0.ts`);
+    assert.equal(segment.status, 200);
+    const body = Buffer.from(await segment.arrayBuffer());
+    assert.ok(body.length > 0);
+    assert.equal(body[0], 0x47);
+    assert.equal(muxRegistry.get(id)?.audioUrl, rangedOrigin.url('/audio.m4a'));
+  }
+);
