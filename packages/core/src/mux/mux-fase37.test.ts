@@ -316,7 +316,7 @@ describe('Stream Merge Fase 37', () => {
 });
 
 describe('audio language priority (Fase 38)', () => {
-  it('probes lower-ranked PT-BR audio before higher-scored English/Hindi audio', async (t) => {
+  it('probes PT-BR audio and skips higher-scored English/Hindi audio', async (t) => {
     const video = stream('https://target.test/video', '2160p');
     const english = stream('https://target.test/english', '1080p');
     english.parsedFile.languages = ['English', 'Hindi'];
@@ -330,10 +330,11 @@ describe('audio language priority (Fase 38)', () => {
     assert.ok(pair);
     assert.equal(pair.audio, portuguese);
     assert.equal(pair.audioTrackIndex, 0);
-    assert.deepEqual(opened.slice(-2), [portuguese.url, english.url]);
+    assert.deepEqual(opened.slice(-1), [portuguese.url]);
+    assert.equal(opened.filter((u) => u === english.url).length, 1);
   });
 
-  it('probes a trusted unlabelled addon before a higher-scored unknown', async (t) => {
+  it('probes a trusted unlabelled addon and skips a higher-scored unknown', async (t) => {
     const video = stream('https://trusted-priority.test/video', '2160p');
     const unknown = stream('https://trusted-priority.test/unknown', '1080p');
     const trusted = stream('https://trusted-priority.test/trusted', '720p');
@@ -352,7 +353,8 @@ describe('audio language priority (Fase 38)', () => {
     assert.ok(pair);
     assert.equal(pair.audio, trusted);
     assert.equal(pair.audioTrackIndex, 0);
-    assert.deepEqual(opened.slice(-2), [trusted.url, unknown.url]);
+    assert.deepEqual(opened.slice(-1), [trusted.url]);
+    assert.equal(opened.filter((u) => u === unknown.url).length, 1);
     const candidates = events.at(-1)?.candidates as
       { role: string; path: string; status: string }[] | undefined;
     assert.equal(
@@ -420,7 +422,7 @@ describe('audio language priority (Fase 38)', () => {
       candidates
         ?.filter((candidate) => candidate.role === 'audio')
         .map((candidate) => candidate.position),
-      [3, 2]
+      [3]
     );
   });
 });

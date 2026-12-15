@@ -1093,7 +1093,7 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     };
   }
 
-  it('injects a pending card after the wait budget and continues the same probes', async (t) => {
+  it('skips injecting a pending card after the wait budget and continues the same probes', async (t) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -1149,10 +1149,9 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     }
     const elapsed = Date.now() - started;
     assert.ok(elapsed < 2_000, `listing returned within the budget (${elapsed}ms)`);
-    // A pending card is injected on HLS timeout. The route waits on
-    // muxRegistry.resolve() before serving, so clicking it blocks until the
-    // pair is confirmed (same as the Antigravity build).
-    assert.equal(findMerge(result)?.indexer, 'streammerge');
+    // Option A: never inject an unconfirmed pending card on HLS timeout;
+    // keep the selection running in background so a later refresh can reuse it.
+    assert.equal(findMerge(result), undefined);
     // The singleshot probes started on the resolve, before the timeout.
     assert.equal(opened.filter((url) => url === video.url).length, 1);
     assert.equal(opened.filter((url) => url === audio.url).length, 1);

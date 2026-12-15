@@ -2283,7 +2283,19 @@ async function selectMuxPairWithProbe(
     // No filters here: video preferred buckets must not leak into the base
     // audio order; audioScore below applies only the audio buckets.
   );
-  const audioPool = audioRanked
+  const hasAudioLanguageHint = (stream: ParsedStream): boolean => {
+    const langs = stream.parsedFile?.languages ?? [];
+    if (langs.some((l) => /\b(multi|dual)\b/i.test(l))) return true;
+    const text = [
+      stream.filename,
+      stream.originalName,
+      stream.originalDescription,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return /\b(multi|dual|dublado|dub|pt[-_. ]?br|portugu[eê]s)\b/i.test(text);
+  };
+  const scoredAudio = audioRanked
     .filter((s) => s !== video && !!s.url)
     .map((stream) => ({
       stream,
@@ -2294,7 +2306,23 @@ async function selectMuxPairWithProbe(
         : isTrustedAudioAddon(stream, options.trustedAudioAddons ?? [])
           ? 1
           : 0,
-    }))
+    }));
+  const hasAnySignal =
+    (options.trustedAudioAddons?.length ?? 0) > 0 ||
+    scoredAudio.some(
+      ({ stream, priority }) => priority >= 1 || hasAudioLanguageHint(stream)
+    );
+  const audioPool = scoredAudio
+    .filter(({ stream, priority }) => {
+      if (priority >= 1 || hasAudioLanguageHint(stream)) return true;
+      // If trusted audio addons are configured or any target-language/multi/dual
+      // candidate exists, never waste probes on unlabelled foreign video files.
+      if (hasAnySignal) return false;
+      // In large real-world pools without any target-language signal, skip
+      // foreign/unlabelled video files instead of probing 9 English releases.
+      if (scoredAudio.length > 2) return false;
+      return true;
+    })
     .map(({ stream, priority }) => {
       const prewarmed = stream.url ? prewarmResolved.get(stream.url) : undefined;
       const prewarmHit =

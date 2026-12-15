@@ -488,9 +488,19 @@ export async function injectStreamMergeStreams(
       createdAt: Date.now(),
       selectedPair: null,
     };
+    const useFreshListDirectly =
+      mode === 'hls' &&
+      options.waitBudgetMs !== undefined &&
+      options.waitBudgetMs > 0;
     sessionId = muxRegistry.createPending(async () => {
       try {
-        const refreshed = refreshStreams ? await refreshStreams() : streams;
+        // When HLS list-wait starts selection immediately, `streams` was just
+        // fetched milliseconds ago; calling refreshStreams() again wastes the
+        // entire 8s wait budget re-querying every addon before probing starts.
+        const refreshed =
+          refreshStreams && !useFreshListDirectly
+            ? await refreshStreams()
+            : streams;
         const refreshedCandidates = refreshed.filter(isDonor);
         const pair = await selectMuxPairAsync(refreshedCandidates, {
           ...selectionOptions,
@@ -605,20 +615,12 @@ export async function injectStreamMergeStreams(
         waitBudgetMs: options.waitBudgetMs,
         videoFilename: video.filename,
       },
-      'Stream Merge list wait budget elapsed, injecting pending stream while selection continues in background'
+      'Stream Merge list wait budget elapsed without a confirmed pair, skipping injection while selection continues in background'
     );
-    // The route waits on muxRegistry.resolve() before serving, so a pending
-    // card is safe: on click it blocks until the pair is confirmed (as in the
-    // Antigravity build) and only then opens the indexed follow-seek session.
-    const pending = buildServerOrHlsMergeStream(
-      video,
-      sessionId,
-      baseUrl,
-      label,
-      mode,
-      pinToTop
-    );
-    return options.onlyMerged ? [pending] : [...streams, pending];
+    // Option A: never emit an unconfirmed pending HLS card that can fail with
+    // 502 on click (e.g. when no target-language audio exists). The background
+    // selection stays in selectionReuseCache so a quick refresh gets it immediately.
+    return streams;
   }
 
   logger.info(

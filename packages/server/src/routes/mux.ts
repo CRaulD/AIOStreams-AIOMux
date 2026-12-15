@@ -523,6 +523,14 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
       return;
     }
     if (follow) {
+      logger.info(
+        {
+          sessionId,
+          segments: follow.segments.length,
+          audioTrackIndex: session.audioTrackIndex,
+        },
+        'HLS playlist served to player'
+      );
       res
         .status(200)
         .set('cache-control', 'no-store')
@@ -582,6 +590,12 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
         await follow.ensureBackground();
         const segment = await follow.getSegment(segmentIndex);
         if (res.destroyed) return;
+        if (segmentIndex === 0) {
+          logger.info(
+            { sessionId, bytes: segment.size },
+            'HLS segment 0 served to player'
+          );
+        }
         // HLS players ask for whole segments (Range: bytes=0-). Partial ranges
         // are ignored on purpose: the whole file is served with 200.
         res
