@@ -37,13 +37,13 @@ const HLS_MUX_TTL_MS = 6 * 60 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 5_000;
 const AUDIO_PROBE_TIMEOUT_MS = 3_500;
 /** Opening only learns size/range; it must not eat the probe's budget. */
-const OPEN_TIMEOUT_MS = 5_000;
-/** First video batch gets the stable Antigravity grace; fallbacks stay at 5s. */
-const FIRST_VIDEO_OPEN_TIMEOUT_MS = 8_000;
+const OPEN_TIMEOUT_MS = 3_500;
+/** First video batch must finish well inside the 6-12s list wait budget so Batch 2 can still confirm. */
+const FIRST_VIDEO_OPEN_TIMEOUT_MS = 4_500;
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
 const MAX_AUDIO_INFLIGHT_PER_ORIGIN = 2;
-const VIDEO_PROBE_TIMEOUT_MS = 5_000;
+const VIDEO_PROBE_TIMEOUT_MS = 3_500;
 /** Grace for a better-ranked video candidate before a faster SDR sibling wins. */
 const VIDEO_PREFERENCE_GRACE_MS = 1_200;
 const DURATION_MATCH_TOLERANCE_S = 2;
@@ -290,14 +290,51 @@ class ProbeOriginCircuit {
   take(pool: ParsedStream[], limit: number): ParsedStream[] {
     const fallback = !pool.some((stream) => !this.isDeferred(stream));
     const urls = new Set<string>();
-    const batch = pool
-      .filter((stream) => {
-        if (!fallback && this.isDeferred(stream)) return false;
-        if (!stream.url || urls.has(stream.url)) return false;
-        urls.add(stream.url);
-        return true;
-      })
-      .slice(0, limit);
+    const eligible = pool.filter((stream) => {
+      if (!fallback && this.isDeferred(stream)) return false;
+      if (!stream.url || urls.has(stream.url)) return false;
+      urls.add(stream.url);
+      return true;
+    });
+    // When taking a batch of 3+ videos, cap one origin at 2 slots if another
+    // origin exists at the exact same resolution tier so one stalled host
+    // cannot consume all 3 slots of Batch 1.
+    let batch: ParsedStream[];
+    if (!fallback && this.role === 'video' && limit >= 3 && eligible.length > limit) {
+      batch = [];
+      const counts = new Map<string, number>();
+      const topRes = namedResolution(eligible[0]);
+      for (const stream of eligible) {
+        if (batch.length >= limit) break;
+        const origin = stream.url ? probeOrigin(stream.url) : null;
+        const used = origin ? (counts.get(origin) ?? 0) : 0;
+        if (
+          origin &&
+          used >= 2 &&
+          topRes > 0 &&
+          namedResolution(stream) === topRes &&
+          eligible.some(
+            (alt) =>
+              !batch.includes(alt) &&
+              namedResolution(alt) === topRes &&
+              alt.url &&
+              probeOrigin(alt.url) !== origin
+          )
+        ) {
+          continue;
+        }
+        batch.push(stream);
+        if (origin) counts.set(origin, used + 1);
+      }
+      if (batch.length < limit) {
+        for (const stream of eligible) {
+          if (batch.length >= limit) break;
+          if (!batch.includes(stream)) batch.push(stream);
+        }
+      }
+    } else {
+      batch = eligible.slice(0, limit);
+    }
     if (!fallback) return batch;
     const origins = new Set(
       batch
@@ -2240,21 +2277,23 @@ async function selectMuxPairWithProbe(
       const origin = candidate.url ? probeOrigin(candidate.url) : null;
       return origin !== null && isProbeOriginDeferred('audio', origin);
     };
-    // Prefer non-deferred origins; if every origin is deferred, keep fail-open.
+    // Prefer up to 4 distinct non-deferred origins (e.g. FenixFlix, FastCine, BestCine, ...)
+    // so reliable audio donors are already confirmed by the time video probing finishes.
+    const prewarmLimit = 4;
     for (const deferredPass of [false, true] as const) {
-      if (prewarmCandidates.length >= 3) break;
+      if (prewarmCandidates.length >= prewarmLimit) break;
       for (const candidate of prewarmPool) {
-        if (prewarmCandidates.length >= 3) break;
+        if (prewarmCandidates.length >= prewarmLimit) break;
         if (isDeferredCandidateOrigin(candidate) !== deferredPass) continue;
         const origin = candidate.url ? probeOrigin(candidate.url) : null;
         if (origin && prewarmOrigins.has(origin)) continue;
         if (origin) prewarmOrigins.add(origin);
         prewarmCandidates.push(candidate);
       }
-      if (prewarmCandidates.length < 3) {
+      if (prewarmCandidates.length < prewarmLimit) {
         const picked = new Set(prewarmCandidates);
         for (const candidate of prewarmPool) {
-          if (prewarmCandidates.length >= 3) break;
+          if (prewarmCandidates.length >= prewarmLimit) break;
           if (picked.has(candidate)) continue;
           if (isDeferredCandidateOrigin(candidate) !== deferredPass) continue;
           prewarmCandidates.push(candidate);

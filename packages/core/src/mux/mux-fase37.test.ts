@@ -898,8 +898,8 @@ describe('video reprioritisation (Fase 40)', () => {
   it('does not reintroduce a deferred origin while an alternative remains', async (t) => {
     const first = first4k('deferred', true);
     const deferredHd = stream('https://deferred.f40.test/720', '720p');
-    const alternative = stream('https://alternative.f40.test/video', '2160p');
-    const audio = stream('https://alternative.f40.test/audio', '2160p', true);
+    const alternative = stream('https://alternative.f40.test/video', '1080p');
+    const audio = stream('https://alternative.f40.test/audio', '1080p', true);
     const events = circuitEvents(t);
     const { opened } = mockProbes(t, (url) => {
       if (first.some((candidate) => candidate.url === url)) {
@@ -1182,5 +1182,25 @@ describe('first confirmed video in a batch (Fase 44)', () => {
     const third = await selectMuxPairAsync([v1, v2, goodAudio]);
     assert.ok(third);
     assert.equal(third.video, v2);
+  });
+
+  it('diversifies Batch 1 across same-resolution origins instead of stalling all 3 slots on one host', async (t) => {
+    const stalled = Array.from({ length: 3 }, (_, i) =>
+      stream(`https://stalled-4k.test/${i}.mkv`, '2160p')
+    );
+    const healthyAlt = stream('https://fast-4k.test/good.mkv', '2160p');
+    const audio = stream('https://fast-4k.test/audio.mp4', '1080p', true);
+
+    const { opened } = mockProbes(t, (url) => {
+      if (url.includes('stalled-4k.test')) throw new Error('origin slow');
+      return media(url.includes('/good.mkv'), ...(url.includes('/audio.mp4') ? ['por'] : []));
+    });
+
+    const pair = await selectMuxPairAsync([...stalled, healthyAlt, audio]);
+    assert.ok(pair);
+    assert.equal(pair.video, healthyAlt);
+    // Slot 3 of Batch 1 picked healthyAlt instead of stalled[2].
+    assert.equal(opened.includes(stalled[2].url!), false);
+    assert.equal(opened.includes(healthyAlt.url!), true);
   });
 });
