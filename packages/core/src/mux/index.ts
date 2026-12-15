@@ -725,11 +725,19 @@ function withinMergeResolutionBounds(
   return true;
 }
 
+function isDashManifest(stream: ParsedStream): boolean {
+  return (
+    /\.mpd(?:[?#]|$)/i.test(stream.url ?? '') ||
+    /\.mpd\b/i.test(stream.filename ?? '')
+  );
+}
+
 /** Eligibility of a stream as a video donor for the merge. */
 export function isMergeVideoCandidate(
   stream: ParsedStream,
   options: StreamMergePoolOptions = {}
 ): boolean {
+  if (isDashManifest(stream)) return false;
   return (
     matchesMergeStreamTypes(stream, options.streamTypes) &&
     withinMergeResolutionBounds(
@@ -748,12 +756,7 @@ export function isMergeAudioCandidate(
   options: StreamMergePoolOptions = {}
 ): boolean {
   // MPEG-DASH manifests (.mpd) cannot be opened by httpReader/HLS follow-seek.
-  if (
-    /\.mpd(?:[?#]|$)/i.test(stream.url ?? '') ||
-    /\.mpd\b/i.test(stream.filename ?? '')
-  ) {
-    return false;
-  }
+  if (isDashManifest(stream)) return false;
   return (
     matchesMergeStreamTypes(stream, options.streamTypes) &&
     matchesMergeAddonAllowList(stream, options.audioAddons) &&
