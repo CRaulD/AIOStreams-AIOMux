@@ -26,6 +26,72 @@ import {
 } from '../remuxdb/wrap.js';
 import { resolveStoredMediaInfo } from '../media-info/lookup.js';
 
+const ADDON_QUARANTINE_STRIKES = 2;
+const ADDON_QUARANTINE_SHORT_MS = 60_000;
+const ADDON_QUARANTINE_LONG_MS = 90_000;
+const ADDON_QUARANTINE_MAX_ENTRIES = 500;
+const addonFetchHealth = new Map<string, { failures: number; skipUntil: number }>();
+
+function isTransientAddonFetchFailure(errorKind: AnalyticsErrorKind, errMsg: string): boolean {
+  if (errorKind === 'timeout') return true;
+  return /\b(500|502|503|504)\b|timed?\s*out|econnreset|etimedout|epipe|fetch failed|aborted due to timeout/i.test(
+    errMsg
+  );
+}
+
+export function isAddonFetchQuarantined(manifestUrl: string, now = Date.now()): boolean {
+  const entry = addonFetchHealth.get(manifestUrl);
+  if (!entry || entry.skipUntil === 0) return false;
+  if (entry.skipUntil > now) return true;
+  // Auto-recover after cooldown expires; keep failure count at 1 so another
+  // immediate failure re-quarantines quickly without permanently sticking.
+  entry.skipUntil = 0;
+  entry.failures = Math.min(entry.failures, ADDON_QUARANTINE_STRIKES - 1);
+  return false;
+}
+
+export function recordAddonFetchSuccess(manifestUrl: string): void {
+  addonFetchHealth.delete(manifestUrl);
+}
+
+export function recordAddonFetchFailure(
+  manifestUrl: string,
+  addonName: string,
+  errorKind: AnalyticsErrorKind,
+  errMsg: string,
+  now = Date.now()
+): boolean {
+  if (!isTransientAddonFetchFailure(errorKind, errMsg)) return false;
+  const prev = addonFetchHealth.get(manifestUrl);
+  const failures = (prev?.failures ?? 0) + 1;
+  const quarantineMs =
+    failures >= ADDON_QUARANTINE_STRIKES * 2
+      ? ADDON_QUARANTINE_LONG_MS
+      : failures >= ADDON_QUARANTINE_STRIKES
+        ? ADDON_QUARANTINE_SHORT_MS
+        : 0;
+  const skipUntil = quarantineMs > 0 ? now + quarantineMs : 0;
+  addonFetchHealth.delete(manifestUrl);
+  addonFetchHealth.set(manifestUrl, { failures, skipUntil });
+  while (addonFetchHealth.size > ADDON_QUARANTINE_MAX_ENTRIES) {
+    const oldest = addonFetchHealth.keys().next().value;
+    if (oldest === undefined) break;
+    addonFetchHealth.delete(oldest);
+  }
+  if (quarantineMs > 0) {
+    logger.warn(
+      { addon: addonName, failures, quarantineMs },
+      'addon temporarily quarantined after repeated timeouts/5xx'
+    );
+    return true;
+  }
+  return false;
+}
+
+export function resetAddonFetchQuarantine(): void {
+  addonFetchHealth.clear();
+}
+
 /**
  * Per-addon outcome tracked through {@link StreamFetcher.fetch} and surfaced
  * to `resources.ts` so the per-user `addon_contribution` event can attribute
@@ -138,12 +204,31 @@ class StreamFetcher {
       return true;
     });
 
+    // Skip addons temporarily quarantined for repeated timeouts/5xx as long as
+    // at least one healthy addon remains (fail-open if all are quarantined).
+    if (addons.length > 1) {
+      const healthyAddons = addons.filter(
+        (addon) => !isAddonFetchQuarantined(addon.manifestUrl)
+      );
+      if (healthyAddons.length > 0 && healthyAddons.length < addons.length) {
+        const skippedNames = addons
+          .filter((addon) => !healthyAddons.includes(addon))
+          .map((addon) => getAddonName(addon));
+        logger.info(
+          { skippedAddons: skippedNames },
+          'skipping temporarily quarantined addons during stream fetch'
+        );
+        addons = healthyAddons;
+      }
+    }
+
     // Helper function to fetch streams from an addon and log summary
     const fetchFromAddon = async (addon: Addon) => {
       const start = Date.now();
 
       try {
         const streams = await new Wrapper(addon).getStreams(type, id);
+        recordAddonFetchSuccess(addon.manifestUrl);
         const errorStreams = streams.filter(
           (s) => s.type === constants.ERROR_STREAM_TYPE
         );
@@ -220,6 +305,12 @@ class StreamFetcher {
         };
         const { error_kind } = classifyAddonError('stream', error);
         const took = Date.now() - start;
+        recordAddonFetchFailure(
+          addon.manifestUrl,
+          getAddonName(addon),
+          error_kind,
+          errMsg
+        );
         dispositions.set(addon.manifestUrl, {
           addon,
           disposition: 'error',

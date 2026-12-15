@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import {
   createLogger,
+  deferSlowVideoOrigin,
   muxRegistry,
   spawnFfmpegMux,
   openProbedInput,
@@ -676,6 +677,9 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
         body.pipe(res);
         return;
       } catch (error) {
+        if (/wait timed out/i.test(safeError(error)) && session.videoUrl) {
+          deferSlowVideoOrigin(session.videoUrl);
+        }
         if (
           !res.headersSent &&
           isAudioPromotionError(error) &&

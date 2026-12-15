@@ -215,23 +215,52 @@ class ProbeFailureError extends Error {
 }
 
 // Persist across selections so a host in rate-limit (HTTP 429) or repeatedly
-// failing is not re-probed on every click/preload (A = negative cache, B =
-// circuit on rate-limit). Deferral is keyed by ORIGIN and shared across roles,
-// because rate-limit/transport failure hits the whole host, not one role.
-// Fail-open fallback in take() is unchanged; deferred origins auto-recover
-// after the TTL.
-const PROBE_CIRCUIT_TTL_MS = 120_000;
+// Circuit breaker keyed by role:origin so audio failures on a multi-role host
+// (e.g. MovieBox audio links on pengu.uk) never defer its 4K video links.
+// Progressive backoff (2m -> 5m -> 10m) auto-recovers on TTL expiry or first success,
+// and take()/tryFill() stay fail-open whenever only deferred origins remain.
+const PROBE_CIRCUIT_BACKOFF_MS = [120_000, 300_000, 600_000] as const;
+const SLOW_VIDEO_DEFER_MS = 300_000;
 const probeCircuitFailures = new Map<string, { count: number; lastFailure: number }>();
-const probeCircuitDeferred = new Map<string, number>(); // origin -> deferredUntil
+const probeCircuitDeferred = new Map<string, number>(); // role:origin -> deferredUntil
 
-function isProbeOriginDeferred(origin: string): boolean {
-  const until = probeCircuitDeferred.get(origin);
+function probeCircuitKey(role: 'video' | 'audio', origin: string): string {
+  return `${role}:${origin}`;
+}
+
+function probeCircuitTtlMs(failures: number): number {
+  if (failures >= 9) return PROBE_CIRCUIT_BACKOFF_MS[2];
+  if (failures >= 6) return PROBE_CIRCUIT_BACKOFF_MS[1];
+  return PROBE_CIRCUIT_BACKOFF_MS[0];
+}
+
+function isProbeOriginDeferred(role: 'video' | 'audio', origin: string): boolean {
+  const key = probeCircuitKey(role, origin);
+  const until = probeCircuitDeferred.get(key);
   if (until === undefined) return false;
   if (until > Date.now()) return true;
   // TTL expired: auto-recover the origin.
-  probeCircuitDeferred.delete(origin);
-  probeCircuitFailures.delete(origin);
+  probeCircuitDeferred.delete(key);
+  probeCircuitFailures.delete(key);
   return false;
+}
+
+/**
+ * Temporarily defers a video origin that stalled past the first-segment watchdog
+ * (e.g. hosts serving below real-time), while remaining fail-open if no alternative exists.
+ */
+export function deferSlowVideoOrigin(url: string): void {
+  const origin = probeOrigin(url);
+  if (!origin) return;
+  const key = probeCircuitKey('video', origin);
+  const prev = probeCircuitFailures.get(key)?.count ?? 0;
+  const count = Math.max(3, prev + 3);
+  probeCircuitFailures.set(key, { count, lastFailure: Date.now() });
+  probeCircuitDeferred.set(key, Date.now() + SLOW_VIDEO_DEFER_MS);
+  logger.warn(
+    { reason: 'slow_video_origin_deferred', origin, deferMs: SLOW_VIDEO_DEFER_MS },
+    'Stream Merge deferring slow video origin after playback stall'
+  );
 }
 
 class ProbeOriginCircuit {
@@ -242,13 +271,14 @@ class ProbeOriginCircuit {
     const origin = stream.url ? probeOrigin(stream.url) : null;
     if (origin === null) return false;
     // Opportunistic expiry so stale failures don't strand a recovered origin.
-    isProbeOriginDeferred(origin);
-    return (probeCircuitFailures.get(origin)?.count ?? 0) >= 3;
+    isProbeOriginDeferred(this.role, origin);
+    const key = probeCircuitKey(this.role, origin);
+    return (probeCircuitFailures.get(key)?.count ?? 0) >= 3;
   }
 
   private isDeferred(stream: ParsedStream): boolean {
     const origin = stream.url ? probeOrigin(stream.url) : null;
-    return origin !== null && isProbeOriginDeferred(origin);
+    return origin !== null && isProbeOriginDeferred(this.role, origin);
   }
 
   /** Prefer other origins, but never strand candidates when only deferred ones remain. */
@@ -268,16 +298,18 @@ class ProbeOriginCircuit {
       batch
         .map((stream) => (stream.url ? probeOrigin(stream.url) : null))
         .filter(
-          (origin): origin is string => !!origin && probeCircuitDeferred.has(origin)
+          (origin): origin is string =>
+            !!origin && probeCircuitDeferred.has(probeCircuitKey(this.role, origin))
         )
     );
     for (const origin of origins) {
+      const key = probeCircuitKey(this.role, origin);
       logger.warn(
         {
           reason: 'probe_circuit_fallback',
           origin,
           role: this.role,
-          failures: probeCircuitFailures.get(origin)?.count ?? 0,
+          failures: probeCircuitFailures.get(key)?.count ?? 0,
         },
         'selectMuxPairAsync: probe circuit fallback'
       );
@@ -302,22 +334,24 @@ class ProbeOriginCircuit {
   record(stream: ParsedStream, reason: string | null): void {
     const origin = stream.url ? probeOrigin(stream.url) : null;
     if (origin === null) return;
+    const key = probeCircuitKey(this.role, origin);
     if (
       reason !== 'open_failed' &&
       reason !== 'open_timeout' &&
       reason !== 'probe_failed' &&
       reason !== 'probe_timeout'
     ) {
-      probeCircuitFailures.delete(origin);
-      probeCircuitDeferred.delete(origin);
+      probeCircuitFailures.delete(key);
+      probeCircuitDeferred.delete(key);
       return;
     }
-    const count = (probeCircuitFailures.get(origin)?.count ?? 0) + 1;
-    probeCircuitFailures.set(origin, { count, lastFailure: Date.now() });
-    if (count === 3) {
-      probeCircuitDeferred.set(origin, Date.now() + PROBE_CIRCUIT_TTL_MS);
+    const count = (probeCircuitFailures.get(key)?.count ?? 0) + 1;
+    probeCircuitFailures.set(key, { count, lastFailure: Date.now() });
+    if (count >= 3 && count % 3 === 0) {
+      const ttlMs = probeCircuitTtlMs(count);
+      probeCircuitDeferred.set(key, Date.now() + ttlMs);
       logger.warn(
-        { reason: 'probe_circuit_open', origin, role: this.role, failures: 3 },
+        { reason: 'probe_circuit_open', origin, role: this.role, failures: count, ttlMs },
         'selectMuxPairAsync: probe circuit open'
       );
     }
@@ -2141,7 +2175,7 @@ async function selectMuxPairWithProbe(
     const prewarmOrigins = new Set<string>();
     const isDeferredCandidateOrigin = (candidate: ParsedStream): boolean => {
       const origin = candidate.url ? probeOrigin(candidate.url) : null;
-      return origin !== null && isProbeOriginDeferred(origin);
+      return origin !== null && isProbeOriginDeferred('audio', origin);
     };
     // Prefer non-deferred origins; if every origin is deferred, keep fail-open.
     for (const deferredPass of [false, true] as const) {
@@ -2367,6 +2401,12 @@ async function selectMuxPairWithProbe(
   let audioCandidatesAttempted = 0;
   const audioFailures: CandidateFailure[] = [];
   const audioCircuit = new ProbeOriginCircuit('audio');
+  const recordedAudioCircuit = new Set<ParsedStream>();
+  const recordAudioCircuitOnce = (audio: ParsedStream, reason: string | null) => {
+    if (recordedAudioCircuit.has(audio)) return;
+    recordedAudioCircuit.add(audio);
+    audioCircuit.record(audio, reason);
+  };
   const confirmedAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe }> = [];
   const consensusCandidates: Array<{ audio: ParsedStream; probe: AudioTrackProbe; diff: number }> = [];
 
@@ -2468,6 +2508,7 @@ async function selectMuxPairWithProbe(
     const wrapped = probing.then(
       (value) => {
         results.set(audio, { status: 'fulfilled', value });
+        recordAudioCircuitOnce(audio, value.hasAudio ? null : 'no_audio_track');
         if (value.hasAudio && (value.index !== null || value.assumed)) {
           const audioDur = value.duration ?? streamDurationSeconds(audio);
           const limitDiff = exceedsAudioDurationLimit(audioDur, videoDurationSec, Boolean(value.assumed));
@@ -2483,6 +2524,12 @@ async function selectMuxPairWithProbe(
       },
       (reason) => {
         results.set(audio, { status: 'rejected', reason });
+        // Do not strike an origin that was merely aborted because a winner already settled.
+        if (!settledWinner) {
+          const kind =
+            reason instanceof AudioTrackProbeError ? reason.reason : 'probe_failed';
+          recordAudioCircuitOnce(audio, kind);
+        }
       }
     ).finally(() => {
       clearTimeout(timeout);
@@ -2500,7 +2547,7 @@ async function selectMuxPairWithProbe(
     while (inFlight.size < PROBE_CANDIDATES && audioCandidatesAttempted < MAX_PROBE_CANDIDATES) {
       const isDeferredAudio = (s: ParsedStream) => {
         const o = s.url ? probeOrigin(s.url) : null;
-        return o !== null && isProbeOriginDeferred(o);
+        return o !== null && isProbeOriginDeferred('audio', o);
       };
       const next = audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s) && !isDeferredAudio(s) && !audioCircuit.wouldExceedStrikeCap(s));
       const nextRelaxed = next ?? audioRemaining.find((s) => !inFlight.has(s) && !results.has(s) && canStart(s) && !isDeferredAudio(s));
@@ -2643,7 +2690,7 @@ async function selectMuxPairWithProbe(
     if (!settled) return { accepted: false };
     if (settled.status === 'rejected') {
       const reason = settled.reason instanceof AudioTrackProbeError ? settled.reason.reason : 'probe_failed';
-      audioCircuit.record(audio, reason);
+      recordAudioCircuitOnce(audio, reason);
       audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason, kind: reason });
       diag.audio(audio, undefined);
       logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason }, 'selectMuxPairAsync: audio candidate rejected');
@@ -2651,14 +2698,14 @@ async function selectMuxPairWithProbe(
     }
     const audioTrack = settled.value;
     if (!audioTrack.hasAudio) {
-      audioCircuit.record(audio, 'no_audio_track');
+      recordAudioCircuitOnce(audio, 'no_audio_track');
       audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_audio_track' });
       diag.audio(audio, audioTrack);
       logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_audio_track' }, 'selectMuxPairAsync: audio candidate rejected');
       return { accepted: false };
     }
     if (audioTrack.index === null || audioTrack.language === null) {
-      audioCircuit.record(audio, null);
+      recordAudioCircuitOnce(audio, null);
       audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_matching_language' });
       diag.audio(audio, audioTrack);
       logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), preferred, reason: 'no_matching_language' }, 'selectMuxPairAsync: audio candidate rejected');
@@ -2668,13 +2715,13 @@ async function selectMuxPairWithProbe(
     const durationDiff = exceedsAudioDurationLimit(audioDurationSec, videoDurationSec, Boolean(audioTrack.assumed));
     if (durationDiff !== null) {
       // Allow <=300s only via consensus path handled below.
-      audioCircuit.record(audio, null);
+      recordAudioCircuitOnce(audio, null);
       audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_mismatch' });
       diag.audio(audio, audioTrack, 'duration_mismatch');
       logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), videoDurationSec: videoDurationSec !== undefined ? Math.round(videoDurationSec * 100) / 100 : undefined, audioDurationSec: audioDurationSec !== undefined ? Math.round(audioDurationSec * 100) / 100 : undefined, durationDiffSec: Math.round(durationDiff * 100) / 100, assumedUnlabelled: Boolean(audioTrack.assumed), reason: 'duration_mismatch' }, 'selectMuxPairAsync: audio candidate rejected');
       return { accepted: false };
     }
-    audioCircuit.record(audio, null);
+    recordAudioCircuitOnce(audio, null);
     diag.audio(audio, audioTrack);
     diag.selected(selectedVideo, audio, audioTrack.index, audioTrack.language);
     diag.emit('pair');
@@ -2693,10 +2740,10 @@ async function selectMuxPairWithProbe(
       diag.audio(audio, probe, statusOverride);
       if (result.status === 'rejected') {
         const reason = result.reason instanceof AudioTrackProbeError ? result.reason.reason : 'probe_failed';
-        audioCircuit.record(audio, reason);
+        recordAudioCircuitOnce(audio, reason);
       } else if (probe) {
-        if (!probe.hasAudio) audioCircuit.record(audio, 'no_audio_track');
-        else audioCircuit.record(audio, null);
+        if (!probe.hasAudio) recordAudioCircuitOnce(audio, 'no_audio_track');
+        else recordAudioCircuitOnce(audio, null);
       }
     }
     const outcome = handleCandidate(winner);
@@ -2764,7 +2811,7 @@ async function selectMuxPairWithProbe(
       const { audio, probe } = consensusPick;
       const idx = probe.index as number;
       const lang = probe.language as string;
-      audioCircuit.record(audio, null);
+      recordAudioCircuitOnce(audio, null);
       diag.audio(audio, probe);
       diag.selected(selectedVideo, audio, idx, lang);
       diag.emit('pair');

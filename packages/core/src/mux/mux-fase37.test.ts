@@ -1,7 +1,12 @@
 import { beforeEach, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { muxProbe, resetMuxProbeState, selectMuxPairAsync } from './index.js';
+import {
+  deferSlowVideoOrigin,
+  muxProbe,
+  resetMuxProbeState,
+  selectMuxPairAsync,
+} from './index.js';
 import type { ParsedStream } from '../db/schemas.js';
 import type { MediaInfoRecord } from '../media-info/record.js';
 import { logRingBuffer } from '../logging/ring-buffer.js';
@@ -1144,4 +1149,38 @@ describe('first confirmed video in a batch (Fase 44)', () => {
       );
     });
   }
+
+  it('isolates audio circuit failures from video on the same origin and defers slow video origins', async (t) => {
+    const v1 = stream('https://shared-role.test/4k-movie.mkv', '2160p');
+    const v2 = stream('https://alt-video.test/4k-alt.mkv', '2160p');
+    const badAudios = Array.from({ length: 3 }, (_, i) =>
+      stream(`https://shared-role.test/audio-${i}.mp4`, '1080p', true)
+    );
+    const goodAudio = stream('https://good-audio.test/pt.mp4', '1080p', true);
+
+    mockProbes(t, (url) => {
+      if (url.includes('shared-role.test/audio-')) {
+        throw new Error('audio link dead');
+      }
+      if (url.includes('good-audio.test')) return media(false, 'por');
+      return media(true);
+    });
+
+    // Selection 1: 3 audio failures on shared-role.test open audio:shared-role.test.
+    const first = await selectMuxPairAsync([v1, v2, ...badAudios, goodAudio]);
+    assert.ok(first);
+    assert.equal(first.video, v1);
+    assert.equal(first.audio, goodAudio);
+
+    // Selection 2: video on shared-role.test must NOT be deferred by the audio failures.
+    const second = await selectMuxPairAsync([v1, v2, goodAudio]);
+    assert.ok(second);
+    assert.equal(second.video, v1);
+
+    // Deferring shared-role.test as a slow video host switches the next selection to v2.
+    deferSlowVideoOrigin(v1.url!);
+    const third = await selectMuxPairAsync([v1, v2, goodAudio]);
+    assert.ok(third);
+    assert.equal(third.video, v2);
+  });
 });
