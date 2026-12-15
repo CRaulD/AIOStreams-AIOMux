@@ -42,6 +42,7 @@ import {
   type HlsVideoProxy,
   type HlsVideoSourceSegment,
 } from './hls-video-index.js';
+import { detectAvOffsetSec } from './av-sync.js';
 
 const CACHE_VERSION = 1;
 const TARGET_SECONDS = 5;
@@ -81,6 +82,10 @@ export interface HlsSessionOptions {
   deferBackground?: boolean;
   /** Max wait for transient retry on audio reads (ms). Defaults to 5_500. */
   audioRetryMaxWaitMs?: number;
+  /** Known audio donor duration (seconds) to trigger auto-sync when editions differ. */
+  audioDurationSec?: number;
+  /** Explicit A/V offset (`audioTime = videoTime + audioOffsetSec`), bypassing auto-sync. */
+  audioOffsetSec?: number;
 }
 
 export interface HlsSegment {
@@ -134,6 +139,8 @@ interface CacheMetadata {
   segments: SegmentMeta[];
   bytes: number;
   lastAccess: number;
+  /** Detected or configured A/V timeline offset (`audioTime = videoTime + audioOffsetSec`). */
+  audioOffsetSec?: number;
 }
 
 interface RootState {
@@ -160,6 +167,9 @@ interface SessionContext {
   hlsVideoHeaders?: Record<string, string>;
   hlsVideoSegments?: HlsVideoSourceSegment[];
   hlsVideoProxy?: HlsVideoProxy;
+  audioDurationSec?: number;
+  explicitAudioOffsetSec?: number;
+  audioOffsetSec: number;
   prefetch: boolean;
   prefetchAhead: number;
   readTimeoutMs: number;
@@ -1273,22 +1283,30 @@ class HlsSessionImpl implements HlsSession {
         .map((segment) => (segment.end - start).toFixed(6));
       const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
       let args: string[];
+      const offset = this.ctx.audioOffsetSec;
       if (this.ctx.hlsVideoSegments) {
         const videoWindowPath = path.join(dir, 'video-window.m3u8');
         const windowPlaylist = this.ctx.hlsVideoProxy
           ? this.ctx.hlsVideoProxy.buildWindowPlaylist(startIndex, lastIndex)
           : buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, startIndex, lastIndex);
         await writeFile(videoWindowPath, windowPlaylist, { mode: 0o600 });
+        const rawAudioStart = start + offset;
+        const audioSeek = Math.max(0, rawAudioStart);
+        const audioDelay = rawAudioStart < 0 ? -rawAudioStart : 0;
+        const audioDur = Math.max(0.001, end - start - audioDelay);
         args = [
           '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
           '-fflags', '+discardcorrupt',
           '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
           '-allowed_extensions', 'ALL',
           '-i', videoWindowPath,
-          '-ss', start.toFixed(6), '-t', Math.max(0.001, end - start).toFixed(6), '-i', this.ctx.audioUrl,
+          ...(audioDelay > 0 ? ['-itsoffset', audioDelay.toFixed(6)] : []),
+          '-vn', '-ss', audioSeek.toFixed(6), '-t', audioDur.toFixed(6), '-i', this.ctx.audioUrl,
           '-map', '0:v:0', '-map', map,
           '-map_chapters', '-1', '-map_metadata', '-1',
           '-c', 'copy',
+          // Drop negative-PTS audio packets before the seek point so MP4 audio donors align to 0ms.
+          '-ss', '0',
           '-f', 'segment', '-segment_format', 'mpegts',
           '-segment_format_options', 'mpegts_flags=+initial_discontinuity',
           '-segment_start_number', String(startIndex),
@@ -1301,15 +1319,25 @@ class HlsSessionImpl implements HlsSession {
           path.join(dir, 'seg%d.ts'),
         ];
       } else {
+        const audioInputArgs =
+          offset !== 0
+            ? [
+                '-vn',
+                '-itsoffset', (-offset).toFixed(6),
+                '-ss', Math.max(0, start + offset).toFixed(6),
+                '-to', Math.max(Math.max(0, start + offset) + 0.001, end + offset).toFixed(6),
+                '-i', this.ctx.audioUrl,
+              ]
+            : ['-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.audioUrl];
         args = [
           '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
           '-copyts', '-start_at_zero',
           '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.videoUrl,
-          '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.audioUrl,
+          ...audioInputArgs,
           '-map', '0:v:0', '-map', map,
           '-map_chapters', '-1', '-map_metadata', '-1',
           '-c', 'copy',
-          ...(start > 0 ? ['-copypriorss', '0'] : []),
+          ...(start > 0 || offset !== 0 ? ['-copypriorss', '0'] : []),
           '-avoid_negative_ts', 'disabled',
           '-f', 'segment', '-segment_format', 'mpegts',
           '-segment_format_options', 'mpegts_flags=+initial_discontinuity:avoid_negative_ts=disabled',
@@ -1403,8 +1431,12 @@ class HlsSessionImpl implements HlsSession {
       }
       const produced = path.join(state.dir, `seg${index}.ts`);
       if ((await sizeOf(produced)) === 0) throw new Error(`background seg${index} produced no file`);
+      const audioStartsLater =
+        this.ctx.audioOffsetSec < 0 &&
+        this.segments[index].end <= -this.ctx.audioOffsetSec + 0.1;
       if (
         this.ctx.audioUrl &&
+        !audioStartsLater &&
         index < this.segments.length - 1 &&
         !(await tsHasAudioPackets(produced))
       ) {
@@ -1480,33 +1512,50 @@ class HlsSessionImpl implements HlsSession {
     const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
     const relative = (segment.end - segment.start).toFixed(6);
     let args: string[];
+    const offset = this.ctx.audioOffsetSec;
     if (this.ctx.hlsVideoSegments) {
       const videoWindowPath = path.join(jobDir, 'video-window.m3u8');
       const windowPlaylist = this.ctx.hlsVideoProxy
         ? this.ctx.hlsVideoProxy.buildWindowPlaylist(index, index)
         : buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, index, index);
       await writeFile(videoWindowPath, windowPlaylist, { mode: 0o600 });
+      const rawAudioStart = segment.start + offset;
+      const audioSeek = Math.max(0, rawAudioStart);
+      const audioDelay = rawAudioStart < 0 ? -rawAudioStart : 0;
+      const audioDur = Math.max(0.001, segment.end - segment.start - audioDelay);
       args = [
         '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
         '-fflags', '+discardcorrupt',
         '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
         '-allowed_extensions', 'ALL',
         '-i', videoWindowPath,
-        '-ss', segment.start.toFixed(6), '-t', Math.max(0.001, segment.end - segment.start).toFixed(6), '-i', this.ctx.audioUrl,
+        ...(audioDelay > 0 ? ['-itsoffset', audioDelay.toFixed(6)] : []),
+        '-vn', '-ss', audioSeek.toFixed(6), '-t', audioDur.toFixed(6), '-i', this.ctx.audioUrl,
         '-map', '0:v:0', '-map', map,
         '-map_chapters', '-1', '-map_metadata', '-1',
         '-c', 'copy',
+        '-ss', '0',
         '-f', 'mpegts',
         '-mpegts_flags', '+initial_discontinuity',
         '-output_ts_offset', segment.start.toFixed(6),
         path.join(jobDir, `seg${index}.ts`),
       ];
     } else {
+      const audioInputArgs =
+        offset !== 0
+          ? [
+              '-vn',
+              '-itsoffset', (-offset).toFixed(6),
+              '-ss', Math.max(0, segment.start + offset).toFixed(6),
+              '-to', Math.max(Math.max(0, segment.start + offset) + 0.001, segment.end + offset).toFixed(6),
+              '-i', this.ctx.audioUrl,
+            ]
+          : ['-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.audioUrl];
       args = [
         '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
         '-copyts', '-start_at_zero',
         '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.videoUrl,
-        '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.audioUrl,
+        ...audioInputArgs,
         '-map', '0:v:0', '-map', map,
         '-map_chapters', '-1', '-map_metadata', '-1',
         '-c', 'copy', '-copypriorss', '0', '-avoid_negative_ts', 'disabled',
@@ -1686,6 +1735,57 @@ async function prepareContent(
         root.bytes += bytes - previous;
       });
     }
+    // Resolve A/V timeline offset: explicit > cached in index.json > frame-based auto-sync
+    // (only when video and audio durations differ by > 1s, so matching pairs add 0 ms).
+    if (ctx.explicitAudioOffsetSec !== undefined) {
+      ctx.audioOffsetSec = ctx.explicitAudioOffsetSec;
+    } else if (typeof meta.audioOffsetSec === 'number' && Number.isFinite(meta.audioOffsetSec)) {
+      ctx.audioOffsetSec = meta.audioOffsetSec;
+    } else if (
+      ctx.audioDurationSec !== undefined &&
+      Math.abs(meta.duration - ctx.audioDurationSec) > 1.0 &&
+      Math.abs(meta.duration - ctx.audioDurationSec) <= 90
+    ) {
+      const detected = await detectAvOffsetSec({
+        video:
+          ctx.hlsVideoSegments && ctx.hlsVideoProxy
+            ? {
+                type: 'hls',
+                segments: ctx.hlsVideoSegments,
+                proxy: ctx.hlsVideoProxy,
+                durationSec: meta.duration,
+              }
+            : {
+                type: 'url',
+                url: videoLoopback,
+                durationSec: meta.duration,
+              },
+        audioUrl: ctx.audioUrl,
+        audioDurationSec: ctx.audioDurationSec,
+        timeoutMs: Math.min(ctx.readTimeoutMs, 6_000),
+        signal: ctx.lifetime.signal,
+      }).catch(() => null);
+      const offsetSec = detected?.offsetSec ?? 0;
+      ctx.audioOffsetSec = offsetSec;
+      await withLock(root, async () => {
+        const fresh = (await readMetadata(dir)) ?? meta!;
+        fresh.audioOffsetSec = offsetSec;
+        if (offsetSec !== 0 && fresh.bytes > 0) {
+          // Drop stale pre-sync cached segments so playback serves the aligned audio.
+          await rm(path.join(dir, 'segments'), { recursive: true, force: true }).catch(() => undefined);
+          for (const seg of fresh.segments) seg.bytes = 0;
+          const previous = root.byKey.get(key) ?? 0;
+          fresh.bytes = 0;
+          root.byKey.set(key, 0);
+          root.bytes = Math.max(0, root.bytes - previous);
+        }
+        await writeMetadata(dir, fresh);
+        meta = fresh;
+      });
+    } else {
+      ctx.audioOffsetSec = 0;
+    }
+
     const session = new HlsSessionImpl(
       ctx,
       meta.segments.map(({ index, start, end }) => ({ index, start, end }))
@@ -1751,6 +1851,15 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     audioTrackIndex: options.audioTrackIndex ?? 0,
     videoHeaders,
     audioHeaders,
+    audioDurationSec: options.audioDurationSec,
+    explicitAudioOffsetSec:
+      options.audioOffsetSec !== undefined && Number.isFinite(options.audioOffsetSec)
+        ? options.audioOffsetSec
+        : undefined,
+    audioOffsetSec:
+      options.audioOffsetSec !== undefined && Number.isFinite(options.audioOffsetSec)
+        ? options.audioOffsetSec
+        : 0,
     prefetch: options.prefetch ?? false,
     prefetchAhead: clampPrefetchAhead(options.prefetchAhead),
     readTimeoutMs,

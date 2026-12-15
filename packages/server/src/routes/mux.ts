@@ -81,6 +81,7 @@ function promoteBackupAudio(
   session.audioUrl = next.url;
   session.audioHeaders = next.headers;
   session.audioTrackIndex = next.trackIndex ?? session.audioTrackIndex;
+  session.audioDurationSec = next.durationSec;
   logger.warn(
     { sessionId, reason, filename: String(filename) },
     'Stream Merge switching to backup audio donor'
@@ -372,6 +373,7 @@ function getOrOpenFollowSeekSession(
             videoHeaders: session.videoHeaders,
             audioHeaders: session.audioHeaders,
             audioTrackIndex: session.audioTrackIndex,
+            audioDurationSec: session.audioDurationSec,
             cacheRoot: hlsFollowCacheDir,
             cacheMaxBytes: muxHlsCacheMaxBytes(),
             prefetch: muxHlsPrefetch(),

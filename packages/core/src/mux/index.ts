@@ -2009,6 +2009,7 @@ export interface MuxAudioSource {
   headers?: Record<string, string>;
   trackIndex: number | null;
   filename?: string;
+  durationSec?: number;
 }
 
 export interface MuxVideoSource {
@@ -2021,6 +2022,8 @@ export interface MuxPair {
   audio: ParsedStream;
   audioTrackIndex: number;
   audioLanguage: string;
+  videoDurationSec?: number;
+  audioDurationSec?: number;
   /** Confirmed target-language donors for playback failover, distinct origins first. */
   backupAudios?: MuxAudioSource[];
   /** Original addon video URL when video.url was replaced by a redirected resolvedUrl. */
@@ -2076,13 +2079,25 @@ export async function selectMuxPairAsync(
  */
 function collectBackupAudios(
   primaryUrl: string,
-  entries: Array<{ audio: ParsedStream; probe: AudioTrackProbe }>
+  entries: Array<{ audio: ParsedStream; probe: AudioTrackProbe }>,
+  videoDurationSec?: number
 ): MuxAudioSource[] {
   const primaryOrigin = probeOrigin(primaryUrl);
   const seen = new Set<string>([primaryUrl]);
+  const sorted = [...entries].sort((a, b) => {
+    const cA = durationCloseness(
+      a.probe.duration ?? streamDurationSeconds(a.audio),
+      videoDurationSec
+    );
+    const cB = durationCloseness(
+      b.probe.duration ?? streamDurationSeconds(b.audio),
+      videoDurationSec
+    );
+    return cA.tier - cB.tier || cA.diff - cB.diff;
+  });
   const diffOrigin: MuxAudioSource[] = [];
   const sameOrigin: MuxAudioSource[] = [];
-  for (const entry of entries) {
+  for (const entry of sorted) {
     if (!entry.audio.url || entry.probe.index === null) continue;
     if (entry.probe.language === null) continue;
     const effectiveUrl =
@@ -2092,11 +2107,13 @@ function collectBackupAudios(
     if (seen.has(entry.audio.url) || seen.has(effectiveUrl)) continue;
     seen.add(entry.audio.url);
     seen.add(effectiveUrl);
+    const dur = entry.probe.duration ?? streamDurationSeconds(entry.audio);
     const item: MuxAudioSource = {
       url: effectiveUrl,
       headers: entry.audio.requestHeaders ?? entry.audio.responseHeaders,
       trackIndex: entry.probe.index,
       filename: entry.audio.filename,
+      ...(dur !== undefined ? { durationSec: dur } : {}),
     };
     const origin = probeOrigin(entry.audio.url) ?? probeOrigin(effectiveUrl);
     if (primaryOrigin && origin && origin === primaryOrigin) {
@@ -2436,12 +2453,26 @@ async function selectMuxPairWithProbe(
         prewarmed.hasAudio &&
         prewarmed.index !== null &&
         prewarmed.language !== null;
+      const knownDur = prewarmed?.duration ?? streamDurationSeconds(stream);
       return {
         stream,
+        closeness: durationCloseness(knownDur, videoDurationSec),
         score: audioScore(stream, prewarmHit ? Math.max(priority, 2) + 1 : priority, options.filters),
       };
     })
-    .sort((a, b) => compareScores(a.score, b.score))
+    .sort((a, b) => {
+      // Only demote candidates already known to mismatch video duration (>2s);
+      // do not skip higher-ranked unprobed candidates (tier 1) before probing them.
+      const mismatchA = a.closeness.tier === 2 ? 1 : 0;
+      const mismatchB = b.closeness.tier === 2 ? 1 : 0;
+      return (
+        mismatchA - mismatchB ||
+        (mismatchA === 1 && mismatchB === 1
+          ? a.closeness.diff - b.closeness.diff
+          : 0) ||
+        compareScores(a.score, b.score)
+      );
+    })
     .map(({ stream }) => stream);
   let audioRemaining = audioPool;
   let audioCandidatesAttempted = 0;
@@ -2662,7 +2693,9 @@ async function selectMuxPairWithProbe(
     const audioSec = settled.value.duration ?? streamDurationSeconds(winner);
     if (audioSec === undefined || videoDurationSec === undefined) return;
     const assumed = Boolean(settled.value.assumed);
-    if (exceedsAudioDurationLimit(audioSec, videoDurationSec, assumed) === null) return;
+    const hardMismatch = exceedsAudioDurationLimit(audioSec, videoDurationSec, assumed) !== null;
+    const softMismatch = !hardMismatch && Math.abs(audioSec - videoDurationSec) > DURATION_MATCH_TOLERANCE_S;
+    if (!hardMismatch && !softMismatch) return;
     const resolutionOf = (stream: ParsedStream) =>
       (stream.url ? probeResolutionCache.get(stream.url) : undefined) ??
       namedResolution(stream);
@@ -2685,9 +2718,10 @@ async function selectMuxPairWithProbe(
         const durationSec = streamDurationSeconds(stream)!;
         return { stream, index, durationSec, diff: Math.abs(durationSec - audioSec) };
       })
-      .filter(
-        ({ durationSec }) =>
-          exceedsAudioDurationLimit(audioSec, durationSec, assumed) === null
+      .filter(({ durationSec, diff }) =>
+        softMismatch
+          ? diff <= DURATION_MATCH_TOLERANCE_S
+          : exceedsAudioDurationLimit(audioSec, durationSec, assumed) === null
       )
       .sort(
         (a, b) =>
@@ -2718,7 +2752,7 @@ async function selectMuxPairWithProbe(
       swapped = true;
       break;
     }
-    if (!swapped) {
+    if (!swapped && hardMismatch) {
       logger.warn(
         {
           reason: 'duration_mismatch_video_fallback_exhausted',
@@ -2771,7 +2805,7 @@ async function selectMuxPairWithProbe(
     diag.audio(audio, audioTrack);
     diag.selected(selectedVideo, audio, audioTrack.index, audioTrack.language);
     diag.emit('pair');
-    const backupAudios = collectBackupAudios(audio.url!, confirmedAudios);
+    const backupAudios = collectBackupAudios(audio.url!, confirmedAudios, videoDurationSec);
     logger.debug({ videoUrl: makeUrlLogSafe(selectedVideo.url!), videoFilename: selectedVideo.filename, audioUrl: makeUrlLogSafe(audio.url!), audioFilename: audio.filename, audioTrackIndex: audioTrack.index, audioLanguage: audioTrack.language, audioTrackLanguages: audioTrack.languages, audioDiagnostic: audioTrack.assumed ? 'assumed_unlabelled' : 'confirmed', ...(videoDurationSec !== undefined ? { videoDurationSec: Math.round(videoDurationSec * 100) / 100 } : {}), ...(audioDurationSec !== undefined ? { audioDurationSec: Math.round(audioDurationSec * 100) / 100 } : {}), ...(videoDurationSec !== undefined && audioDurationSec !== undefined ? { durationDiffSec: Math.round(Math.abs(videoDurationSec - audioDurationSec) * 100) / 100 } : {}), backupAudiosCount: backupAudios.length }, 'selectMuxPairAsync: mux pair selected: video + audio track');
     return { accepted: true, backupAudios };
   };
@@ -2798,12 +2832,14 @@ async function selectMuxPairWithProbe(
       const audioTrack = (settled as PromiseFulfilledResult<AudioTrackProbe>).value;
       // If the audio addon redirected to an ephemeral signed URL (e.g. duckdns token),
       // keep the original addon URL as first backup so playback can re-resolve on 400/403.
+      const audioDurationSec = audioTrack.duration ?? streamDurationSeconds(winner);
       const originalAudioBackup: MuxAudioSource[] =
         audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url && winner.url
           ? [{
               url: winner.url,
               headers: winner.requestHeaders ?? winner.responseHeaders,
               trackIndex: audioTrack.index!,
+              ...(audioDurationSec !== undefined ? { durationSec: audioDurationSec } : {}),
             }]
           : [];
       const backupAudios = [...originalAudioBackup, ...(outcome.backupAudios ?? [])];
@@ -2819,6 +2855,8 @@ async function selectMuxPairWithProbe(
         audio: audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url ? { ...winner, url: audioTrack.resolvedUrl } : winner,
         audioTrackIndex: audioTrack.index!,
         audioLanguage: audioTrack.language!,
+        ...(videoDurationSec !== undefined ? { videoDurationSec } : {}),
+        ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
         ...(backupAudios.length > 0 ? { backupAudios } : {}),
         ...(originalVideoBackup.length > 0 ? { backupVideos: originalVideoBackup } : {}),
       };
@@ -2861,13 +2899,14 @@ async function selectMuxPairWithProbe(
       diag.audio(audio, probe);
       diag.selected(selectedVideo, audio, idx, lang);
       diag.emit('pair');
-      const backupAudios = collectBackupAudios(audio.url!, confirmedAudios);
+      const backupAudios = collectBackupAudios(audio.url!, confirmedAudios, videoDurationSec);
       const originalConsensusBackup: MuxAudioSource[] =
         probe.resolvedUrl && probe.resolvedUrl !== audio.url && audio.url
           ? [{
               url: audio.url,
               headers: audio.requestHeaders ?? audio.responseHeaders,
               trackIndex: idx,
+              durationSec: consensusPick.dur,
             }]
           : [];
       const allBackupAudios = [...originalConsensusBackup, ...backupAudios];
@@ -2884,6 +2923,8 @@ async function selectMuxPairWithProbe(
         audio: probe.resolvedUrl && probe.resolvedUrl !== audio.url ? { ...audio, url: probe.resolvedUrl } : audio,
         audioTrackIndex: idx,
         audioLanguage: lang,
+        ...(videoDurationSec !== undefined ? { videoDurationSec } : {}),
+        audioDurationSec: consensusPick.dur,
         ...(allBackupAudios.length > 0 ? { backupAudios: allBackupAudios } : {}),
         ...(originalConsensusVideoBackup.length > 0 ? { backupVideos: originalConsensusVideoBackup } : {}),
       };
@@ -2933,6 +2974,8 @@ interface MuxSession {
   audioTrackIndex: number | null;
   videoHeaders?: Record<string, string>;
   audioHeaders?: Record<string, string>;
+  videoDurationSec?: number;
+  audioDurationSec?: number;
   /** Confirmed failover audio donors produced by the selection. */
   backupAudios?: MuxAudioSource[];
   /** Fallback video URLs (e.g. original addon redirect URL if resolvedUrl expires). */
@@ -3052,13 +3095,22 @@ export class MuxRegistry {
       return null;
     }
 
-    const { video, audio, audioTrackIndex, backupAudios, backupVideos } =
-      result.selection;
+    const {
+      video,
+      audio,
+      audioTrackIndex,
+      videoDurationSec,
+      audioDurationSec,
+      backupAudios,
+      backupVideos,
+    } = result.selection;
     session.videoUrl = video.url!;
     session.audioUrl = audio.url!;
     session.videoHeaders = video.requestHeaders ?? video.responseHeaders;
     session.audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
     session.audioTrackIndex = audioTrackIndex;
+    session.videoDurationSec = videoDurationSec;
+    session.audioDurationSec = audioDurationSec;
     session.backupAudios = backupAudios;
     session.backupVideos = backupVideos;
     delete session.pending;

@@ -1,0 +1,314 @@
+import { after, before, describe, it, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHlsSession } from './hls-session.js';
+import { detectAvOffsetSec } from './av-sync.js';
+import { settingsStore } from '../config/index.js';
+import { SettingsRepository } from '../db/repositories/settings.js';
+
+function hasBinary(name: string): boolean {
+  try {
+    execFileSync('which', [name], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const HAVE_FFMPEG = hasBinary('ffmpeg') && hasBinary('ffprobe');
+
+function padForMinFile(buf: Buffer): Buffer {
+  // httpReader rejects ranged files under 16 MiB as non-releases; trailing zeros after faststart moov are ignored.
+  return Buffer.concat([buf, Buffer.alloc(17 * 1024 * 1024)]);
+}
+
+function serveRangedFile(
+  req: { headers: Record<string, string | string[] | undefined> },
+  res: { writeHead: Function; end: Function },
+  buf: Buffer,
+  contentType: string
+): void {
+  const range = String(req.headers.range ?? '');
+  const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+  if (!m) {
+    res
+      .writeHead(200, {
+        'accept-ranges': 'bytes',
+        'content-type': contentType,
+        'content-length': String(buf.length),
+      })
+      .end(buf);
+    return;
+  }
+  const start = Number(m[1]);
+  const end = m[2] ? Math.min(Number(m[2]), buf.length - 1) : buf.length - 1;
+  if (start > end || start >= buf.length) {
+    res.writeHead(416, { 'content-range': `bytes */${buf.length}` }).end();
+    return;
+  }
+  const slice = buf.subarray(start, end + 1);
+  res
+    .writeHead(206, {
+      'accept-ranges': 'bytes',
+      'content-type': contentType,
+      'content-length': String(slice.length),
+      'content-range': `bytes ${start}-${end}/${buf.length}`,
+    })
+    .end(slice);
+}
+
+describe('A/V auto-sync and exact HLS audio seek', () => {
+  let rootDir: string;
+  let server: Server;
+  let baseUrl: string;
+  let hlsDir: string;
+  let videoLongMp4: Buffer;
+  let audioDonorMp4: Buffer;
+  let audioOnlyMp4: Buffer;
+
+  before(async () => {
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+
+    rootDir = mkdtempSync(join(tmpdir(), 'aiostreams-av-sync-'));
+    hlsDir = join(rootDir, 'hls');
+    mkdirSync(hlsDir, { recursive: true });
+    videoLongMp4 = Buffer.alloc(0);
+    audioDonorMp4 = Buffer.alloc(0);
+    audioOnlyMp4 = Buffer.alloc(0);
+
+    if (HAVE_FFMPEG) {
+      // Base 20s rich-texture video (testsrc2 moves continuously so every frame is unique).
+      // Donor MP4: [0..20s] of testsrc2 + 440Hz sine audio.
+      const donorPath = join(rootDir, 'donor.mp4');
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=20',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=20',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-keyint_min', '48',
+          '-c:a', 'aac', '-b:a', '64k',
+          '-movflags', '+faststart',
+          donorPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      audioDonorMp4 = padForMinFile(readFileSync(donorPath));
+
+      // Audio-only donor (no video track) to verify safe fallback to offset=0.
+      const audioOnlyPath = join(rootDir, 'audio-only.mp4');
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=20',
+          '-c:a', 'aac', '-b:a', '64k',
+          '-movflags', '+faststart',
+          audioOnlyPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      audioOnlyMp4 = padForMinFile(readFileSync(audioOnlyPath));
+
+      // Long video (24s): 4s extra dark/color intro + exact same 20s testsrc2 body.
+      // Therefore audioTime = videoTime - 4.0s (offsetSec = -4.0).
+      const longMp4Path = join(rootDir, 'long.mp4');
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'color=c=navy:size=320x180:rate=24:duration=4',
+          '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=20',
+          '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+          '-map', '[v]',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '24', '-keyint_min', '24', '-sc_threshold', '0',
+          '-movflags', '+faststart',
+          longMp4Path,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      videoLongMp4 = padForMinFile(readFileSync(longMp4Path));
+
+      // Also package the exact same 24s video as a 4s-segment VOD HLS stream.
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-i', longMp4Path,
+          '-c:v', 'copy',
+          '-f', 'hls', '-hls_time', '4', '-hls_playlist_type', 'vod',
+          '-hls_segment_filename', join(hlsDir, 'v%d.ts'),
+          join(hlsDir, 'media.m3u8'),
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+    }
+
+    server = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+      if (pathname === '/hls/media.m3u8' && HAVE_FFMPEG) {
+        res
+          .writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+          .end(readFileSync(join(hlsDir, 'media.m3u8')));
+        return;
+      }
+      const segMatch = /^\/hls\/(v\d+\.ts)$/.exec(pathname);
+      if (segMatch && HAVE_FFMPEG) {
+        const body = readFileSync(join(hlsDir, segMatch[1]));
+        res
+          .writeHead(200, { 'content-type': 'video/mp2t', 'content-length': String(body.length) })
+          .end(body);
+        return;
+      }
+      if (pathname === '/video-long.mp4' && HAVE_FFMPEG) {
+        serveRangedFile(req, res, videoLongMp4, 'video/mp4');
+        return;
+      }
+      if (pathname === '/donor.mp4' && HAVE_FFMPEG) {
+        serveRangedFile(req, res, audioDonorMp4, 'video/mp4');
+        return;
+      }
+      if (pathname === '/audio-only.mp4' && HAVE_FFMPEG) {
+        serveRangedFile(req, res, audioOnlyMp4, 'audio/mp4');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(rootDir, { recursive: true, force: true });
+    mock.restoreAll();
+  });
+
+  it('auto-detects a -4.0s intro offset on HLS video and aligns video/audio PTS on seek', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-hls-sync');
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/hls/media.m3u8`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: true,
+      backgroundSeconds: 24,
+      deferBackground: true,
+    });
+    try {
+      // Check persisted index.json recorded the detected ~ -4.0s offset.
+      const subdirs = execFileSync('ls', [cacheRoot], { encoding: 'utf8' }).trim().split(/\s+/);
+      const indexJson = JSON.parse(
+        readFileSync(join(cacheRoot, subdirs[0], 'index.json'), 'utf8')
+      ) as { audioOffsetSec?: number };
+      assert.equal(typeof indexJson.audioOffsetSec, 'number');
+      assert.ok(
+        Math.abs((indexJson.audioOffsetSec ?? 0) - -4.0) <= 0.15,
+        `expected detected offset ~ -4.0s, got ${indexJson.audioOffsetSec}`
+      );
+
+      // Seg 0 (0..4s intro before audio begins) succeeds without missing-audio error.
+      const seg0 = await session.getSegment(0);
+      assert.ok(seg0.size > 0);
+
+      // Seg 3 (12..16s) has tightly aligned video and audio start_time (within 0.15s).
+      const seg3 = await session.getSegment(3);
+      assert.ok(seg3.size > 0);
+      const probe = JSON.parse(
+        execFileSync(
+          'ffprobe',
+          ['-v', 'error', '-print_format', 'json', '-show_entries', 'stream=codec_type,start_time', seg3.file],
+          { encoding: 'utf8' }
+        )
+      ) as { streams: { codec_type: string; start_time: string }[] };
+      const vStart = Number(probe.streams.find((s) => s.codec_type === 'video')?.start_time);
+      const aStart = Number(probe.streams.find((s) => s.codec_type === 'audio')?.start_time);
+      assert.ok(Number.isFinite(vStart) && Number.isFinite(aStart));
+      assert.ok(
+        Math.abs(vStart - aStart) <= 0.15,
+        `expected video/audio PTS aligned within 0.15s, got video=${vStart} audio=${aStart}`
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('auto-detects a -4.0s intro offset on MP4 video and aligns video/audio PTS', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-mp4-sync');
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/video-long.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: true,
+      backgroundSeconds: 24,
+      deferBackground: true,
+    });
+    try {
+      const subdirs = execFileSync('ls', [cacheRoot], { encoding: 'utf8' }).trim().split(/\s+/);
+      const indexJson = JSON.parse(
+        readFileSync(join(cacheRoot, subdirs[0], 'index.json'), 'utf8')
+      ) as { audioOffsetSec?: number };
+      assert.ok(
+        Math.abs((indexJson.audioOffsetSec ?? 0) - -4.0) <= 0.15,
+        `expected MP4 detected offset ~ -4.0s, got ${indexJson.audioOffsetSec}`
+      );
+      const seg2 = await session.getSegment(2);
+      assert.ok(seg2.size > 0);
+      const probe = JSON.parse(
+        execFileSync(
+          'ffprobe',
+          ['-v', 'error', '-print_format', 'json', '-show_entries', 'stream=codec_type,start_time', seg2.file],
+          { encoding: 'utf8' }
+        )
+      ) as { streams: { codec_type: string; start_time: string }[] };
+      const vStart = Number(probe.streams.find((s) => s.codec_type === 'video')?.start_time);
+      const aStart = Number(probe.streams.find((s) => s.codec_type === 'audio')?.start_time);
+      assert.ok(Number.isFinite(vStart) && Number.isFinite(aStart));
+      assert.ok(
+        Math.abs(vStart - aStart) <= 0.25,
+        `expected MP4 video/audio PTS aligned within 0.25s, got video=${vStart} audio=${aStart}`
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('safely returns null when the audio donor has no video track', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const result = await detectAvOffsetSec({
+      video: { type: 'url', url: `${baseUrl}/video-long.mp4`, durationSec: 24 },
+      audioUrl: `${baseUrl}/audio-only.mp4`,
+      audioDurationSec: 20,
+      timeoutMs: 4_000,
+    });
+    assert.equal(result, null);
+  });
+});
