@@ -1762,26 +1762,30 @@ async function prepareContent(
               },
         audioUrl: ctx.audioUrl,
         audioDurationSec: ctx.audioDurationSec,
-        timeoutMs: Math.min(ctx.readTimeoutMs, 6_000),
+        timeoutMs: Math.min(ctx.readTimeoutMs, 8_000),
         signal: ctx.lifetime.signal,
       }).catch(() => null);
       const offsetSec = detected?.offsetSec ?? 0;
       ctx.audioOffsetSec = offsetSec;
-      await withLock(root, async () => {
-        const fresh = (await readMetadata(dir)) ?? meta!;
-        fresh.audioOffsetSec = offsetSec;
-        if (offsetSec !== 0 && fresh.bytes > 0) {
-          // Drop stale pre-sync cached segments so playback serves the aligned audio.
-          await rm(path.join(dir, 'segments'), { recursive: true, force: true }).catch(() => undefined);
-          for (const seg of fresh.segments) seg.bytes = 0;
-          const previous = root.byKey.get(key) ?? 0;
-          fresh.bytes = 0;
-          root.byKey.set(key, 0);
-          root.bytes = Math.max(0, root.bytes - previous);
-        }
-        await writeMetadata(dir, fresh);
-        meta = fresh;
-      });
+      // Only persist audioOffsetSec when detection actually succeeded so a transient
+      // timeout never permanently pins offset=0 in index.json for future opens.
+      if (detected !== null) {
+        await withLock(root, async () => {
+          const fresh = (await readMetadata(dir)) ?? meta!;
+          fresh.audioOffsetSec = offsetSec;
+          if (offsetSec !== 0 && fresh.bytes > 0) {
+            // Drop stale pre-sync cached segments so playback serves the aligned audio.
+            await rm(path.join(dir, 'segments'), { recursive: true, force: true }).catch(() => undefined);
+            for (const seg of fresh.segments) seg.bytes = 0;
+            const previous = root.byKey.get(key) ?? 0;
+            fresh.bytes = 0;
+            root.byKey.set(key, 0);
+            root.bytes = Math.max(0, root.bytes - previous);
+          }
+          await writeMetadata(dir, fresh);
+          meta = fresh;
+        });
+      }
     } else {
       ctx.audioOffsetSec = 0;
     }

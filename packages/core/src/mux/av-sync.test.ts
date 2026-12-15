@@ -74,6 +74,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
   let hlsDir: string;
   let videoLongMp4: Buffer;
   let audioDonorMp4: Buffer;
+  let audioRecapMp4: Buffer;
   let audioOnlyMp4: Buffer;
 
   before(async () => {
@@ -86,6 +87,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     mkdirSync(hlsDir, { recursive: true });
     videoLongMp4 = Buffer.alloc(0);
     audioDonorMp4 = Buffer.alloc(0);
+    audioRecapMp4 = Buffer.alloc(0);
     audioOnlyMp4 = Buffer.alloc(0);
 
     if (HAVE_FFMPEG) {
@@ -106,6 +108,27 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
         { stdio: ['ignore', 'pipe', 'pipe'] }
       );
       audioDonorMp4 = padForMinFile(readFileSync(donorPath));
+
+      // TV-recap donor MP4 (45s): 25s extra intro recap + exact same 20s testsrc2 body.
+      // Compared against 20s video (donor.mp4), audioTime = videoTime + 25.0s (offsetSec = +25.0).
+      const recapPath = join(rootDir, 'donor-recap.mp4');
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'color=c=maroon:size=320x180:rate=24:duration=25',
+          '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=20',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=45',
+          '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+          '-map', '[v]', '-map', '2:a:0',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-keyint_min', '48',
+          '-c:a', 'aac', '-b:a', '64k',
+          '-movflags', '+faststart',
+          recapPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      audioRecapMp4 = padForMinFile(readFileSync(recapPath));
 
       // Audio-only donor (no video track) to verify safe fallback to offset=0.
       const audioOnlyPath = join(rootDir, 'audio-only.mp4');
@@ -178,6 +201,10 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       }
       if (pathname === '/donor.mp4' && HAVE_FFMPEG) {
         serveRangedFile(req, res, audioDonorMp4, 'video/mp4');
+        return;
+      }
+      if (pathname === '/donor-recap.mp4' && HAVE_FFMPEG) {
+        serveRangedFile(req, res, audioRecapMp4, 'video/mp4');
         return;
       }
       if (pathname === '/audio-only.mp4' && HAVE_FFMPEG) {
@@ -292,6 +319,52 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       assert.ok(
         Math.abs(vStart - aStart) <= 0.25,
         `expected MP4 video/audio PTS aligned within 0.25s, got video=${vStart} audio=${aStart}`
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('auto-detects a large +25.0s TV recap offset via dual-window search and aligns PTS', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-recap-sync');
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/donor.mp4`,
+      audioUrl: `${baseUrl}/donor-recap.mp4`,
+      audioDurationSec: 45,
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: true,
+      backgroundSeconds: 20,
+      deferBackground: true,
+    });
+    try {
+      const subdirs = execFileSync('ls', [cacheRoot], { encoding: 'utf8' }).trim().split(/\s+/);
+      const indexJson = JSON.parse(
+        readFileSync(join(cacheRoot, subdirs[0], 'index.json'), 'utf8')
+      ) as { audioOffsetSec?: number };
+      assert.ok(
+        Math.abs((indexJson.audioOffsetSec ?? 0) - 25.0) <= 0.2,
+        `expected recap detected offset ~ +25.0s, got ${indexJson.audioOffsetSec}`
+      );
+      const seg1 = await session.getSegment(1);
+      assert.ok(seg1.size > 0);
+      const probe = JSON.parse(
+        execFileSync(
+          'ffprobe',
+          ['-v', 'error', '-print_format', 'json', '-show_entries', 'stream=codec_type,start_time', seg1.file],
+          { encoding: 'utf8' }
+        )
+      ) as { streams: { codec_type: string; start_time: string }[] };
+      const vStart = Number(probe.streams.find((s) => s.codec_type === 'video')?.start_time);
+      const aStart = Number(probe.streams.find((s) => s.codec_type === 'audio')?.start_time);
+      assert.ok(Number.isFinite(vStart) && Number.isFinite(aStart));
+      assert.ok(
+        Math.abs(vStart - aStart) <= 0.25,
+        `expected recap video/audio PTS aligned within 0.25s, got video=${vStart} audio=${aStart}`
       );
     } finally {
       await session.close();

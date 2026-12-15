@@ -5,8 +5,11 @@ import type { HlsVideoProxy, HlsVideoSourceSegment } from './hls-video-index.js'
 const logger = createLogger('mux');
 
 const FRAME_W = 32;
-const FRAME_H = 18;
+const FRAME_H = 14;
 const FRAME_BYTES = FRAME_W * FRAME_H;
+// Center-crop both inputs to a common 2.40:1 band before scaling so 2.39:1 cropped
+// 4K releases (e.g. 3840x1606) match 16:9 letterboxed PT-BR donors (1920x1080 + bars).
+const ASPECT_CROP_SCALE = `crop=iw:min(ih\\,iw/2.40):0:(ih-min(ih\\,iw/2.40))/2,scale=${FRAME_W}:${FRAME_H},format=gray`;
 const PAIR_GAP_SEC = 1.0;
 const COARSE_FPS = 4;
 const FINE_FPS = 24;
@@ -14,7 +17,8 @@ const MIN_STD = 8;
 const MIN_COARSE_NCC = 0.78;
 const MIN_FINE_NCC = 0.82;
 const MIN_APPLY_OFFSET_SEC = 0.15;
-const DEFAULT_SYNC_TIMEOUT_MS = 7_000;
+const DEFAULT_SYNC_TIMEOUT_MS = 8_000;
+const FAST_DECODE_ARGS = ['-flags2', 'fast', '-skip_loop_filter', 'all'];
 
 export type AvSyncVideoSource =
   | {
@@ -185,7 +189,7 @@ async function extractVideoRefFrames(
 ): Promise<{ refTimeSec: number; frames: NormalizedFrame[] } | null> {
   // Use the exact same FINE_FPS filter as Pass 2 so ffmpeg's fps bucket rounding
   // cancels out to 0ms instead of introducing a +0.5s shift from fps=1.
-  const vf = `fps=${FINE_FPS},scale=${FRAME_W}:${FRAME_H},format=gray`;
+  const vf = `fps=${FINE_FPS},${ASPECT_CROP_SCALE}`;
   const needFrames = Math.round(PAIR_GAP_SEC * FINE_FPS) + 1;
   const pickPair = (all: NormalizedFrame[]): NormalizedFrame[] | null => {
     if (all.length === 0 || all[0].std < MIN_STD) return null;
@@ -202,6 +206,7 @@ async function extractVideoRefFrames(
     const buf = await runFfmpegRaw(
       [
         '-hide_banner', '-nostdin', '-loglevel', 'error',
+        ...FAST_DECODE_ARGS,
         '-fflags', '+discardcorrupt',
         '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
         '-allowed_extensions', 'ALL',
@@ -223,6 +228,7 @@ async function extractVideoRefFrames(
   const buf = await runFfmpegRaw(
     [
       '-hide_banner', '-nostdin', '-loglevel', 'error',
+      ...FAST_DECODE_ARGS,
       '-ss', targetSec.toFixed(3),
       '-i', video.url,
       '-an', '-sn', '-dn',
@@ -250,11 +256,12 @@ async function extractAudioCandidateFrames(
   const buf = await runFfmpegRaw(
     [
       '-hide_banner', '-nostdin', '-loglevel', 'error',
+      ...FAST_DECODE_ARGS,
       '-ss', Math.max(0, startSec).toFixed(3),
       '-t', Math.max(0.5, durationSec).toFixed(3),
       '-i', audioUrl,
       '-an', '-sn', '-dn',
-      '-vf', `fps=${fps},scale=${FRAME_W}:${FRAME_H},format=gray`,
+      '-vf', `fps=${fps},${ASPECT_CROP_SCALE}`,
       '-f', 'rawvideo',
       'pipe:1',
     ],
@@ -262,6 +269,41 @@ async function extractAudioCandidateFrames(
     signal
   );
   return splitFrames(buf);
+}
+
+interface SearchWindow {
+  startSec: number;
+  durationSec: number;
+}
+
+function buildCoarseWindows(
+  refTime: number,
+  expectedOffset: number,
+  audioDur: number
+): SearchWindow[] {
+  const clampWindow = (minOffset: number, maxOffset: number): SearchWindow | null => {
+    const startSec = Math.max(0, refTime + minOffset);
+    const endSec = Math.min(audioDur, refTime + maxOffset + PAIR_GAP_SEC + 1);
+    const durationSec = endSec - startSec;
+    return durationSec >= 2 ? { startSec, durationSec } : null;
+  };
+  // When duration diff is small (e.g. -3.5s logo), one compact window covers both 0 and expectedOffset.
+  if (Math.abs(expectedOffset) <= 14) {
+    const pad = Math.min(8, Math.max(4, audioDur * 0.2));
+    const lo = Math.min(0, expectedOffset) - pad;
+    const hi = Math.max(0, expectedOffset) + pad;
+    const single = clampWindow(lo, hi);
+    return single ? [single] : [];
+  }
+  // When duration diff is large (e.g. +65s TV "Previously on..." recap), search
+  // two small windows in parallel: around `expectedOffset` (intro/recap shift) and
+  // around `0` (end-credits-only shift) instead of decoding 140s of HD video.
+  const windows: SearchWindow[] = [];
+  const expectedWin = clampWindow(expectedOffset - 10, expectedOffset + 10);
+  if (expectedWin) windows.push(expectedWin);
+  const zeroWin = clampWindow(-10, 10);
+  if (zeroWin) windows.push(zeroWin);
+  return windows;
 }
 
 /**
@@ -293,12 +335,7 @@ export async function detectAvOffsetSec(
     return null;
   }
 
-  const durDiff = Math.abs(videoDur - audioDur);
-  const minDur = Math.min(videoDur, audioDur);
-  const searchRadius = Math.min(
-    45,
-    Math.max(Math.min(12, minDur * 0.35), Math.ceil(durDiff) + 8)
-  );
+  const expectedOffset = audioDur - videoDur;
 
   // Try up to two probe positions in case the first lands on a dark/blank scene.
   for (const fraction of [0.22, 0.42]) {
@@ -309,49 +346,60 @@ export async function detectAvOffsetSec(
       options.video.type === 'hls'
         ? findSegmentAt(options.video.segments, targetSec).start
         : targetSec;
-    const coarseStart = Math.max(0, refTimeEstimate - searchRadius);
-    const coarseDur =
-      Math.min(audioDur, refTimeEstimate + searchRadius + PAIR_GAP_SEC + 1) -
-      coarseStart;
-    if (coarseDur < 2) continue;
+    const windows = buildCoarseWindows(refTimeEstimate, expectedOffset, audioDur);
+    if (windows.length === 0) continue;
 
     let refResult: { refTimeSec: number; frames: NormalizedFrame[] } | null;
-    let coarseCandidates: NormalizedFrame[];
+    let windowFrames: NormalizedFrame[][];
     try {
-      [refResult, coarseCandidates] = await Promise.all([
+      const [ref, ...candLists] = await Promise.all([
         extractVideoRefFrames(options.video, targetSec, remainingMs(), options.signal),
-        extractAudioCandidateFrames(
-          options.audioUrl,
-          coarseStart,
-          coarseDur,
-          COARSE_FPS,
-          remainingMs(),
-          options.signal
+        ...windows.map((win) =>
+          extractAudioCandidateFrames(
+            options.audioUrl,
+            win.startSec,
+            win.durationSec,
+            COARSE_FPS,
+            remainingMs(),
+            options.signal
+          )
         ),
       ]);
+      refResult = ref;
+      windowFrames = candLists;
     } catch {
       // Audio-only donor or transient read error; abort cleanly without delaying playback.
       return null;
     }
 
-    if (!refResult || coarseCandidates.length === 0) continue;
+    if (!refResult) continue;
 
-    const coarse = bestMatchIndex(
-      refResult.frames,
-      coarseCandidates,
-      Math.round(PAIR_GAP_SEC * COARSE_FPS)
-    );
-    if (coarse.index < 0 || coarse.score < MIN_COARSE_NCC) continue;
+    let bestCoarseAudioTime = 0;
+    let bestCoarseScore = -1;
+    for (let w = 0; w < windows.length; w++) {
+      const cands = windowFrames[w];
+      if (!cands || cands.length === 0) continue;
+      const m = bestMatchIndex(
+        refResult.frames,
+        cands,
+        Math.round(PAIR_GAP_SEC * COARSE_FPS)
+      );
+      if (m.index >= 0 && m.score > bestCoarseScore) {
+        bestCoarseScore = m.score;
+        bestCoarseAudioTime = windows[w].startSec + m.index / COARSE_FPS;
+      }
+    }
+    if (bestCoarseScore < MIN_COARSE_NCC) continue;
 
-    const coarseAudioTime = coarseStart + coarse.index / COARSE_FPS;
+    const coarseAudioTime = bestCoarseAudioTime;
     const coarseOffset = coarseAudioTime - refResult.refTimeSec;
 
     // Pass 2: 24fps refinement around coarse match for frame-accurate lip-sync.
-    const finePad = 0.75;
+    const finePad = 0.85;
     const fineStart = Math.max(0, coarseAudioTime - finePad);
     const fineDur = finePad * 2 + PAIR_GAP_SEC + 0.5;
     let finalOffset = coarseOffset;
-    let finalScore = coarse.score;
+    let finalScore = bestCoarseScore;
 
     if (Date.now() < deadline - 300 && !options.signal?.aborted) {
       try {
