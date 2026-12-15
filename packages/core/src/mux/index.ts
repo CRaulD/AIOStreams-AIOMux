@@ -30,6 +30,7 @@ const HLS_MUX_TTL_MS = 6 * 60 * 60 * 1000;
 // Player startup watchdog is ~20s: a slow-to-open host must fail fast so the
 // next candidate confirms inside that window instead of stalling the playlist.
 const PROBE_TIMEOUT_MS = 5_000;
+const AUDIO_PROBE_TIMEOUT_MS = 3_500;
 /** Opening only learns size/range; it must not eat the probe's budget. */
 const OPEN_TIMEOUT_MS = 5_000;
 /** First video batch gets the stable Antigravity grace; fallbacks stay at 5s. */
@@ -43,9 +44,9 @@ const VIDEO_PREFERENCE_GRACE_MS = 1_200;
 const DURATION_MATCH_TOLERANCE_S = 2;
 /** Wait for a duration-matching sibling before accepting a confirmed mismatch. */
 const AUDIO_DURATION_GRACE_MS = 1_200;
-// Open and probe have their own 5s clocks in sequence; a slow origin can open
-// in ~4s and ffprobe can take ~3.7s, so a 6s combined cap killed valid pairs.
-const AUDIO_CANDIDATE_TIMEOUT_MS = 8_000;
+// Open (<=5s) and audio ffprobe (<=3.5s) run in sequence; cap combined candidate
+// wait at 6.5s so stalled donors free their origin slot quickly for healthy backups.
+const AUDIO_CANDIDATE_TIMEOUT_MS = 6_500;
 const AUDIO_QUALITY_GRACE_MS = 1_000;
 const MAX_AUDIO_DURATION_DIFF_S = 90;
 const MAX_UNLABELLED_AUDIO_DURATION_DIFF_S = 15;
@@ -746,6 +747,13 @@ export function isMergeAudioCandidate(
   stream: ParsedStream,
   options: StreamMergePoolOptions = {}
 ): boolean {
+  // MPEG-DASH manifests (.mpd) cannot be opened by httpReader/HLS follow-seek.
+  if (
+    /\.mpd(?:[?#]|$)/i.test(stream.url ?? '') ||
+    /\.mpd\b/i.test(stream.filename ?? '')
+  ) {
+    return false;
+  }
   return (
     matchesMergeStreamTypes(stream, options.streamTypes) &&
     matchesMergeAddonAllowList(stream, options.audioAddons) &&
@@ -1751,7 +1759,7 @@ async function probeAudioTrackIndex(
     mergeSnapshot(url, { cached: true });
     return cached;
   }
-  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), AUDIO_PROBE_TIMEOUT_MS);
   const probeStarted = Date.now();
   try {
     return await withLoopbackUrl(

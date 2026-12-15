@@ -3285,21 +3285,21 @@ describe('Stream Merge selection restore (Fase B)', () => {
     }
   });
 
-  it('computes an adaptive list wait budget between 3s and 8s', () => {
+  it('computes an adaptive list wait budget between 6s and 12s', () => {
     const previous = process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
     try {
       delete process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
-      assert.equal(computeStreamMergeWaitBudgetMs(0), 8_000);
-      assert.equal(computeStreamMergeWaitBudgetMs(10_000), 6_000);
-      assert.equal(computeStreamMergeWaitBudgetMs(15_000), 3_000);
-      assert.equal(computeStreamMergeWaitBudgetMs(30_000), 3_000);
-      assert.equal(computeStreamMergeWaitBudgetMs(-5), 8_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(0), 12_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(10_000), 10_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(15_000), 6_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(30_000), 6_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(-5), 12_000);
       process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = '60';
       assert.equal(computeStreamMergeWaitBudgetMs(0), 60);
       process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = '0';
       assert.equal(computeStreamMergeWaitBudgetMs(0), 0);
       process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = 'bogus';
-      assert.equal(computeStreamMergeWaitBudgetMs(0), 8_000);
+      assert.equal(computeStreamMergeWaitBudgetMs(0), 12_000);
     } finally {
       if (previous === undefined) delete process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
       else process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = previous;

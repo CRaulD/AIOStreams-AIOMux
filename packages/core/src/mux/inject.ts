@@ -169,9 +169,9 @@ export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
 /** How long a pending selection keeps probing in the background. */
 export const STREAM_MERGE_SELECTION_TIMEOUT_MS = 120_000;
 /** Total listing budget the wait below is carved out of. */
-export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 16_000;
-export const STREAM_MERGE_LIST_MIN_WAIT_MS = 3_000;
-export const STREAM_MERGE_LIST_MAX_WAIT_MS = 8_000;
+export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 20_000;
+export const STREAM_MERGE_LIST_MIN_WAIT_MS = 6_000;
+export const STREAM_MERGE_LIST_MAX_WAIT_MS = 12_000;
 const SELECTION_REUSE_TTL_MS = 45_000;
 const SELECTION_REUSE_MAX_ENTRIES = 64;
 
