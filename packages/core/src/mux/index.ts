@@ -22,6 +22,7 @@ import {
   hlsHeaders,
   setHlsAudioCodec,
 } from '../media-info/hls.js';
+import { extractHlsVideoIndex } from './hls-video-index.js';
 
 const logger = createLogger('mux');
 
@@ -1002,13 +1003,32 @@ async function probeRealResolution(
     });
     if (
       muxHlsEnabled() &&
-      (input.file.hlsUrl || input.sequential || input.file.size <= 0)
+      !input.file.hlsUrl &&
+      (input.sequential || input.file.size <= 0)
     ) {
       mergeSnapshot(url, { openFailed: 'open_failed' });
       throw new ProbeFailureError(
         'open_failed',
-        new Error('video is HLS or non-ranged; skipping for HLS follow-seek')
+        new Error('video is non-ranged or has unknown size; skipping for HLS follow-seek')
       );
+    }
+    if (
+      muxHlsEnabled() &&
+      input.file.hlsUrl &&
+      muxProbe.open === openProbedInput
+    ) {
+      // Validate VOD HLS video (reject DRM or live playlists without #EXT-X-ENDLIST)
+      // before running ffprobe or injecting a broken Stream Merge card.
+      try {
+        await extractHlsVideoIndex(input.file.hlsUrl, {
+          headers: { ...(hlsHeaders(input.file.hlsUrl) ?? {}), ...headers },
+          timeoutMs: Math.min(openTimeoutMs, 5_000),
+          signal,
+        });
+      } catch (error) {
+        mergeSnapshot(url, { openFailed: 'open_failed' });
+        throw new ProbeFailureError('open_failed', error);
+      }
     }
     if (input.file.hlsUrl) {
       rememberBounded(

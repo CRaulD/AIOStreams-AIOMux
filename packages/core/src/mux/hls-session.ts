@@ -25,6 +25,7 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 // The utils barrel must initialize before the readers' HTTP helpers.
 import { createLogger } from '../utils/index.js';
 import { httpReader } from '../media-info/readers.js';
+import { hlsHeaders } from '../media-info/hls.js';
 import { withLoopbackUrl, type FileReader } from '../media-info/loopback.js';
 import { makeRequest } from '../utils/http/request.js';
 import {
@@ -33,6 +34,11 @@ import {
   type Mp4Segment,
 } from './mp4-index.js';
 import { extractMkvIndex } from './mkv-index.js';
+import {
+  buildHlsVideoWindowPlaylist,
+  extractHlsVideoIndex,
+  type HlsVideoSourceSegment,
+} from './hls-video-index.js';
 
 const CACHE_VERSION = 1;
 const TARGET_SECONDS = 5;
@@ -147,6 +153,9 @@ interface SessionContext {
   audioTrackIndex: number;
   videoHeaders: Record<string, string>;
   audioHeaders: Record<string, string>;
+  hlsVideoUrl?: string;
+  hlsVideoHeaders?: Record<string, string>;
+  hlsVideoSegments?: HlsVideoSourceSegment[];
   prefetch: boolean;
   prefetchAhead: number;
   readTimeoutMs: number;
@@ -1259,26 +1268,56 @@ class HlsSessionImpl implements HlsSession {
         .slice(startIndex, lastIndex + 1)
         .map((segment) => (segment.end - start).toFixed(6));
       const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
-      const args = [
-        '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
-        '-copyts', '-start_at_zero',
-        '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.videoUrl,
-        '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.audioUrl,
-        '-map', '0:v:0', '-map', map,
-        '-map_chapters', '-1', '-map_metadata', '-1',
-        '-c', 'copy',
-        ...(start > 0 ? ['-copypriorss', '0'] : []),
-        '-avoid_negative_ts', 'disabled',
-        '-f', 'segment', '-segment_format', 'mpegts',
-        '-segment_format_options', 'mpegts_flags=+initial_discontinuity:avoid_negative_ts=disabled',
-        '-segment_start_number', String(startIndex),
-        '-segment_time_delta', '0.001',
-        '-segment_times', times.join(','),
-        '-segment_list', path.join(dir, 'index.m3u8'),
-        '-segment_list_type', 'flat',
-        '-segment_list_flags', 'live',
-        path.join(dir, 'seg%d.ts'),
-      ];
+      let args: string[];
+      if (this.ctx.hlsVideoSegments) {
+        const videoWindowPath = path.join(dir, 'video-window.m3u8');
+        await writeFile(
+          videoWindowPath,
+          buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, startIndex, lastIndex),
+          { mode: 0o600 }
+        );
+        args = [
+          '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
+          '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+          ...ffmpegHeaderArgs(this.ctx.hlsVideoHeaders),
+          '-i', videoWindowPath,
+          '-ss', start.toFixed(6), '-t', Math.max(0.001, end - start).toFixed(6), '-i', this.ctx.audioUrl,
+          '-map', '0:v:0', '-map', map,
+          '-map_chapters', '-1', '-map_metadata', '-1',
+          '-c', 'copy',
+          '-f', 'segment', '-segment_format', 'mpegts',
+          '-segment_format_options', 'mpegts_flags=+initial_discontinuity',
+          '-segment_start_number', String(startIndex),
+          '-segment_time_delta', '0.05',
+          '-segment_times', times.join(','),
+          '-output_ts_offset', start.toFixed(6),
+          '-segment_list', path.join(dir, 'index.m3u8'),
+          '-segment_list_type', 'flat',
+          '-segment_list_flags', 'live',
+          path.join(dir, 'seg%d.ts'),
+        ];
+      } else {
+        args = [
+          '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
+          '-copyts', '-start_at_zero',
+          '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.videoUrl,
+          '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.audioUrl,
+          '-map', '0:v:0', '-map', map,
+          '-map_chapters', '-1', '-map_metadata', '-1',
+          '-c', 'copy',
+          ...(start > 0 ? ['-copypriorss', '0'] : []),
+          '-avoid_negative_ts', 'disabled',
+          '-f', 'segment', '-segment_format', 'mpegts',
+          '-segment_format_options', 'mpegts_flags=+initial_discontinuity:avoid_negative_ts=disabled',
+          '-segment_start_number', String(startIndex),
+          '-segment_time_delta', '0.001',
+          '-segment_times', times.join(','),
+          '-segment_list', path.join(dir, 'index.m3u8'),
+          '-segment_list_type', 'flat',
+          '-segment_list_flags', 'live',
+          path.join(dir, 'seg%d.ts'),
+        ];
+      }
       const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
       const state: BackgroundState = {
         generation: ++this.backgroundGeneration,
@@ -1436,21 +1475,45 @@ class HlsSessionImpl implements HlsSession {
     }
     const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
     const relative = (segment.end - segment.start).toFixed(6);
-    const args = [
-      '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
-      '-copyts', '-start_at_zero',
-      '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.videoUrl,
-      '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.audioUrl,
-      '-map', '0:v:0', '-map', map,
-      '-map_chapters', '-1', '-map_metadata', '-1',
-      '-c', 'copy', '-copypriorss', '0', '-avoid_negative_ts', 'disabled',
-      '-f', 'segment', '-segment_format', 'mpegts',
-      '-segment_format_options', 'mpegts_flags=+initial_discontinuity:avoid_negative_ts=disabled',
-      '-segment_start_number', String(index),
-      '-segment_time_delta', '0.001',
-      '-segment_times', relative,
-      path.join(jobDir, 'seg%d.ts'),
-    ];
+    let args: string[];
+    if (this.ctx.hlsVideoSegments) {
+      const videoWindowPath = path.join(jobDir, 'video-window.m3u8');
+      await writeFile(
+        videoWindowPath,
+        buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, index, index),
+        { mode: 0o600 }
+      );
+      args = [
+        '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
+        '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+        ...ffmpegHeaderArgs(this.ctx.hlsVideoHeaders),
+        '-i', videoWindowPath,
+        '-ss', segment.start.toFixed(6), '-t', Math.max(0.001, segment.end - segment.start).toFixed(6), '-i', this.ctx.audioUrl,
+        '-map', '0:v:0', '-map', map,
+        '-map_chapters', '-1', '-map_metadata', '-1',
+        '-c', 'copy',
+        '-f', 'mpegts',
+        '-mpegts_flags', '+initial_discontinuity',
+        '-output_ts_offset', segment.start.toFixed(6),
+        path.join(jobDir, `seg${index}.ts`),
+      ];
+    } else {
+      args = [
+        '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
+        '-copyts', '-start_at_zero',
+        '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.videoUrl,
+        '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.audioUrl,
+        '-map', '0:v:0', '-map', map,
+        '-map_chapters', '-1', '-map_metadata', '-1',
+        '-c', 'copy', '-copypriorss', '0', '-avoid_negative_ts', 'disabled',
+        '-f', 'segment', '-segment_format', 'mpegts',
+        '-segment_format_options', 'mpegts_flags=+initial_discontinuity:avoid_negative_ts=disabled',
+        '-segment_start_number', String(index),
+        '-segment_time_delta', '0.001',
+        '-segment_times', relative,
+        path.join(jobDir, 'seg%d.ts'),
+      ];
+    }
     const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     this.activeJobs.add(child);
     if (this.closed) child.kill('SIGKILL');
@@ -1515,6 +1578,19 @@ class HlsSessionImpl implements HlsSession {
   }
 }
 
+function ffmpegHeaderArgs(headers?: Record<string, string>): string[] {
+  if (!headers) return [];
+  const lines: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    const cleanName = name.trim();
+    const cleanValue = String(value).trim();
+    if (!cleanName || !cleanValue) continue;
+    if (/[\r\n]/.test(cleanName) || /[\r\n]/.test(cleanValue)) continue;
+    lines.push(`${cleanName}: ${cleanValue}`);
+  }
+  return lines.length > 0 ? ['-headers', `${lines.join('\r\n')}\r\n`] : [];
+}
+
 /** Stale jobs are never trusted; a crash can leave partial MPEG-TS files. */
 async function prepareContent(ctx: SessionContext, videoLoopback: string): Promise<HlsSessionImpl> {
   const { root, key, dir } = ctx;
@@ -1523,7 +1599,58 @@ async function prepareContent(ctx: SessionContext, videoLoopback: string): Promi
   root.activeKeys.set(key, active + 1);
   try {
     let meta = await readMetadata(dir);
-    if (!meta) {
+    if (ctx.hlsVideoUrl) {
+      // Always parse the HLS media playlist to get fresh segment URLs; reuse
+      // any already-cached TS segments on disk when the timeline matches.
+      const hlsIndex = await extractHlsVideoIndex(ctx.hlsVideoUrl, {
+        headers: ctx.hlsVideoHeaders,
+        timeoutMs: ctx.readTimeoutMs,
+        signal: ctx.lifetime.signal,
+      });
+      ctx.hlsVideoSegments = hlsIndex.segments;
+      const cuts = [
+        ...hlsIndex.segments.map((seg) => seg.start),
+        hlsIndex.duration,
+      ];
+      const sameTimeline =
+        meta !== null &&
+        meta.segments.length === hlsIndex.segments.length &&
+        Math.abs(meta.duration - hlsIndex.duration) <= 0.5;
+      if (!meta || !sameTimeline) {
+        const now = Date.now();
+        meta = {
+          version: CACHE_VERSION,
+          duration: hlsIndex.duration,
+          keyframes: hlsIndex.segments.map((seg) => seg.start),
+          cuts,
+          segments: hlsIndex.segments.map((seg) => ({
+            index: seg.index,
+            start: seg.start,
+            end: seg.end,
+            bytes: 0,
+            lastAccess: now,
+          })),
+          bytes: 0,
+          lastAccess: now,
+        };
+        await writeMetadata(dir, meta);
+      } else {
+        await withLock(root, async () => {
+          const fresh = await readMetadata(dir);
+          if (!fresh) return;
+          let bytes = 0;
+          for (const seg of fresh.segments) {
+            seg.bytes = await sizeOf(segmentFile(dir, seg.index));
+            bytes += seg.bytes;
+          }
+          fresh.bytes = bytes;
+          await writeMetadata(dir, fresh);
+          const previous = root.byKey.get(key) ?? 0;
+          root.byKey.set(key, bytes);
+          root.bytes += bytes - previous;
+        });
+      }
+    } else if (!meta) {
       const probe = await detectContainer(videoLoopback, ctx.readTimeoutMs);
       const index =
         probe.container === 'mkv'
@@ -1655,8 +1782,15 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
       }),
     ]);
     const openMs = Date.now() - openStarted;
-    if (videoBase.hlsUrl || videoBase.size <= 0) {
-      throw new Error('video input is HLS or has unknown size; follow-seek requires a ranged container');
+    if (!videoBase.hlsUrl && videoBase.size <= 0) {
+      throw new Error('video input has unknown size; follow-seek requires a ranged container or VOD HLS playlist');
+    }
+    if (videoBase.hlsUrl) {
+      ctx.hlsVideoUrl = videoBase.hlsUrl;
+      ctx.hlsVideoHeaders = {
+        ...(hlsHeaders(videoBase.hlsUrl) ?? {}),
+        ...videoHeaders,
+      };
     }
     const video = cachedRangeReader(videoBase, 'video');
     const audio = cachedRangeReader(audioBase, 'audio');
