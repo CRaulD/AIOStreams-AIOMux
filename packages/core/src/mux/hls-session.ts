@@ -11,6 +11,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmod,
   mkdir,
+  open,
   readFile,
   readdir,
   rename,
@@ -500,18 +501,83 @@ function buildPlaylist(segments: readonly Mp4Segment[], target: number): string 
   return lines.join('\n') + '\n';
 }
 
+/**
+ * Per-read inactivity timeout: aborts if opening or the gap between consecutive
+ * data chunks exceeds `timeoutMs`, without killing active long-lived streams
+ * (such as a 600s 4K background worker) after 30s of wall-clock time.
+ */
 function timedReader(file: FileReader, timeoutMs: number): FileReader {
   return {
     size: file.size,
     hlsUrl: file.hlsUrl,
     onRead: file.onRead,
-    open: (start, end, signal) =>
-      file.open(
-        start,
-        end,
-        AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-      ),
+    open: async (start, end, signal) => {
+      const idle = new AbortController();
+      const combined = AbortSignal.any([signal, idle.signal]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bump = (): void => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(
+          () => idle.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+          timeoutMs
+        );
+        timer.unref();
+      };
+      const clear = (): void => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      bump();
+      try {
+        const stream = await file.open(start, end, combined);
+        bump();
+        stream.on('data', bump);
+        stream.once('end', clear);
+        stream.once('close', clear);
+        stream.once('error', clear);
+        return stream;
+      } catch (error) {
+        clear();
+        throw error;
+      }
+    },
   };
+}
+
+/**
+ * Verifies a muxed MPEG-TS segment actually carries packets on more than one
+ * elementary PID (i.e. both video and audio, not a poisoned video-only segment
+ * produced after an upstream audio drop). Scans 188-byte TS headers only.
+ */
+async function tsHasAudioPackets(filePath: string): Promise<boolean> {
+  const fh = await open(filePath, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(256 * 188);
+    let offset = 0;
+    const mediaPids = new Set<number>();
+    // Cap scan at 8 MiB; audio appears within the first ~100 KiB of any valid 5s TS.
+    const maxScan = 8 * 1024 * 1024;
+    while (offset < maxScan) {
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, offset);
+      if (bytesRead < 188) break;
+      for (let i = 0; i + 188 <= bytesRead; i += 188) {
+        if (chunk[i] !== 0x47) continue;
+        const pid = ((chunk[i + 1] & 0x1f) << 8) | chunk[i + 2];
+        // Ignore PAT (0x00), CAT (0x01), SDT/BAT (0x11), PMT (0x1000), null (0x1fff).
+        if (pid === 0x00 || pid === 0x01 || pid === 0x11 || pid === 0x1000 || pid === 0x1fff) {
+          continue;
+        }
+        mediaPids.add(pid);
+        if (mediaPids.size >= 2) return true;
+      }
+      offset += bytesRead;
+    }
+    return false;
+  } finally {
+    await fh.close();
+  }
 }
 
 const READ_CACHE_MAX_BYTES = 16 * 1024 * 1024;
@@ -1317,7 +1383,7 @@ class HlsSessionImpl implements HlsSession {
         .map((segment) => (segment.end - start).toFixed(6));
       const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
       const args = [
-        '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+        '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
         '-copyts', '-start_at_zero',
         '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.videoUrl,
         '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.audioUrl,
@@ -1412,6 +1478,13 @@ class HlsSessionImpl implements HlsSession {
       }
       const produced = path.join(state.dir, `seg${index}.ts`);
       if ((await sizeOf(produced)) === 0) throw new Error(`background seg${index} produced no file`);
+      if (
+        this.ctx.audioUrl &&
+        index < this.segments.length - 1 &&
+        !(await tsHasAudioPackets(produced))
+      ) {
+        throw new Error(`background seg${index} missing audio packets`);
+      }
       const target = segmentFile(this.ctx.dir, index);
       await chmod(produced, 0o600);
       await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
@@ -1482,7 +1555,7 @@ class HlsSessionImpl implements HlsSession {
     const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
     const relative = (segment.end - segment.start).toFixed(6);
     const args = [
-      '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+      '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
       '-copyts', '-start_at_zero',
       '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.videoUrl,
       '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.audioUrl,
@@ -1539,6 +1612,14 @@ class HlsSessionImpl implements HlsSession {
     if (size === 0) {
       await rm(jobDir, { recursive: true, force: true });
       throw new Error(`ffmpeg seg${index} produced no file`);
+    }
+    if (
+      this.ctx.audioUrl &&
+      index < this.segments.length - 1 &&
+      !(await tsHasAudioPackets(produced))
+    ) {
+      await rm(jobDir, { recursive: true, force: true });
+      throw new Error(`ffmpeg seg${index} missing audio packets`);
     }
     await chmod(produced, 0o600);
     await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
