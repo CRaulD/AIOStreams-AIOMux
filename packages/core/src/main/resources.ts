@@ -888,8 +888,7 @@ export async function getStreams(
   const streamMergeWaitBudgetMs =
     ctx.userData.streamMerge?.enabled === true &&
     process.env.STREAM_MERGE_ENABLED === '1' &&
-    ctx.userData.streamMerge.mode === 'hls' &&
-    ctx.userData.preloadStreams?.enabled === true
+    ctx.userData.streamMerge.mode === 'hls'
       ? computeStreamMergeWaitBudgetMs(Date.now() - fetchStart)
       : undefined;
 

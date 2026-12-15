@@ -732,12 +732,20 @@ function isDashManifest(stream: ParsedStream): boolean {
   );
 }
 
+function isSlowArchiveVideo(stream: ParsedStream): boolean {
+  const url = stream.url ?? '';
+  if (!url) return false;
+  // Internet Archive throttles remote seeks below real-time (~0.38x), causing
+  // startup watchdog timeouts even when the header probe succeeds.
+  return /(?:^|\/\/|\.|%2f)archive\.org(?:\/|%2f|$)/i.test(url);
+}
+
 /** Eligibility of a stream as a video donor for the merge. */
 export function isMergeVideoCandidate(
   stream: ParsedStream,
   options: StreamMergePoolOptions = {}
 ): boolean {
-  if (isDashManifest(stream)) return false;
+  if (isDashManifest(stream) || isSlowArchiveVideo(stream)) return false;
   return (
     matchesMergeStreamTypes(stream, options.streamTypes) &&
     withinMergeResolutionBounds(
@@ -1923,6 +1931,11 @@ export interface MuxAudioSource {
   filename?: string;
 }
 
+export interface MuxVideoSource {
+  url: string;
+  headers?: Record<string, string>;
+}
+
 export interface MuxPair {
   video: ParsedStream;
   audio: ParsedStream;
@@ -1930,6 +1943,8 @@ export interface MuxPair {
   audioLanguage: string;
   /** Confirmed target-language donors for playback failover, distinct origins first. */
   backupAudios?: MuxAudioSource[];
+  /** Original addon video URL when video.url was replaced by a redirected resolvedUrl. */
+  backupVideos?: MuxVideoSource[];
 }
 
 export interface StreamMergeOptions extends StreamMergePoolOptions {
@@ -2699,12 +2714,20 @@ async function selectMuxPairWithProbe(
             }]
           : [];
       const backupAudios = [...originalAudioBackup, ...(outcome.backupAudios ?? [])];
+      const originalVideoBackup: MuxVideoSource[] =
+        selectedVideoUrl && selectedVideoUrl !== selectedVideo.url && selectedVideo.url
+          ? [{
+              url: selectedVideo.url,
+              headers: selectedVideo.requestHeaders ?? selectedVideo.responseHeaders,
+            }]
+          : [];
       return {
         video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url ? { ...winner, url: audioTrack.resolvedUrl } : winner,
         audioTrackIndex: audioTrack.index!,
         audioLanguage: audioTrack.language!,
         ...(backupAudios.length > 0 ? { backupAudios } : {}),
+        ...(originalVideoBackup.length > 0 ? { backupVideos: originalVideoBackup } : {}),
       };
     }
   } else {
@@ -2755,6 +2778,13 @@ async function selectMuxPairWithProbe(
             }]
           : [];
       const allBackupAudios = [...originalConsensusBackup, ...backupAudios];
+      const originalConsensusVideoBackup: MuxVideoSource[] =
+        selectedVideoUrl && selectedVideoUrl !== selectedVideo.url && selectedVideo.url
+          ? [{
+              url: selectedVideo.url,
+              headers: selectedVideo.requestHeaders ?? selectedVideo.responseHeaders,
+            }]
+          : [];
       logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_consensus_fallback', diffSec: Math.round(Math.abs(consensusPick.dur - (videoDurationSec ?? consensusPick.dur)) * 100) / 100, donors: uniq.length }, 'selectMuxPairAsync: using <=300s confirmed consensus audio');
       return {
         video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
@@ -2762,6 +2792,7 @@ async function selectMuxPairWithProbe(
         audioTrackIndex: idx,
         audioLanguage: lang,
         ...(allBackupAudios.length > 0 ? { backupAudios: allBackupAudios } : {}),
+        ...(originalConsensusVideoBackup.length > 0 ? { backupVideos: originalConsensusVideoBackup } : {}),
       };
     }
   }
@@ -2811,6 +2842,8 @@ interface MuxSession {
   audioHeaders?: Record<string, string>;
   /** Confirmed failover audio donors produced by the selection. */
   backupAudios?: MuxAudioSource[];
+  /** Fallback video URLs (e.g. original addon redirect URL if resolvedUrl expires). */
+  backupVideos?: MuxVideoSource[];
   createdAt: number;
   pending?: Promise<PendingMuxSelection>;
   factory?: () => Promise<MuxPair | null>;
@@ -2926,13 +2959,15 @@ export class MuxRegistry {
       return null;
     }
 
-    const { video, audio, audioTrackIndex, backupAudios } = result.selection;
+    const { video, audio, audioTrackIndex, backupAudios, backupVideos } =
+      result.selection;
     session.videoUrl = video.url!;
     session.audioUrl = audio.url!;
     session.videoHeaders = video.requestHeaders ?? video.responseHeaders;
     session.audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
     session.audioTrackIndex = audioTrackIndex;
     session.backupAudios = backupAudios;
+    session.backupVideos = backupVideos;
     delete session.pending;
     delete session.factory;
     return session;

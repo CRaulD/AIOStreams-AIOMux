@@ -22,6 +22,8 @@ import {
   muxProbe,
   resetMuxProbeState,
   bestMuxVideo,
+  isMergeVideoCandidate,
+  isMergeAudioCandidate,
   videoHasTargetLanguage,
   DEFAULT_HLS_CACHE_MAX_BYTES,
   muxHlsCacheDir,
@@ -3584,5 +3586,30 @@ describe('Stream Merge selection restore (Fase B)', () => {
     assert.ok(pair.backupAudios!.length <= 2);
     assert.equal(pair.backupAudios![0].url, backup.url);
     assert.equal(pair.backupAudios![0].trackIndex, 0);
+  });
+
+  it('rejects DASH .mpd manifests and archive.org video hosts (direct or Sootio-wrapped)', () => {
+    const dash = makeStream({
+      url: 'https://cdn.example/stream/index.mpd',
+      filename: 'Movie.1080p.mpd',
+    });
+    const archiveDirect = makeStream({
+      url: 'https://ia801600.us.archive.org/15/items/foo/movie.mkv',
+      filename: 'Movie.1080p.mkv',
+    });
+    const archiveSootio = makeStream({
+      url: 'https://sooti.info/resolve/tok/https%3A%2F%2Farchive.org%2Fdownload%2Ffoo%2Fmovie.mkv',
+      filename: 'Movie.1080p.mkv',
+    });
+    const healthy = makeStream({
+      url: 'https://pengu.uk/play/abc123',
+      filename: 'Movie.2160p.mkv',
+    });
+
+    assert.equal(isMergeVideoCandidate(dash), false);
+    assert.equal(isMergeAudioCandidate(dash), false);
+    assert.equal(isMergeVideoCandidate(archiveDirect), false);
+    assert.equal(isMergeVideoCandidate(archiveSootio), false);
+    assert.equal(isMergeVideoCandidate(healthy), true);
   });
 });

@@ -87,6 +87,32 @@ function promoteBackupAudio(
   return true;
 }
 
+function promoteBackupVideo(
+  session: MuxSession,
+  reason: string,
+  sessionId: string,
+  filename: number | string
+): boolean {
+  const next = session.backupVideos?.shift();
+  if (!next) return false;
+  session.videoUrl = next.url;
+  session.videoHeaders = next.headers;
+  logger.warn(
+    { sessionId, reason, filename: String(filename) },
+    'Stream Merge switching to backup video URL'
+  );
+  return true;
+}
+
+function errorMentionsUrlHost(error: unknown, url: string): boolean {
+  try {
+    const host = new URL(url).host.toLowerCase();
+    return Boolean(host) && safeError(error).toLowerCase().includes(host);
+  } catch {
+    return false;
+  }
+}
+
 function isAudioPromotionError(error: unknown): boolean {
   if (typeof error === 'object' && error !== null) {
     const status = (error as { statusCode?: number; status?: number }).statusCode
@@ -370,12 +396,27 @@ function getOrOpenFollowSeekSession(
           );
           return hls;
         } catch (error) {
-          if (
-            session.backupAudios?.length &&
-            isAudioPromotionError(error) &&
-            promoteBackupAudio(session, safeError(error), sessionId, 'index.m3u8')
-          ) {
-            continue;
+          if (isAudioPromotionError(error)) {
+            const videoFailed = errorMentionsUrlHost(error, session.videoUrl);
+            if (
+              videoFailed &&
+              session.backupVideos?.length &&
+              promoteBackupVideo(session, safeError(error), sessionId, 'index.m3u8')
+            ) {
+              continue;
+            }
+            if (
+              session.backupAudios?.length &&
+              promoteBackupAudio(session, safeError(error), sessionId, 'index.m3u8')
+            ) {
+              continue;
+            }
+            if (
+              session.backupVideos?.length &&
+              promoteBackupVideo(session, safeError(error), sessionId, 'index.m3u8')
+            ) {
+              continue;
+            }
           }
           throw error;
         }
@@ -605,9 +646,10 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
           res.status(404).json({ error: 'HLS segment not found' });
           return;
         }
-        // Only start the seg-0 background worker when the player starts near 0;
-        // a resume/seek (e.g. segment/123.ts) lets getSegment() open the worker directly there.
-        if (segmentIndex <= 1) {
+        // Only start the seg-0 background worker when the player requests segment 0;
+        // segment 1 alone (e.g. Nuvio HlsParameterSetInit on resume) or any seek
+        // lets getSegment() open directly at the requested segment without wasting seg 0.
+        if (segmentIndex === 0) {
           await follow.ensureBackground();
         }
         const segment = await follow.getSegment(segmentIndex);

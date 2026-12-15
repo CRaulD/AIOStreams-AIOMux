@@ -303,3 +303,28 @@ it(
     assert.equal(muxRegistry.get(id)?.audioUrl, rangedOrigin.url('/audio.m4a'));
   }
 );
+
+it(
+  'promotes backup video when the primary video URL fails during follow-seek open',
+  { timeout: 120_000 },
+  async () => {
+    const id = createSession(
+      rangedOrigin.url('/expired-video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    muxRegistry.get(id)!.backupVideos = [
+      { url: rangedOrigin.url('/video.mp4') },
+    ];
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    const text = await playlist.text();
+    assert.match(text, /#EXT-X-PLAYLIST-TYPE:VOD/);
+    assert.match(text, /#EXT-X-ENDLIST/);
+    const segment = await fetch(`${baseUrl}/${id}/segment/0.ts`);
+    assert.equal(segment.status, 200);
+    const body = Buffer.from(await segment.arrayBuffer());
+    assert.ok(body.length > 0);
+    assert.equal(body[0], 0x47);
+    assert.equal(muxRegistry.get(id)?.videoUrl, rangedOrigin.url('/video.mp4'));
+  }
+);

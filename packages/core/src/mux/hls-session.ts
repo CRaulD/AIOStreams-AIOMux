@@ -38,6 +38,7 @@ const CACHE_VERSION = 1;
 const TARGET_SECONDS = 5;
 const DEFAULT_READ_TIMEOUT_MS = 30_000;
 const DEFAULT_JOB_TIMEOUT_MS = 180_000;
+const FIRST_SEGMENT_TIMEOUT_MS = 25_000;
 const DEFAULT_BACKGROUND_SECONDS = 120;
 const BACKGROUND_POLL_MS = 100;
 const KEY_DIR = /^[0-9a-f]{64}$/;
@@ -1316,10 +1317,15 @@ class HlsSessionImpl implements HlsSession {
     }
     const waiters = list;
     return new Promise<void>((resolve, reject) => {
-      // A stalled worker must not leave the request waiting forever.
+      // Fail faster when the worker has not even produced the first segment of
+      // its window so a stalled origin cannot hold a zombie ffmpeg for 180s.
+      const timeoutMs =
+        state.nextIndex === state.startIndex
+          ? Math.min(this.ctx.jobTimeoutMs, FIRST_SEGMENT_TIMEOUT_MS)
+          : this.ctx.jobTimeoutMs;
       const timer = setTimeout(
         () => this.failBackground(state, this.backgroundError(`background seg${index} wait timed out`)),
-        this.ctx.jobTimeoutMs
+        timeoutMs
       );
       waiters.push({
         resolve: () => { clearTimeout(timer); resolve(); },
