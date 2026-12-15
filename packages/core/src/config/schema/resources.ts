@@ -95,7 +95,7 @@ export const resourcesSchema = {
   timeouts: {
     manifest: {
       schema: positiveInt,
-      default: 3000,
+      default: 6000,
       label: 'Manifest timeout (ms)',
       description:
         'Timeout for `/manifest.json` fetches (milliseconds). Slower manifest operations use the increased timeout below.',

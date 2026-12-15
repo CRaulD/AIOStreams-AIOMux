@@ -128,7 +128,7 @@ function basicPreset<E extends Record<string, RuntimeConfigField<any>>>(opts: {
 export const presetsSchema = {
   defaultTimeout: {
     schema: positiveInt,
-    default: 7000,
+    default: 10000,
     label: 'Default preset timeout (ms)',
     description:
       'Fallback timeout for preset stream fetching when a preset does not set its own (milliseconds).',
