@@ -2503,11 +2503,20 @@ async function selectMuxPairWithProbe(
   }
   if (qualityGraceTimer) { clearTimeout(qualityGraceTimer); qualityGraceTimer = undefined; }
 
-  // Drain remaining in-flight if we settled early.
+  // Once a winner is settled, abort prewarm and bound draining discarded probes so a slow/hung origin cannot stall selection.
   if (settledWinner) {
-    // Let in-flight settle in background? No, we need their results for diag/consensus.
-    // Await them briefly by giving them a moment; but to keep it simple, just await all.
-    await Promise.allSettled([...inFlight.values()]);
+    prewarmController?.abort();
+    if (inFlight.size > 0) {
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([...inFlight.values()]),
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(resolve, 150);
+          (drainTimer as any).unref?.();
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+    }
   } else {
     await Promise.allSettled([...inFlight.values()]);
   }

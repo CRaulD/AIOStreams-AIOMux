@@ -288,6 +288,7 @@ export async function httpReader(
     pathName(head.url) ??
     pathName(url);
   let bytesRead = 0;
+  let negotiatedMode: 'closed' | 'open' | 'chunked' = 'closed';
   return {
     size,
     name,
@@ -326,24 +327,30 @@ export async function httpReader(
         return { response, range };
       };
 
-      // Try closed first; on 403/416 negotiate to open, then chunked+stitch.
-      let mode: 'closed' | 'open' | 'chunked' = 'closed';
+      // Reuse previously negotiated mode; fall back closed -> open -> chunked on 403/416.
+      let mode: 'closed' | 'open' | 'chunked' = negotiatedMode;
       let first: { response: any; range: { start: number; end: number; size: number } };
       try {
-        first = await fetchRange('closed', start, end);
+        first = await fetchRange(mode, start, end);
       } catch (err: any) {
-        if (err?.status === 403 || err?.status === 416) {
+        if (mode === 'closed' && (err?.status === 403 || err?.status === 416)) {
           try {
             first = await fetchRange('open', start, end);
             mode = 'open';
+            negotiatedMode = 'open';
           } catch (err2: any) {
             if (err2?.status === 403 || err2?.status === 416) {
               first = await fetchRange('chunked', start, end);
               mode = 'chunked';
+              negotiatedMode = 'chunked';
             } else {
               throw err2;
             }
           }
+        } else if (mode === 'open' && (err?.status === 403 || err?.status === 416)) {
+          first = await fetchRange('chunked', start, end);
+          mode = 'chunked';
+          negotiatedMode = 'chunked';
         } else {
           throw err;
         }

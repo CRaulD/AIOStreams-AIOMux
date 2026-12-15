@@ -584,130 +584,6 @@ const READ_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const READ_CACHE_HEAD_MAX_BYTES = 12 * 1024 * 1024;
 const READ_CACHE_NONHEAD_MAX_BYTES = 4 * 1024 * 1024;
 const WARM_HEAD_BYTES = 10 * 1024 * 1024;
-const MKV_READ_AHEAD_BYTES = 1 * 1024 * 1024;
-const MKV_READ_AHEAD_MAX_BYTES = 12 * 1024 * 1024;
-
-interface ReadCache {
-  head: Buffer | null;
-  headSize: number;
-  nonHead: Map<string, Buffer>;
-  nonHeadBytes: number;
-}
-
-function createReadCache(): ReadCache {
-  return { head: null, headSize: 0, nonHead: new Map(), nonHeadBytes: 0 };
-}
-
-function cacheHead(cache: ReadCache, buf: Buffer): void {
-  if (buf.length <= 0 || buf.length > READ_CACHE_HEAD_MAX_BYTES) return;
-  if (!cache.head || buf.length >= cache.headSize) {
-    cache.head = buf;
-    cache.headSize = buf.length;
-  }
-}
-
-function getCached(cache: ReadCache, start: number, end: number): Buffer | null {
-  if (start === 0 && cache.head && end <= cache.headSize) {
-    return cache.head.subarray(start, end);
-  }
-  if (start !== 0) {
-    const key = `${start}:${end}`;
-    const hit = cache.nonHead.get(key);
-    if (hit) return hit;
-  }
-  return null;
-}
-
-function setNonHead(cache: ReadCache, start: number, end: number, buf: Buffer): void {
-  if (start === 0) return;
-  if (buf.length > READ_CACHE_NONHEAD_MAX_BYTES) return;
-  const key = `${start}:${end}`;
-  const existing = cache.nonHead.get(key);
-  if (existing) cache.nonHeadBytes -= existing.length;
-  while (cache.nonHeadBytes + buf.length > READ_CACHE_NONHEAD_MAX_BYTES && cache.nonHead.size > 0) {
-    const oldest = cache.nonHead.keys().next().value as string | undefined;
-    if (!oldest) break;
-    const old = cache.nonHead.get(oldest);
-    cache.nonHead.delete(oldest);
-    if (old) cache.nonHeadBytes -= old.length;
-  }
-  cache.nonHead.set(key, buf);
-  cache.nonHeadBytes += buf.length;
-}
-
-async function readStreamBuffer(stream: NodeJS.ReadableStream, maxBytes: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of stream as AsyncIterable<Buffer | Uint8Array | string>) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as any);
-    total += buf.length;
-    if (total > maxBytes) throw new Error('read cap reached');
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks, total);
-}
-
-function toNodeStream(buf: Buffer, actualRange?: { start: number; end: number }): Readable & { actualRange?: { start: number; end: number } } {
-  const stream = Readable.from([buf]) as Readable & { actualRange?: { start: number; end: number } };
-  if (actualRange) stream.actualRange = actualRange;
-  return stream;
-}
-
-function resilientHttpReader(
-  base: { size: number; hlsUrl?: string; name?: string; resolvedUrl?: string; open: FileReader['open'] },
-): FileReader {
-  if (base.hlsUrl) return base;
-  const cache = createReadCache();
-  return {
-    size: base.size,
-    open: async (start, end, signal) => {
-      const cached = getCached(cache, start, end);
-      if (cached) return toNodeStream(Buffer.from(cached), { start, end: start + cached.length });
-
-      const requested = end - start;
-      const isHead = start === 0;
-      const extendsHead = !isHead && cache.head != null && start === cache.headSize && cache.headSize < READ_CACHE_HEAD_MAX_BYTES;
-      // MKV/read-ahead: for head reads extend contiguously up to 12MiB; for small
-      // contiguous non-head reads allow 1MiB read-ahead (capped to 12MiB head / 4MiB non-head cache).
-      let readEnd = end;
-      if (isHead && requested < MKV_READ_AHEAD_MAX_BYTES) {
-        readEnd = Math.min(base.size || end, Math.max(end, Math.min(MKV_READ_AHEAD_MAX_BYTES, start + MKV_READ_AHEAD_MAX_BYTES)));
-        if (readEnd <= start) readEnd = end;
-      } else if (!isHead && requested > 0 && requested <= MKV_READ_AHEAD_BYTES) {
-        readEnd = Math.min(end, start + MKV_READ_AHEAD_BYTES);
-      }
-      const shouldBuffer = (isHead && (readEnd - start) <= READ_CACHE_HEAD_MAX_BYTES)
-        || (extendsHead && (cache.headSize + (readEnd - start)) <= READ_CACHE_HEAD_MAX_BYTES)
-        || (!isHead && !extendsHead && (readEnd - start) <= READ_CACHE_NONHEAD_MAX_BYTES);
-
-      const stream = await base.open(start, readEnd, signal) as NodeJS.ReadableStream & { actualRange?: { start: number; end: number } };
-      if (!shouldBuffer) return stream;
-
-      const buf = await readStreamBuffer(stream, readEnd - start);
-      const actualEnd = start + buf.length;
-      if (isHead) {
-        cacheHead(cache, Buffer.from(buf));
-      } else if (extendsHead) {
-        const merged = Buffer.concat([cache.head!, Buffer.from(buf)], cache.headSize + buf.length);
-        cacheHead(cache, merged);
-      } else {
-        setNonHead(cache, start, actualEnd, Buffer.from(buf));
-      }
-      const outEnd = Math.min(actualEnd, end);
-      return toNodeStream(Buffer.from(buf.subarray(0, outEnd - start)), { start, end: outEnd });
-    },
-  } as FileReader;
-}
-
-async function openAudioInput(
-  url: string,
-  signal: AbortSignal,
-  headers: Record<string, string> = {},
-  retryMaxWaitMs = 5_500
-): Promise<FileReader> {
-  const base = await httpReader(url, signal, headers, { readCap: Infinity, retryTransient: true, retryMaxWaitMs });
-  return resilientHttpReader(base);
-}
 
 /**
  * Per-session LRU RAM cache (bounded to 16 MiB total; <=12 MiB head prefix at
@@ -794,7 +670,7 @@ export function cachedRangeReader(
           actualRange: { start, end },
         });
       }
-      if (hit && start + hit.length < end) {
+      if (hit && start + hit.length < end && role !== 'video') {
         let hitOffset = 0;
         let tailOpened = false;
         const extendHead =
@@ -1759,23 +1635,46 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
   let lifecyclePromise!: Promise<void>;
   lifecyclePromise = (async () => {
     ctx.videoUrl = '';
-    const videoBase = await httpReader(options.videoUrl, lifetime.signal, videoHeaders, { readCap: Infinity, retryTransient: true, retryMaxWaitMs: 5_500 });
+    const openStarted = Date.now();
+    const [videoBase, audioBase] = await Promise.all([
+      httpReader(options.videoUrl, lifetime.signal, videoHeaders, {
+        readCap: Infinity,
+        retryTransient: true,
+        retryMaxWaitMs: 5_500,
+      }),
+      httpReader(options.audioUrl, lifetime.signal, audioHeaders, {
+        readCap: Infinity,
+        retryTransient: true,
+        retryMaxWaitMs: audioRetryMaxWaitMs,
+      }),
+    ]);
+    const openMs = Date.now() - openStarted;
     if (videoBase.hlsUrl || videoBase.size <= 0) {
       throw new Error('video input is HLS or has unknown size; follow-seek requires a ranged container');
     }
-    const video = resilientHttpReader(videoBase);
-    const audio = await openAudioInput(options.audioUrl, lifetime.signal, audioHeaders, audioRetryMaxWaitMs);
+    const video = cachedRangeReader(videoBase, 'video');
+    const audio = cachedRangeReader(audioBase, 'audio');
     ctx.lifecycle = lifecyclePromise;
-    // Warm the first 10 MiB of audio in parallel with content preparation (best-effort).
-    // Skip for HLS audio (opened directly by ffmpeg) or tight read timeouts.
-    const warmHeadPromise = readTimeoutMs >= 1000 && !audio.hlsUrl
+    // Warm audio head only when playback is deferred (?warm=1) so first-click
+    // playback does not open a competing second connection to the audio origin.
+    const warmHeadPromise = ctx.deferBackground && readTimeoutMs >= 1000 && !audio.hlsUrl
       ? warmHead(audio, lifetime.signal).catch(() => undefined)
       : Promise.resolve();
     await withLoopbackUrl(timedReader(video, readTimeoutMs), async (videoLoopback) => {
       await withLoopbackUrl(timedReader(audio, readTimeoutMs), async (audioLoopback) => {
         ctx.videoUrl = videoLoopback;
         ctx.audioUrl = audioLoopback;
+        const prepareStarted = Date.now();
         const session = await prepareContent(ctx, videoLoopback);
+        logger.info(
+          {
+            openMs,
+            prepareMs: Date.now() - prepareStarted,
+            segments: session.segments.length,
+            deferBackground: ctx.deferBackground,
+          },
+          'HLS follow-seek session prepared'
+        );
         // Let warmHead continue in background so playlist delivery isn't stalled by slow audio origins.
         void warmHeadPromise;
         accepted = true;

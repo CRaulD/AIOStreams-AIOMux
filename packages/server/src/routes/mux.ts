@@ -587,7 +587,11 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
           res.status(404).json({ error: 'HLS segment not found' });
           return;
         }
-        await follow.ensureBackground();
+        // Only start the seg-0 background worker when the player starts near 0;
+        // a resume/seek (e.g. segment/123.ts) lets getSegment() open the worker directly there.
+        if (segmentIndex <= 1) {
+          await follow.ensureBackground();
+        }
         const segment = await follow.getSegment(segmentIndex);
         if (res.destroyed) return;
         if (segmentIndex === 0) {

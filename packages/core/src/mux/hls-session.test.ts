@@ -1107,6 +1107,57 @@ describe('HLS VOD controller (fase 8B)', () => {
       await session.close();
     }
   });
+
+  it('does not inflate initial container probe to 12 MiB during session open', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const videoBuf = readFileSync(join(dir, 'video.mkv'));
+    const audioBuf = readFileSync(join(dir, 'audio.mp4'));
+    // Pad virtual Content-Length beyond 16 MiB (MIN_PLAUSIBLE_FILE_SIZE) so a 12 MiB head inflation is observable.
+    const virtualSize = 20 * 1024 * 1024;
+    const videoRanges: string[] = [];
+    const srv = createServer((req, res) => {
+      const range = req.headers.range ?? '';
+      const isVideo = req.url?.startsWith('/video.mkv');
+      const buf = isVideo ? videoBuf : audioBuf;
+      const total = virtualSize;
+      if (isVideo) videoRanges.push(range);
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (!m) {
+        res.writeHead(200, { 'Content-Length': total, 'Accept-Ranges': 'bytes' }).end(buf);
+        return;
+      }
+      const start = Number(m[1]);
+      const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+      const slice = Buffer.alloc(end - start + 1);
+      if (start < buf.length) buf.copy(slice, 0, start, Math.min(buf.length, end + 1));
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Content-Length': slice.length,
+        'Accept-Ranges': 'bytes',
+      });
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const { port } = srv.address() as AddressInfo;
+    try {
+      const session = await createHlsSession({
+        videoUrl: `http://127.0.0.1:${port}/video.mkv`,
+        audioUrl: `http://127.0.0.1:${port}/audio.mp4`,
+        cacheRoot: newCacheRoot(),
+        cacheMaxBytes: 50 * 1024 * 1024,
+        background: true,
+        deferBackground: true,
+      });
+      await session.close();
+      const headProbe = videoRanges.find((r) => r.startsWith('bytes=0-') && r !== 'bytes=0-0');
+      assert.ok(headProbe, `expected initial video head range read, got ${JSON.stringify(videoRanges)}`);
+      const endByte = Number(headProbe!.split('-')[1]);
+      assert.ok(endByte <= 1024 * 1024, `initial video head range inflated to ${headProbe}`);
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
 });
 
 describe('MUX_HLS_BACKGROUND', () => {
