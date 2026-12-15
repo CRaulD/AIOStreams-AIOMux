@@ -22,7 +22,11 @@ import {
   hlsHeaders,
   setHlsAudioCodec,
 } from '../media-info/hls.js';
-import { extractHlsVideoIndex } from './hls-video-index.js';
+import {
+  extractHlsVideoIndex,
+  withHlsVideoProxy,
+  type HlsVideoIndexResult,
+} from './hls-video-index.js';
 
 const logger = createLogger('mux');
 
@@ -969,6 +973,8 @@ async function probeRealResolution(
   const signal = parentSignal
     ? AbortSignal.any([controller.signal, parentSignal])
     : controller.signal;
+  let hlsIndex: HlsVideoIndexResult | undefined;
+  let hlsVideoHeaders: Record<string, string> | undefined;
   if (!reuseCache) {
     // A cold CDN spent the old shared 8s opening the file, so ffprobe started
     // already aborted; only the probe is on that clock now.
@@ -1019,9 +1025,10 @@ async function probeRealResolution(
     ) {
       // Validate VOD HLS video (reject DRM or live playlists without #EXT-X-ENDLIST)
       // before running ffprobe or injecting a broken Stream Merge card.
+      hlsVideoHeaders = { ...(hlsHeaders(input.file.hlsUrl) ?? {}), ...headers };
       try {
-        await extractHlsVideoIndex(input.file.hlsUrl, {
-          headers: { ...(hlsHeaders(input.file.hlsUrl) ?? {}), ...headers },
+        hlsIndex = await extractHlsVideoIndex(input.file.hlsUrl, {
+          headers: hlsVideoHeaders,
           timeoutMs: Math.min(openTimeoutMs, 5_000),
           signal,
         });
@@ -1056,18 +1063,35 @@ async function probeRealResolution(
   const probeStarted = Date.now();
   let result: number | null = null;
   try {
-    result = await withLoopbackUrl(
-      input.file,
-      (loopUrl) =>
-        muxProbe.mediaInfo(
-          'ffprobe',
-          loopUrl,
-          signal,
-          input.file.hlsUrl ? headers : undefined,
-          true
-        ),
-      input.sequential
-    ).then((info) => {
+    const probedInfo = hlsIndex
+      ? await withHlsVideoProxy(
+          hlsIndex.segments,
+          hlsVideoHeaders,
+          (proxy) =>
+            muxProbe.mediaInfo(
+              'ffprobe',
+              proxy.windowUrl(0, 0),
+              signal,
+              undefined,
+              true
+            ),
+          { timeoutMs: VIDEO_PROBE_TIMEOUT_MS }
+        ).then((info) =>
+          info ? { ...info, duration: hlsIndex.duration } : undefined
+        )
+      : await withLoopbackUrl(
+          input.file,
+          (loopUrl) =>
+            muxProbe.mediaInfo(
+              'ffprobe',
+              loopUrl,
+              signal,
+              input.file.hlsUrl ? headers : undefined,
+              true
+            ),
+          input.sequential
+        );
+    result = await Promise.resolve(probedInfo).then((info) => {
       if (!info) {
         mergeSnapshot(url, {
           probeFailed:
@@ -1766,6 +1790,8 @@ async function probeAudioTrackIndex(
   const signal = parentSignal
     ? AbortSignal.any([controller.signal, parentSignal])
     : controller.signal;
+  let hlsIndex: HlsVideoIndexResult | undefined;
+  let hlsVideoHeaders: Record<string, string> | undefined;
   if (!reuseCache) {
     const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
     const openStarted = Date.now();

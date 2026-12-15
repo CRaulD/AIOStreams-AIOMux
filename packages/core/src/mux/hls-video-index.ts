@@ -1,3 +1,12 @@
+import { randomBytes } from 'node:crypto';
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { makeRequest } from '../utils/http/request.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -243,6 +252,22 @@ export async function extractHlsVideoIndex(
   };
 }
 
+export type HlsWindowUrlMapper = (
+  url: string,
+  kind: 'seg' | 'map' | 'key',
+  segIndex?: number
+) => string;
+
+function mapQuotedUri(
+  line: string,
+  kind: 'map' | 'key',
+  urlMapper: HlsWindowUrlMapper
+): string {
+  return line.replace(/URI="([^"]+)"/i, (_match, uri: string) => {
+    return `URI="${urlMapper(uri, kind)}"`;
+  });
+}
+
 /**
  * Builds a minimal local VOD media playlist covering only `[startIndex..lastIndex]`
  * so FFmpeg fetches directly from `startIndex` on seek/resume without downloading
@@ -251,7 +276,8 @@ export async function extractHlsVideoIndex(
 export function buildHlsVideoWindowPlaylist(
   segments: readonly HlsVideoSourceSegment[],
   startIndex: number,
-  lastIndex: number
+  lastIndex: number,
+  urlMapper?: HlsWindowUrlMapper
 ): string {
   const slice = segments.slice(startIndex, lastIndex + 1);
   const maxDur = Math.max(
@@ -274,19 +300,264 @@ export function buildHlsVideoWindowPlaylist(
       lines.push('#EXT-X-DISCONTINUITY');
     }
     if (seg.keyLine !== currentKey) {
-      lines.push(seg.keyLine ?? '#EXT-X-KEY:METHOD=NONE');
+      lines.push(
+        seg.keyLine
+          ? urlMapper
+            ? mapQuotedUri(seg.keyLine, 'key', urlMapper)
+            : seg.keyLine
+          : '#EXT-X-KEY:METHOD=NONE'
+      );
       currentKey = seg.keyLine;
     }
     if (seg.mapLine && seg.mapLine !== currentMap) {
-      lines.push(seg.mapLine);
+      lines.push(
+        urlMapper ? mapQuotedUri(seg.mapLine, 'map', urlMapper) : seg.mapLine
+      );
       currentMap = seg.mapLine;
     }
     if (seg.byteRange) {
       lines.push(seg.byteRange);
     }
     lines.push(`#EXTINF:${seg.duration.toFixed(6)},`);
-    lines.push(seg.url);
+    lines.push(urlMapper ? urlMapper(seg.url, 'seg', seg.index) : seg.url);
   }
   lines.push('#EXT-X-ENDLIST');
   return `${lines.join('\n')}\n`;
+}
+
+export interface HlsVideoProxy {
+  /** Builds a local playlist whose segment/map/key URIs route through this loopback proxy. */
+  buildWindowPlaylist(startIndex: number, lastIndex: number): string;
+  /** Local HTTP URL serving the `[startIndex..lastIndex]` playlist directly. */
+  windowUrl(startIndex: number, lastIndex: number): string;
+}
+
+export interface HlsVideoProxyOptions {
+  timeoutMs?: number;
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+function isExplicitSubRange(range: string | undefined): boolean {
+  if (!range) return false;
+  const trimmed = range.trim();
+  // FFmpeg's HTTP client sends `Range: bytes=0-` by default even on full-segment
+  // HLS fetches; forwarding it triggers 403 on strict anime/HLS CDNs.
+  return /^bytes=\d+-\d+$/.test(trimmed) || /^bytes=[1-9]\d*-$/.test(trimmed);
+}
+
+async function proxyUpstream(
+  upstreamUrl: string,
+  baseHeaders: Record<string, string>,
+  forwardRange: string | undefined,
+  timeoutMs: number,
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> {
+  const abort = new AbortController();
+  res.once('close', () => abort.abort());
+  const headers: Record<string, string> = { ...baseHeaders };
+  if (forwardRange) headers.Range = forwardRange;
+
+  let response: Awaited<ReturnType<typeof makeRequest>> | undefined;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const attemptSignal = AbortSignal.any([
+      abort.signal,
+      AbortSignal.timeout(timeoutMs),
+    ]);
+    try {
+      const candidate = await makeRequest(upstreamUrl, {
+        timeout: 0,
+        signal: attemptSignal,
+        headers,
+        ignoreRecursion: true,
+      });
+      if (candidate.ok || !isRetryableStatus(candidate.status) || attempt === 1) {
+        response = candidate;
+        break;
+      }
+      await candidate.body?.cancel().catch(() => undefined);
+    } catch (error) {
+      lastError = error;
+      if (abort.signal.aborted || attempt === 1) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    if (abort.signal.aborted) return;
+  }
+  if (!response) throw lastError ?? new Error('HLS proxy upstream failed');
+
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    res.writeHead(response.status).end();
+    return;
+  }
+
+  const outHeaders: Record<string, string> = {};
+  const contentLength = response.headers.get('content-length');
+  // Undici transparently decompresses encoded bodies, so forwarding the compressed
+  // Content-Length would truncate the segment mid-packet.
+  if (contentLength && !response.headers.get('content-encoding')) {
+    outHeaders['Content-Length'] = contentLength;
+  }
+  const contentRange = response.headers.get('content-range');
+  if (contentRange && response.status === 206) {
+    outHeaders['Content-Range'] = contentRange;
+  }
+  res.writeHead(response.status === 206 ? 206 : 200, outHeaders);
+  if (req.method === 'HEAD' || !response.body) {
+    await response.body?.cancel().catch(() => undefined);
+    res.end();
+    return;
+  }
+  const nodeStream = Readable.fromWeb(
+    response.body as unknown as WebReadableStream<Uint8Array>
+  );
+  nodeStream.on('error', () => {
+    if (!res.destroyed) res.destroy();
+  });
+  res.once('close', () => {
+    if (!nodeStream.destroyed) nodeStream.destroy();
+  });
+  nodeStream.pipe(res);
+}
+
+/**
+ * Serves an allowlisted VOD HLS segment/map/key set over loopback HTTP via Node's
+ * `makeRequest` stack so FFmpeg/ffprobe never hit GnuTLS/`Lavf` 403 blocks or
+ * disallowed extension errors on extensionless or disguised HLS segments.
+ */
+export async function withHlsVideoProxy<T>(
+  segments: readonly HlsVideoSourceSegment[],
+  headers: Record<string, string> = {},
+  use: (proxy: HlsVideoProxy) => Promise<T>,
+  options: HlsVideoProxyOptions = {}
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 25_000;
+  const token = randomBytes(12).toString('hex');
+  const assetIds = new Map<string, { id: string; ext: string }>();
+  const assetUrls = new Map<string, string>();
+  let nextAsset = 0;
+
+  const registerAsset = (url: string, kind: 'map' | 'key'): string => {
+    const existing = assetIds.get(url);
+    if (existing) return `${existing.id}.${existing.ext}`;
+    const id = String(nextAsset++);
+    const ext = kind === 'map' ? 'mp4' : 'key';
+    assetIds.set(url, { id, ext });
+    assetUrls.set(`${id}.${ext}`, url);
+    return `${id}.${ext}`;
+  };
+
+  let baseOrigin = '';
+  const mapUrl: HlsWindowUrlMapper = (url, kind, segIndex) => {
+    if (kind === 'seg' && segIndex !== undefined) {
+      const seg = segments[segIndex];
+      const ext = seg?.mapLine ? 'm4s' : 'ts';
+      return `${baseOrigin}/${token}/seg/${segIndex}.${ext}`;
+    }
+    const assetName = registerAsset(url, kind === 'map' ? 'map' : 'key');
+    return `${baseOrigin}/${token}/asset/${assetName}`;
+  };
+
+  const buildWindowPlaylist = (startIndex: number, lastIndex: number): string =>
+    buildHlsVideoWindowPlaylist(segments, startIndex, lastIndex, mapUrl);
+
+  const windowRe = new RegExp(`^/${token}/window/(\\d+)-(\\d+)\\.m3u8$`);
+  const segRe = new RegExp(`^/${token}/seg/(\\d+)\\.(?:ts|m4s)$`);
+  const assetRe = new RegExp(`^/${token}/asset/(\\d+\\.(?:mp4|key))$`);
+
+  const server = createServer((req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405).end();
+      return;
+    }
+    const urlPath = (req.url ?? '').split('?')[0];
+    const windowMatch = windowRe.exec(urlPath);
+    if (windowMatch) {
+      const startIndex = Number(windowMatch[1]);
+      const lastIndex = Number(windowMatch[2]);
+      if (
+        !Number.isInteger(startIndex) ||
+        !Number.isInteger(lastIndex) ||
+        startIndex < 0 ||
+        lastIndex < startIndex ||
+        lastIndex >= segments.length
+      ) {
+        res.writeHead(404).end();
+        return;
+      }
+      const body = buildWindowPlaylist(startIndex, lastIndex);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl',
+        'Content-Length': String(Buffer.byteLength(body)),
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+      return;
+    }
+
+    const segMatch = segRe.exec(urlPath);
+    if (segMatch) {
+      const index = Number(segMatch[1]);
+      const seg = segments[index];
+      if (!seg) {
+        res.writeHead(404).end();
+        return;
+      }
+      const forwardRange =
+        seg.byteRange && req.headers.range ? req.headers.range : undefined;
+      proxyUpstream(seg.url, headers, forwardRange, timeoutMs, req, res).catch(
+        () => {
+          if (res.headersSent) res.destroy();
+          else res.writeHead(502).end();
+        }
+      );
+      return;
+    }
+
+    const assetMatch = assetRe.exec(urlPath);
+    if (assetMatch) {
+      const upstreamUrl = assetUrls.get(assetMatch[1]);
+      if (!upstreamUrl) {
+        res.writeHead(404).end();
+        return;
+      }
+      const forwardRange = isExplicitSubRange(req.headers.range)
+        ? req.headers.range
+        : undefined;
+      proxyUpstream(
+        upstreamUrl,
+        headers,
+        forwardRange,
+        timeoutMs,
+        req,
+        res
+      ).catch(() => {
+        if (res.headersSent) res.destroy();
+        else res.writeHead(502).end();
+      });
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const { port } = server.address() as AddressInfo;
+    baseOrigin = `http://127.0.0.1:${port}`;
+    return await use({
+      buildWindowPlaylist,
+      windowUrl: (startIndex, lastIndex) =>
+        `${baseOrigin}/${token}/window/${startIndex}-${lastIndex}.m3u8`,
+    });
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }

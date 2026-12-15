@@ -261,10 +261,12 @@ export async function probeMediaInfo(
   headers?: Record<string, string>,
   fast = false
 ): Promise<MediaInfoRecord | undefined> {
+  const isHlsInput = Boolean(hlsHeaders(url)) || /\.m3u8(?:$|[?#])/i.test(url);
   const inputArgs = [
     ...(fast ? ['-analyzeduration', '1000000', '-probesize', '5000000'] : []),
-    // Detection proved HLS even when the final URL has no extension/MIME.
-    ...(hlsHeaders(url) ? ['-f', 'hls'] : []),
+    // Detection proved HLS even when the final URL has no extension/MIME, and
+    // scrapers routinely disguise TS segments with non-standard or missing extensions.
+    ...(isHlsInput ? ['-f', 'hls', '-allowed_extensions', 'ALL'] : []),
     ...(Object.keys(headers ?? {}).length
       ? [
           '-headers',

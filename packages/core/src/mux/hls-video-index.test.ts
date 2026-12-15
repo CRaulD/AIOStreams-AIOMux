@@ -14,8 +14,10 @@ import { join } from 'node:path';
 import {
   buildHlsVideoWindowPlaylist,
   extractHlsVideoIndex,
+  withHlsVideoProxy,
 } from './hls-video-index.js';
 import { createHlsSession } from './hls-session.js';
+import { probeMediaInfo } from '../media-info/ffprobe.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
 
@@ -120,6 +122,27 @@ describe('HLS video playlist indexer and follow-seek integration', () => {
       if (pathname === '/video/media.m3u8' && HAVE_FFMPEG) {
         const body = readFileSync(join(hlsDir, 'media.m3u8'));
         res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end(body);
+        return;
+      }
+      if (pathname === '/strict/media.m3u8' && HAVE_FFMPEG) {
+        // Extensionless segment URLs that reject Lavf UA, Range, or Icy-MetaData (like og.bakayaro.live).
+        const raw = readFileSync(join(hlsDir, 'media.m3u8'), 'utf8').replace(
+          /^v(\d+)\.ts$/gm,
+          '/strict/stream/opaque_$1'
+        );
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end(raw);
+        return;
+      }
+      if (/^\/strict\/stream\/opaque_\d+$/.test(pathname) && HAVE_FFMPEG) {
+        const ua = String(req.headers['user-agent'] ?? '');
+        if (/lavf/i.test(ua) || req.headers.range || req.headers['icy-metadata']) {
+          res.writeHead(403).end('Forbidden');
+          return;
+        }
+        const idx = pathname.slice('/strict/stream/opaque_'.length);
+        res
+          .writeHead(200, { 'content-type': 'text/vnd.trolltech.linguist;charset=utf-8' })
+          .end(readFileSync(join(hlsDir, `v${idx}.ts`)));
         return;
       }
       const segMatch = /^\/video\/(v\d+\.ts)$/.exec(pathname);
@@ -254,6 +277,45 @@ describe('HLS video playlist indexer and follow-seek integration', () => {
       const seg3 = await session.getSegment(3);
       assert.equal(seg3.index, 3);
       assert.ok(seg3.size > 0);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('proxies extensionless HLS segments that reject Lavf/Range/Icy-MetaData during probe and playback', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const index = await extractHlsVideoIndex(`${baseUrl}/strict/media.m3u8`);
+    assert.equal(index.segments.length, 4);
+
+    // 1) Probe via 1-segment loopback proxy succeeds without hitting 403 or allowed_extensions errors.
+    const probed = await withHlsVideoProxy(index.segments, {}, (proxy) =>
+      probeMediaInfo('ffprobe', proxy.windowUrl(0, 0), undefined, undefined, true)
+    );
+    assert.ok(probed);
+    assert.equal(
+      probed.tracks.find((tr) => tr.type === 'video')?.height,
+      180
+    );
+
+    // 2) Full follow-seek HLS session muxes cleanly through the loopback proxy.
+    const cacheRoot = join(rootDir, 'cache-strict');
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/strict/media.m3u8`,
+      audioUrl: `${baseUrl}/audio.mp4`,
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: true,
+      backgroundSeconds: 15,
+      deferBackground: true,
+    });
+    try {
+      const seg0 = await session.getSegment(0);
+      assert.ok(seg0.size > 0);
+      const seg2 = await session.getSegment(2);
+      assert.ok(seg2.size > 0);
     } finally {
       await session.close();
     }

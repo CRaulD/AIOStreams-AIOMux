@@ -37,6 +37,9 @@ import { extractMkvIndex } from './mkv-index.js';
 import {
   buildHlsVideoWindowPlaylist,
   extractHlsVideoIndex,
+  withHlsVideoProxy,
+  type HlsVideoIndexResult,
+  type HlsVideoProxy,
   type HlsVideoSourceSegment,
 } from './hls-video-index.js';
 
@@ -156,6 +159,7 @@ interface SessionContext {
   hlsVideoUrl?: string;
   hlsVideoHeaders?: Record<string, string>;
   hlsVideoSegments?: HlsVideoSourceSegment[];
+  hlsVideoProxy?: HlsVideoProxy;
   prefetch: boolean;
   prefetchAhead: number;
   readTimeoutMs: number;
@@ -1271,15 +1275,15 @@ class HlsSessionImpl implements HlsSession {
       let args: string[];
       if (this.ctx.hlsVideoSegments) {
         const videoWindowPath = path.join(dir, 'video-window.m3u8');
-        await writeFile(
-          videoWindowPath,
-          buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, startIndex, lastIndex),
-          { mode: 0o600 }
-        );
+        const windowPlaylist = this.ctx.hlsVideoProxy
+          ? this.ctx.hlsVideoProxy.buildWindowPlaylist(startIndex, lastIndex)
+          : buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, startIndex, lastIndex);
+        await writeFile(videoWindowPath, windowPlaylist, { mode: 0o600 });
         args = [
-          '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
+          '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+          '-fflags', '+discardcorrupt',
           '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
-          ...ffmpegHeaderArgs(this.ctx.hlsVideoHeaders),
+          '-allowed_extensions', 'ALL',
           '-i', videoWindowPath,
           '-ss', start.toFixed(6), '-t', Math.max(0.001, end - start).toFixed(6), '-i', this.ctx.audioUrl,
           '-map', '0:v:0', '-map', map,
@@ -1478,15 +1482,15 @@ class HlsSessionImpl implements HlsSession {
     let args: string[];
     if (this.ctx.hlsVideoSegments) {
       const videoWindowPath = path.join(jobDir, 'video-window.m3u8');
-      await writeFile(
-        videoWindowPath,
-        buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, index, index),
-        { mode: 0o600 }
-      );
+      const windowPlaylist = this.ctx.hlsVideoProxy
+        ? this.ctx.hlsVideoProxy.buildWindowPlaylist(index, index)
+        : buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, index, index);
+      await writeFile(videoWindowPath, windowPlaylist, { mode: 0o600 });
       args = [
-        '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
+        '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+        '-fflags', '+discardcorrupt',
         '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
-        ...ffmpegHeaderArgs(this.ctx.hlsVideoHeaders),
+        '-allowed_extensions', 'ALL',
         '-i', videoWindowPath,
         '-ss', segment.start.toFixed(6), '-t', Math.max(0.001, segment.end - segment.start).toFixed(6), '-i', this.ctx.audioUrl,
         '-map', '0:v:0', '-map', map,
@@ -1578,21 +1582,12 @@ class HlsSessionImpl implements HlsSession {
   }
 }
 
-function ffmpegHeaderArgs(headers?: Record<string, string>): string[] {
-  if (!headers) return [];
-  const lines: string[] = [];
-  for (const [name, value] of Object.entries(headers)) {
-    const cleanName = name.trim();
-    const cleanValue = String(value).trim();
-    if (!cleanName || !cleanValue) continue;
-    if (/[\r\n]/.test(cleanName) || /[\r\n]/.test(cleanValue)) continue;
-    lines.push(`${cleanName}: ${cleanValue}`);
-  }
-  return lines.length > 0 ? ['-headers', `${lines.join('\r\n')}\r\n`] : [];
-}
-
 /** Stale jobs are never trusted; a crash can leave partial MPEG-TS files. */
-async function prepareContent(ctx: SessionContext, videoLoopback: string): Promise<HlsSessionImpl> {
+async function prepareContent(
+  ctx: SessionContext,
+  videoLoopback: string,
+  preloadedHlsIndex?: HlsVideoIndexResult
+): Promise<HlsSessionImpl> {
   const { root, key, dir } = ctx;
   const active = root.activeKeys.get(key) ?? 0;
   if (active === 0) await rm(path.join(dir, 'jobs'), { recursive: true, force: true });
@@ -1602,11 +1597,13 @@ async function prepareContent(ctx: SessionContext, videoLoopback: string): Promi
     if (ctx.hlsVideoUrl) {
       // Always parse the HLS media playlist to get fresh segment URLs; reuse
       // any already-cached TS segments on disk when the timeline matches.
-      const hlsIndex = await extractHlsVideoIndex(ctx.hlsVideoUrl, {
-        headers: ctx.hlsVideoHeaders,
-        timeoutMs: ctx.readTimeoutMs,
-        signal: ctx.lifetime.signal,
-      });
+      const hlsIndex =
+        preloadedHlsIndex ??
+        (await extractHlsVideoIndex(ctx.hlsVideoUrl, {
+          headers: ctx.hlsVideoHeaders,
+          timeoutMs: ctx.readTimeoutMs,
+          signal: ctx.lifetime.signal,
+        }));
       ctx.hlsVideoSegments = hlsIndex.segments;
       const cuts = [
         ...hlsIndex.segments.map((seg) => seg.start),
@@ -1800,28 +1797,55 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     const warmHeadPromise = ctx.deferBackground && readTimeoutMs >= 1000 && !audio.hlsUrl
       ? warmHead(audio, lifetime.signal).catch(() => undefined)
       : Promise.resolve();
-    await withLoopbackUrl(timedReader(video, readTimeoutMs), async (videoLoopback) => {
-      await withLoopbackUrl(timedReader(audio, readTimeoutMs), async (audioLoopback) => {
-        ctx.videoUrl = videoLoopback;
-        ctx.audioUrl = audioLoopback;
-        const prepareStarted = Date.now();
-        const session = await prepareContent(ctx, videoLoopback);
-        logger.info(
-          {
-            openMs,
-            prepareMs: Date.now() - prepareStarted,
-            segments: session.segments.length,
-            deferBackground: ctx.deferBackground,
-          },
-          'HLS follow-seek session prepared'
-        );
-        // Let warmHead continue in background so playlist delivery isn't stalled by slow audio origins.
-        void warmHeadPromise;
-        accepted = true;
-        accept(session);
-        await closing;
+    const openSessionInLoopbacks = async (
+      videoLoopback: string,
+      audioLoopback: string,
+      preloadedHlsIndex?: HlsVideoIndexResult
+    ): Promise<void> => {
+      ctx.videoUrl = videoLoopback;
+      ctx.audioUrl = audioLoopback;
+      const prepareStarted = Date.now();
+      const session = await prepareContent(ctx, videoLoopback, preloadedHlsIndex);
+      logger.info(
+        {
+          openMs,
+          prepareMs: Date.now() - prepareStarted,
+          segments: session.segments.length,
+          deferBackground: ctx.deferBackground,
+        },
+        'HLS follow-seek session prepared'
+      );
+      // Let warmHead continue in background so playlist delivery isn't stalled by slow audio origins.
+      void warmHeadPromise;
+      accepted = true;
+      accept(session);
+      await closing;
+    };
+
+    if (ctx.hlsVideoUrl) {
+      const hlsIndex = await extractHlsVideoIndex(ctx.hlsVideoUrl, {
+        headers: ctx.hlsVideoHeaders,
+        timeoutMs: readTimeoutMs,
+        signal: lifetime.signal,
       });
-    });
+      await withHlsVideoProxy(
+        hlsIndex.segments,
+        ctx.hlsVideoHeaders,
+        async (proxy) => {
+          ctx.hlsVideoProxy = proxy;
+          await withLoopbackUrl(timedReader(audio, readTimeoutMs), async (audioLoopback) => {
+            await openSessionInLoopbacks(ctx.hlsVideoUrl!, audioLoopback, hlsIndex);
+          });
+        },
+        { timeoutMs: readTimeoutMs }
+      );
+    } else {
+      await withLoopbackUrl(timedReader(video, readTimeoutMs), async (videoLoopback) => {
+        await withLoopbackUrl(timedReader(audio, readTimeoutMs), async (audioLoopback) => {
+          await openSessionInLoopbacks(videoLoopback, audioLoopback);
+        });
+      });
+    }
   })();
   lifecyclePromise.catch((error) => {
     if (!accepted) reject(new Error(safeMessage(error, options)));
