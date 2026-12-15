@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Addon, ParsedStream, UserData } from '../db/schemas.js';
 import { createLogger } from '../utils/index.js';
 import {
@@ -171,6 +172,85 @@ export const STREAM_MERGE_SELECTION_TIMEOUT_MS = 120_000;
 export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 16_000;
 export const STREAM_MERGE_LIST_MIN_WAIT_MS = 3_000;
 export const STREAM_MERGE_LIST_MAX_WAIT_MS = 8_000;
+const SELECTION_REUSE_TTL_MS = 45_000;
+const SELECTION_REUSE_MAX_ENTRIES = 64;
+
+interface SelectionReuseEntry {
+  sessionId: string;
+  createdAt: number;
+  selectedPair: MuxPair | null;
+}
+
+const selectionReuseCache = new Map<string, SelectionReuseEntry>();
+
+/** Clears the short-lived selection reuse cache (used by tests). */
+export function clearStreamMergeSelectionCache(): void {
+  selectionReuseCache.clear();
+}
+
+function stableVideoIdentity(video: ParsedStream): string {
+  const url = video.url ?? '';
+  let origin = '';
+  let pathname = url;
+  try {
+    const parsed = new URL(url);
+    origin = parsed.origin;
+    pathname = parsed.pathname;
+  } catch {
+    // keep raw url
+  }
+  if (video.filename) {
+    return `${origin}|${video.filename}:${video.size ?? 0}`;
+  }
+  return `${origin}${pathname}:${video.size ?? 0}`;
+}
+
+function buildSelectionReuseKey(
+  mode: 'server' | 'client' | 'hls',
+  baseUrl: string,
+  label: string,
+  preferred: string[],
+  video: ParsedStream,
+  trustedAudioAddons: string[] | undefined,
+  poolOptions: StreamMergePoolOptions,
+  preserveVideoOrder: boolean | undefined
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        mode,
+        baseUrl,
+        label,
+        preferred,
+        videoIdentity: stableVideoIdentity(video),
+        trustedAudioAddons: trustedAudioAddons ?? null,
+        poolOptions,
+        preserveVideoOrder: Boolean(preserveVideoOrder),
+      })
+    )
+    .digest('hex');
+}
+
+function getReusableSelection(key: string): SelectionReuseEntry | undefined {
+  const entry = selectionReuseCache.get(key);
+  if (!entry) return undefined;
+  if (
+    Date.now() - entry.createdAt > SELECTION_REUSE_TTL_MS ||
+    !muxRegistry.get(entry.sessionId)
+  ) {
+    selectionReuseCache.delete(key);
+    return undefined;
+  }
+  return entry;
+}
+
+function rememberSelection(key: string, entry: SelectionReuseEntry): void {
+  if (selectionReuseCache.size >= SELECTION_REUSE_MAX_ENTRIES) {
+    const oldest = selectionReuseCache.keys().next().value;
+    if (oldest !== undefined) selectionReuseCache.delete(oldest);
+  }
+  selectionReuseCache.set(key, entry);
+}
 
 /** Deadline for the background selection, env-overridable like other timings. */
 export function streamMergeSelectionTimeoutMs(
@@ -379,19 +459,61 @@ export async function injectStreamMergeStreams(
     }
   }
 
-  let selectedPair: MuxPair | null = null;
-  const sessionId = muxRegistry.createPending(async () => {
-    const refreshed = refreshStreams ? await refreshStreams() : streams;
-    const refreshedCandidates = refreshed.filter(isDonor);
-    const pair = await selectMuxPairAsync(refreshedCandidates, {
-      ...selectionOptions,
-      timeoutMs:
-        options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
-      parallelAudioPrewarm: true,
-    });
-    selectedPair = pair;
-    return pair;
-  }, mode === 'hls');
+  // Coalesce concurrent/back-to-back stream list requests for the same title so
+  // players like Nuvio don't trigger two parallel probe batches against origins.
+  const reuseKey =
+    options.selectionTimeoutMs === undefined && video.url
+      ? buildSelectionReuseKey(
+          mode,
+          baseUrl,
+          label,
+          preferred,
+          video,
+          trustedAudioAddons,
+          poolOptions,
+          options.preserveVideoOrder
+        )
+      : undefined;
+  let reuseEntry = reuseKey ? getReusableSelection(reuseKey) : undefined;
+  let sessionId: string;
+  if (reuseEntry) {
+    sessionId = reuseEntry.sessionId;
+    logger.debug(
+      { sessionId, language: label },
+      'reusing in-flight/recent Stream Merge selection'
+    );
+  } else {
+    const entry: SelectionReuseEntry = {
+      sessionId: '',
+      createdAt: Date.now(),
+      selectedPair: null,
+    };
+    sessionId = muxRegistry.createPending(async () => {
+      try {
+        const refreshed = refreshStreams ? await refreshStreams() : streams;
+        const refreshedCandidates = refreshed.filter(isDonor);
+        const pair = await selectMuxPairAsync(refreshedCandidates, {
+          ...selectionOptions,
+          timeoutMs:
+            options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
+          parallelAudioPrewarm: true,
+        });
+        entry.selectedPair = pair;
+        if (!pair && reuseKey && selectionReuseCache.get(reuseKey) === entry) {
+          selectionReuseCache.delete(reuseKey);
+        }
+        return pair;
+      } catch (error) {
+        if (reuseKey && selectionReuseCache.get(reuseKey) === entry) {
+          selectionReuseCache.delete(reuseKey);
+        }
+        throw error;
+      }
+    }, mode === 'hls');
+    entry.sessionId = sessionId;
+    reuseEntry = entry;
+    if (reuseKey) rememberSelection(reuseKey, entry);
+  }
 
   if (
     mode === 'hls' &&
@@ -419,7 +541,7 @@ export async function injectStreamMergeStreams(
     });
 
     if (outcome.status === 'settled') {
-      const resolvedPair = selectedPair as MuxPair | null;
+      const resolvedPair = reuseEntry.selectedPair;
       if (!outcome.session || !resolvedPair) {
         logger.info(
           { sessionId, language: label },

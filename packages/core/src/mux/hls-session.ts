@@ -503,6 +503,7 @@ function buildPlaylist(segments: readonly Mp4Segment[], target: number): string 
 function timedReader(file: FileReader, timeoutMs: number): FileReader {
   return {
     size: file.size,
+    hlsUrl: file.hlsUrl,
     onRead: file.onRead,
     open: (start, end, signal) =>
       file.open(
@@ -587,8 +588,9 @@ function toNodeStream(buf: Buffer, actualRange?: { start: number; end: number })
 }
 
 function resilientHttpReader(
-  base: { size: number; name?: string; resolvedUrl?: string; open: FileReader['open'] },
+  base: { size: number; hlsUrl?: string; name?: string; resolvedUrl?: string; open: FileReader['open'] },
 ): FileReader {
+  if (base.hlsUrl) return base;
   const cache = createReadCache();
   return {
     size: base.size,
@@ -1206,30 +1208,33 @@ class HlsSessionImpl implements HlsSession {
   /** Spawns one ffmpeg at the first gap; the monitor itself runs detached. */
   async startBackground(): Promise<void> {
     if (!this.ctx.background || this.closed) return;
-    try {
-      const firstAfter = this.segments.findIndex(
-        (segment) => segment.end > this.ctx.backgroundSeconds
-      );
-      const lastIndex = firstAfter === -1 ? this.segments.length - 1 : firstAfter - 1;
-      if (lastIndex < 0) return;
-      const meta = await readMetadata(this.ctx.dir);
-      if (!meta) return;
-      let startIndex = -1;
-      for (let index = 0; index <= lastIndex; index++) {
-        const size = await sizeOf(segmentFile(this.ctx.dir, index));
-        if (size === 0 || size !== meta.segments[index]?.bytes) {
-          startIndex = index;
-          break;
+    await this.withBackgroundLock(async () => {
+      if (!this.ctx.background || this.closed || this.background) return;
+      try {
+        const firstAfter = this.segments.findIndex(
+          (segment) => segment.end > this.ctx.backgroundSeconds
+        );
+        const lastIndex = firstAfter === -1 ? this.segments.length - 1 : firstAfter - 1;
+        if (lastIndex < 0) return;
+        const meta = await readMetadata(this.ctx.dir);
+        if (!meta) return;
+        let startIndex = -1;
+        for (let index = 0; index <= lastIndex; index++) {
+          const size = await sizeOf(segmentFile(this.ctx.dir, index));
+          if (size === 0 || size !== meta.segments[index]?.bytes) {
+            startIndex = index;
+            break;
+          }
         }
+        if (startIndex < 0) return; // the whole window is already cached
+        await this.spawnBackground(startIndex, lastIndex, false);
+      } catch (error) {
+        logger.debug(
+          { error: safeMessage(error, this.ctx) },
+          'background HLS worker not started'
+        );
       }
-      if (startIndex < 0) return; // the whole window is already cached
-      await this.spawnBackground(startIndex, lastIndex, false);
-    } catch (error) {
-      logger.debug(
-        { error: safeMessage(error, this.ctx) },
-        'background HLS worker not started'
-      );
-    }
+    });
   }
 
   /** A seek window runs from the target to the last whole segment in the horizon. */
@@ -1256,6 +1261,9 @@ class HlsSessionImpl implements HlsSession {
     return this.withBackgroundLock(async () => {
       if (this.closed) return undefined;
       const previous = this.background;
+      if (previous && !this.backgroundNeedsRestart(previous, index)) {
+        return previous;
+      }
       if (previous) {
         this.retireBackground(previous, 'background HLS worker superseded by seek');
         await this.waitChildExit(previous.child);
@@ -1671,12 +1679,15 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
   lifecyclePromise = (async () => {
     ctx.videoUrl = '';
     const videoBase = await httpReader(options.videoUrl, lifetime.signal, videoHeaders, { readCap: Infinity, retryTransient: true, retryMaxWaitMs: 5_500 });
+    if (videoBase.hlsUrl || videoBase.size <= 0) {
+      throw new Error('video input is HLS or has unknown size; follow-seek requires a ranged container');
+    }
     const video = resilientHttpReader(videoBase);
     const audio = await openAudioInput(options.audioUrl, lifetime.signal, audioHeaders, audioRetryMaxWaitMs);
     ctx.lifecycle = lifecyclePromise;
     // Warm the first 10 MiB of audio in parallel with content preparation (best-effort).
-    // Skip under tight read timeouts (test/diagnostic configs) to avoid starving index reads.
-    const warmHeadPromise = readTimeoutMs >= 1000
+    // Skip for HLS audio (opened directly by ffmpeg) or tight read timeouts.
+    const warmHeadPromise = readTimeoutMs >= 1000 && !audio.hlsUrl
       ? warmHead(audio, lifetime.signal).catch(() => undefined)
       : Promise.resolve();
     await withLoopbackUrl(timedReader(video, readTimeoutMs), async (videoLoopback) => {
@@ -1684,8 +1695,8 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
         ctx.videoUrl = videoLoopback;
         ctx.audioUrl = audioLoopback;
         const session = await prepareContent(ctx, videoLoopback);
-        // Ensure warm finished (or failed) before serving; it only populates cache.
-        await warmHeadPromise;
+        // Let warmHead continue in background so playlist delivery isn't stalled by slow audio origins.
+        void warmHeadPromise;
         accepted = true;
         accept(session);
         await closing;

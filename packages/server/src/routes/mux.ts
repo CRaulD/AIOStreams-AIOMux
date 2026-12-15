@@ -286,6 +286,11 @@ const hlsFollowCacheRoot = muxHlsCacheDir();
 const hlsFollowCacheDir = join(hlsFollowCacheRoot, 'follow-seek');
 const hlsFollowSessions = new Map<string, HlsSession>();
 const hlsFollowOpening = new Map<string, Promise<HlsSession | null>>();
+const hlsFollowOpeningByContent = new Map<string, Promise<unknown>>();
+
+function followContentKey(session: MuxSession): string {
+  return `${session.videoUrl}\0${session.audioUrl ?? ''}\0${session.audioTrackIndex ?? ''}`;
+}
 
 /**
  * The session engine indexes the container itself, so it only applies to
@@ -317,8 +322,12 @@ function getOrOpenFollowSeekSession(
   const inFlight = hlsFollowOpening.get(sessionId);
   if (inFlight) return inFlight;
 
+  const contentKey = followContentKey(session);
+  const peerOpening = hlsFollowOpeningByContent.get(contentKey);
   let opening!: Promise<HlsSession | null>;
   opening = (async (): Promise<HlsSession | null> => {
+    // Serialize concurrent opens for the same media so the second reuses the on-disk index cache.
+    if (peerOpening) await peerOpening.catch(() => undefined);
     const startedAt = Date.now();
     try {
       // createHlsSession opens both inputs itself (httpReader + loopback) with
@@ -363,9 +372,13 @@ function getOrOpenFollowSeekSession(
       if (hlsFollowOpening.get(sessionId) === opening) {
         hlsFollowOpening.delete(sessionId);
       }
+      if (hlsFollowOpeningByContent.get(contentKey) === opening) {
+        hlsFollowOpeningByContent.delete(contentKey);
+      }
     }
   })();
   hlsFollowOpening.set(sessionId, opening);
+  hlsFollowOpeningByContent.set(contentKey, opening);
   return opening;
 }
 
@@ -604,7 +617,8 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
           }
         }
         // A seek may retire the worker mid-request; retry on the restarted
-        // worker instead of failing the whole segment (Antigravity behaviour).
+        // worker with a brief pause instead of failing the whole segment.
+        if (res.destroyed) return;
         if (
           !res.headersSent &&
           follow &&
@@ -616,6 +630,10 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
             { sessionId, segment: rawIndex, attempt: transientRetries },
             'HLS segment retry after transient worker race'
           );
+          await new Promise((resolve) =>
+            setTimeout(resolve, 80 * transientRetries)
+          );
+          if (res.destroyed) return;
           continue;
         }
         failSegment(res, sessionId, rawIndex, error);

@@ -947,6 +947,16 @@ async function probeRealResolution(
       openMs: Date.now() - openStarted,
       resolvedUrl: input.file.resolvedUrl,
     });
+    if (
+      muxHlsEnabled() &&
+      (input.file.hlsUrl || input.sequential || input.file.size <= 0)
+    ) {
+      mergeSnapshot(url, { openFailed: 'open_failed' });
+      throw new ProbeFailureError(
+        'open_failed',
+        new Error('video is HLS or non-ranged; skipping for HLS follow-seek')
+      );
+    }
     if (input.file.hlsUrl) {
       rememberBounded(
         probeHlsUrlCache,
@@ -2359,7 +2369,18 @@ async function selectMuxPairWithProbe(
     const bestRes = results.get(best);
     const bestDur = bestRes?.status === 'fulfilled' ? (bestRes.value.duration ?? streamDurationSeconds(best)) : streamDurationSeconds(best);
     const bestClose = durationCloseness(bestDur, videoDurationSec);
-    if (bestClose.tier > 1) return;
+    if (bestClose.tier > 1) {
+      // Give in-flight siblings AUDIO_DURATION_GRACE_MS to produce an exact
+      // <=2s match, then settle on the best confirmed candidate instead of
+      // exhausting all 9 candidates.
+      qualityGraceTimer = setTimeout(() => {
+        qualityGraceTimer = undefined;
+        const b = pickBestConfirmed();
+        if (b && !settledWinner) { settledWinner = b; abortInFlightExcept(b); poolNotify(); }
+      }, AUDIO_DURATION_GRACE_MS);
+      (qualityGraceTimer as any).unref?.();
+      return;
+    }
     const bestQ = audioChannelQuality(best);
     const higherInFlight = [...inFlight.keys()].some((s) => audioChannelQuality(s) > Math.max(bestQ, 0));
     if (bestQ > 0 && bestQ <= 2 && higherInFlight) {

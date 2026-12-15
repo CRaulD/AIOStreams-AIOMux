@@ -1082,6 +1082,31 @@ describe('HLS VOD controller (fase 8B)', () => {
       await session.close();
     }
   });
+
+  it('shares one worker across concurrent startup ensureBackground and seg 0/1 reads', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const cacheRoot = newCacheRoot();
+    const options = longOptionsFor(cacheRoot, {
+      background: true,
+      backgroundSeconds: 15,
+      deferBackground: true,
+    });
+    const session = await createHlsSession(options);
+    try {
+      const [, seg0, seg1] = await Promise.all([
+        session.ensureBackground(),
+        session.getSegment(0),
+        session.getSegment(1),
+      ]);
+      assert.equal(seg0.index, 0);
+      assert.equal(seg1.index, 1);
+      assert.ok(seg0.size > 0 && seg1.size > 0);
+      assert.equal(session.stats().backgroundStarts, 1);
+      assert.equal(session.stats().backgroundRestarts, 0);
+    } finally {
+      await session.close();
+    }
+  });
 });
 
 describe('MUX_HLS_BACKGROUND', () => {
