@@ -44,6 +44,12 @@ Instead of juggling a dozen addons, each with its own settings and its own way o
 configure AIOStreams once. It asks every source you've added, removes the duplicates, filters, sorts and
 names what comes back by your rules, and hands you one clean list, wherever you watch.
 
+### AIOMux (Fork Feature)
+
+This fork includes **AIOMux** — an HLS follow-seek muxing engine that pairs the best video source (e.g. 4K REMUX DV/HDR10+) with a confirmed target-language audio track from another addon, complete with automatic A/V sync caching, mid-playback failover, and per-pool filters.
+
+See [docs/AIOMux.md](docs/AIOMux.md) for screenshots, features, and environment flags.
+
 ```mermaid
 flowchart LR
   subgraph Sources
