@@ -328,3 +328,38 @@ it(
     assert.equal(muxRegistry.get(id)?.videoUrl, rangedOrigin.url('/video.mp4'));
   }
 );
+
+it(
+  'promotes backup video when primary video URL fails mid-playback on segment delivery',
+  { timeout: 120_000 },
+  async () => {
+    const pad = Buffer.alloc(17 * 1024 * 1024);
+    const flakyBodies = new Map<string, Buffer>([
+      ['/flaky-video.mp4', Buffer.concat([readFileSync(join(root, 'video.mp4')), pad])],
+    ]);
+    const flakyOrigin = await startOrigin(flakyBodies, true);
+    try {
+      const id = createSession(
+        flakyOrigin.url('/flaky-video.mp4'),
+        rangedOrigin.url('/audio.m4a')
+      );
+      muxRegistry.get(id)!.backupVideos = [
+        { url: rangedOrigin.url('/video.mp4') },
+      ];
+      // Warm opens the session deferred without reading segments yet.
+      const warm = await fetch(`${baseUrl}/${id}/index.m3u8?warm=1`);
+      assert.equal(warm.status, 204);
+
+      // Expire the primary video URL before requesting segment 1.
+      flakyBodies.delete('/flaky-video.mp4');
+      const segment = await fetch(`${baseUrl}/${id}/segment/1.ts`);
+      assert.equal(segment.status, 200);
+      const body = Buffer.from(await segment.arrayBuffer());
+      assert.ok(body.length > 0);
+      assert.equal(body[0], 0x47);
+      assert.equal(muxRegistry.get(id)?.videoUrl, rangedOrigin.url('/video.mp4'));
+    } finally {
+      await flakyOrigin.close();
+    }
+  }
+);

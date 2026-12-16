@@ -20,6 +20,7 @@ import {
   type HlsInput,
   type HlsSession,
 } from '@aiostreams/core';
+import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -125,9 +126,40 @@ function isAudioPromotionError(error: unknown): boolean {
   }
   const message = safeError(error);
   return (
-    /\b(400|401|403|404|410|429|502|503|504)\b/i.test(message) ||
-    /too many requests|no ranged reads|missing audio packets|stream ends prematurely/i.test(message)
+    /\b(400|401|403|404|410|429|502|503|504|[45]xx)\b/i.test(message) ||
+    /too many requests|no ranged reads|missing audio packets|stream ends prematurely|wait timed out|econnreset|etimedout|epipe|broken pipe|invalid data/i.test(message)
   );
+}
+
+function tryPromoteBackup(
+  session: MuxSession,
+  error: unknown,
+  sessionId: string,
+  filename: number | string
+): boolean {
+  if (!isAudioPromotionError(error)) return false;
+  const reason = safeError(error);
+  const videoFailed = errorMentionsUrlHost(error, session.videoUrl);
+  if (
+    videoFailed &&
+    session.backupVideos?.length &&
+    promoteBackupVideo(session, reason, sessionId, filename)
+  ) {
+    return true;
+  }
+  if (
+    session.backupAudios?.length &&
+    promoteBackupAudio(session, reason, sessionId, filename)
+  ) {
+    return true;
+  }
+  if (
+    session.backupVideos?.length &&
+    promoteBackupVideo(session, reason, sessionId, filename)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 // A seek can retire the continuous background worker while a segment request
@@ -321,6 +353,28 @@ const hlsFollowSessions = new Map<string, HlsSession>();
 const hlsFollowOpening = new Map<string, Promise<HlsSession | null>>();
 const hlsFollowOpeningByContent = new Map<string, Promise<unknown>>();
 
+function buildSyncCacheKey(session: MuxSession): string | undefined {
+  if (!session.videoFilename) return undefined;
+  let audioHost = '';
+  try {
+    audioHost = new URL(session.audioUrl).host;
+  } catch {
+    // keep empty host
+  }
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        session.videoFilename,
+        Math.round((session.videoDurationSec ?? 0) * 10),
+        audioHost,
+        session.audioFilename ?? '',
+        Math.round((session.audioDurationSec ?? 0) * 10),
+        session.audioTrackIndex ?? 0,
+      ])
+    )
+    .digest('hex');
+}
+
 function followContentKey(session: MuxSession): string {
   return `${session.videoUrl}\0${session.audioUrl ?? ''}\0${session.audioTrackIndex ?? ''}`;
 }
@@ -374,6 +428,7 @@ function getOrOpenFollowSeekSession(
             audioHeaders: session.audioHeaders,
             audioTrackIndex: session.audioTrackIndex,
             audioDurationSec: session.audioDurationSec,
+            syncCacheKey: buildSyncCacheKey(session),
             cacheRoot: hlsFollowCacheDir,
             cacheMaxBytes: muxHlsCacheMaxBytes(),
             prefetch: muxHlsPrefetch(),
@@ -399,27 +454,8 @@ function getOrOpenFollowSeekSession(
           );
           return hls;
         } catch (error) {
-          if (isAudioPromotionError(error)) {
-            const videoFailed = errorMentionsUrlHost(error, session.videoUrl);
-            if (
-              videoFailed &&
-              session.backupVideos?.length &&
-              promoteBackupVideo(session, safeError(error), sessionId, 'index.m3u8')
-            ) {
-              continue;
-            }
-            if (
-              session.backupAudios?.length &&
-              promoteBackupAudio(session, safeError(error), sessionId, 'index.m3u8')
-            ) {
-              continue;
-            }
-            if (
-              session.backupVideos?.length &&
-              promoteBackupVideo(session, safeError(error), sessionId, 'index.m3u8')
-            ) {
-              continue;
-            }
+          if (tryPromoteBackup(session, error, sessionId, 'index.m3u8')) {
+            continue;
           }
           throw error;
         }
@@ -684,21 +720,12 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
         }
         if (
           !res.headersSent &&
-          isAudioPromotionError(error) &&
-          session.backupAudios?.length
+          tryPromoteBackup(session, error, sessionId, rawIndex)
         ) {
-          const promoted = promoteBackupAudio(
-            session,
-            safeError(error),
-            sessionId,
-            rawIndex
-          );
-          if (promoted) {
-            await closeHlsSession(sessionId);
-            follow = await getOrOpenFollowSeekSession(sessionId, session, true);
-            if (!follow) break;
-            continue;
-          }
+          await closeHlsSession(sessionId);
+          follow = await getOrOpenFollowSeekSession(sessionId, session, true);
+          if (!follow) break;
+          continue;
         }
         // A seek may retire the worker mid-request; retry on the restarted
         // worker with a brief pause instead of failing the whole segment.

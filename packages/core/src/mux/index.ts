@@ -2115,6 +2115,8 @@ export interface MuxPair {
   audioLanguage: string;
   videoDurationSec?: number;
   audioDurationSec?: number;
+  videoFilename?: string;
+  audioFilename?: string;
   /** Confirmed target-language donors for playback failover, distinct origins first. */
   backupAudios?: MuxAudioSource[];
   /** Original addon video URL when video.url was replaced by a redirected resolvedUrl. */
@@ -3127,6 +3129,8 @@ interface MuxSession {
   audioHeaders?: Record<string, string>;
   videoDurationSec?: number;
   audioDurationSec?: number;
+  videoFilename?: string;
+  audioFilename?: string;
   /** Confirmed failover audio donors produced by the selection. */
   backupAudios?: MuxAudioSource[];
   /** Fallback video URLs (e.g. original addon redirect URL if resolvedUrl expires). */
@@ -3262,6 +3266,8 @@ export class MuxRegistry {
     session.audioTrackIndex = audioTrackIndex;
     session.videoDurationSec = videoDurationSec;
     session.audioDurationSec = audioDurationSec;
+    session.videoFilename = video.filename;
+    session.audioFilename = audio.filename;
     session.backupAudios = backupAudios;
     session.backupVideos = backupVideos;
     delete session.pending;

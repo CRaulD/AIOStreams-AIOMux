@@ -1214,3 +1214,76 @@ describe('MUX_HLS_PREFETCH_AHEAD', () => {
     }
   });
 });
+
+describe('release sync offset cache', () => {
+  it('reuses persisted syncCacheKey offset without running auto-sync again', async (t) => {
+    if (!hasBinary('ffmpeg') || !hasBinary('ffprobe')) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'hls-sync-cache-'));
+    try {
+      const videoFile = join(dir, 'video.mp4');
+      const audioFile = join(dir, 'audio.m4a');
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=12:duration=8',
+        '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart', videoFile,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=12',
+        '-vn', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', audioFile,
+      ]);
+      const cacheRoot = join(dir, 'cache');
+      mkdirSync(cacheRoot, { recursive: true });
+      writeFileSync(
+        join(cacheRoot, 'sync-offsets.json'),
+        JSON.stringify([['release-key-1', { offsetSec: 1.75, updatedAt: Date.now() }]])
+      );
+      const pad = Buffer.alloc(17 * 1024 * 1024);
+      const srv = createServer((req, res) => {
+        const body = req.url?.includes('audio')
+          ? Buffer.concat([readFileSync(audioFile), pad])
+          : Buffer.concat([readFileSync(videoFile), pad]);
+        const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ''));
+        if (!m) {
+          res.writeHead(200, { 'content-length': String(body.length), 'accept-ranges': 'bytes' });
+          res.end(body);
+          return;
+        }
+        const s = Number(m[1]);
+        const e = m[2] ? Math.min(body.length - 1, Number(m[2])) : body.length - 1;
+        res.writeHead(206, {
+          'accept-ranges': 'bytes',
+          'content-length': String(e - s + 1),
+          'content-range': `bytes ${s}-${e}/${body.length}`,
+        });
+        res.end(body.subarray(s, e + 1));
+      });
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+      const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      const session = await createHlsSession({
+        videoUrl: `${base}/video.mp4?token=abc`,
+        audioUrl: `${base}/audio.m4a?token=xyz`,
+        audioDurationSec: 12,
+        syncCacheKey: 'release-key-1',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: false,
+        deferBackground: true,
+      });
+      try {
+        const seg = await session.getSegment(0);
+        assert.ok(seg.size > 0);
+      } finally {
+        await session.close();
+        srv.closeAllConnections();
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

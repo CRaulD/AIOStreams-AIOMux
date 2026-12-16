@@ -88,6 +88,8 @@ export interface HlsSessionOptions {
   audioDurationSec?: number;
   /** Explicit A/V offset (`audioTime = videoTime + audioOffsetSec`), bypassing auto-sync. */
   audioOffsetSec?: number;
+  /** Stable release key (independent of expiring URL tokens) to reuse confirmed sync offsets across restarts. */
+  syncCacheKey?: string;
 }
 
 export interface HlsSegment {
@@ -171,6 +173,7 @@ interface SessionContext {
   hlsVideoProxy?: HlsVideoProxy;
   audioDurationSec?: number;
   explicitAudioOffsetSec?: number;
+  syncCacheKey?: string;
   audioOffsetSec: number;
   prefetch: boolean;
   prefetchAhead: number;
@@ -268,6 +271,77 @@ function canonicalHeaders(headers: Record<string, string>): [string, string][] {
     if (name) byName.set(name, String(value).trim());
   }
   return [...byName.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+interface SyncOffsetCacheEntry {
+  offsetSec: number;
+  incompatibleCut?: boolean;
+  updatedAt: number;
+}
+
+const SYNC_OFFSET_CACHE_MAX = 500;
+const SYNC_OFFSET_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+async function readSyncOffsetMap(
+  cacheRoot: string
+): Promise<Map<string, SyncOffsetCacheEntry>> {
+  const file = path.join(cacheRoot, 'sync-offsets.json');
+  try {
+    const raw = JSON.parse(await readFile(file, 'utf8')) as unknown;
+    if (!Array.isArray(raw)) return new Map();
+    const now = Date.now();
+    const map = new Map<string, SyncOffsetCacheEntry>();
+    for (const row of raw.slice(-SYNC_OFFSET_CACHE_MAX)) {
+      if (
+        Array.isArray(row) &&
+        typeof row[0] === 'string' &&
+        row[1] &&
+        typeof row[1] === 'object' &&
+        typeof (row[1] as SyncOffsetCacheEntry).offsetSec === 'number' &&
+        Number.isFinite((row[1] as SyncOffsetCacheEntry).offsetSec) &&
+        typeof (row[1] as SyncOffsetCacheEntry).updatedAt === 'number' &&
+        now - (row[1] as SyncOffsetCacheEntry).updatedAt <= SYNC_OFFSET_CACHE_TTL_MS
+      ) {
+        map.set(row[0], row[1] as SyncOffsetCacheEntry);
+      }
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+async function readSyncOffsetCache(
+  cacheRoot: string,
+  key: string | undefined
+): Promise<SyncOffsetCacheEntry | undefined> {
+  if (!key) return undefined;
+  const map = await readSyncOffsetMap(cacheRoot);
+  return map.get(key);
+}
+
+async function writeSyncOffsetCache(
+  cacheRoot: string,
+  key: string | undefined,
+  entry: SyncOffsetCacheEntry
+): Promise<void> {
+  if (!key) return;
+  const map = await readSyncOffsetMap(cacheRoot);
+  map.delete(key);
+  map.set(key, entry);
+  while (map.size > SYNC_OFFSET_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  const file = path.join(cacheRoot, 'sync-offsets.json');
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify([...map]), { mode: 0o600 });
+    await rename(tmp, file);
+  } catch {
+    await rm(tmp, { force: true }).catch(() => undefined);
+  }
 }
 
 function cacheKey(
@@ -1737,12 +1811,29 @@ async function prepareContent(
         root.bytes += bytes - previous;
       });
     }
-    // Resolve A/V timeline offset: explicit > cached in index.json > frame-based auto-sync
+    // Resolve A/V timeline offset: explicit > cached in index.json > release sync-offsets.json > frame-based auto-sync
     // (only when video and audio durations differ by > 1s, so matching pairs add 0 ms).
+    const cachedReleaseSync =
+      ctx.explicitAudioOffsetSec === undefined &&
+      typeof meta.audioOffsetSec !== 'number'
+        ? await withLock(root, () =>
+            readSyncOffsetCache(root.dir, ctx.syncCacheKey)
+          )
+        : undefined;
+
     if (ctx.explicitAudioOffsetSec !== undefined) {
       ctx.audioOffsetSec = ctx.explicitAudioOffsetSec;
     } else if (typeof meta.audioOffsetSec === 'number' && Number.isFinite(meta.audioOffsetSec)) {
       ctx.audioOffsetSec = meta.audioOffsetSec;
+    } else if (cachedReleaseSync) {
+      ctx.audioOffsetSec = cachedReleaseSync.offsetSec;
+      logger.info(
+        {
+          offsetSec: cachedReleaseSync.offsetSec,
+          incompatibleCut: cachedReleaseSync.incompatibleCut,
+        },
+        'HLS auto-sync reused from release cache'
+      );
     } else if (
       ctx.audioDurationSec !== undefined &&
       Math.abs(meta.duration - ctx.audioDurationSec) > 1.0 &&
@@ -1796,6 +1887,11 @@ async function prepareContent(
             root.bytes = Math.max(0, root.bytes - previous);
           }
           await writeMetadata(dir, fresh);
+          await writeSyncOffsetCache(root.dir, ctx.syncCacheKey, {
+            offsetSec,
+            incompatibleCut: detected.incompatibleCut,
+            updatedAt: Date.now(),
+          });
           meta = fresh;
         });
       }
@@ -1879,6 +1975,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     videoHeaders,
     audioHeaders,
     audioDurationSec: options.audioDurationSec,
+    syncCacheKey: options.syncCacheKey,
     explicitAudioOffsetSec:
       options.audioOffsetSec !== undefined && Number.isFinite(options.audioOffsetSec)
         ? options.audioOffsetSec
