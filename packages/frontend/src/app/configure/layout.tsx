@@ -229,14 +229,22 @@ function Brand() {
     : saved?.label || saved?.alias || `${uuid.slice(0, 8)}…`;
   return (
     <div className="flex items-center gap-3 px-3">
-      <img
-        src={userData.addonLogo || '/logo.png'}
-        alt=""
-        className="h-8 w-8 shrink-0 object-contain"
-      />
+      <div className="relative h-8 w-8 shrink-0">
+        <img
+          src={userData.addonLogo || '/logo.png'}
+          alt=""
+          className="h-8 w-8 object-contain"
+        />
+        <span
+          aria-hidden="true"
+          className="absolute -bottom-1 -right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[--brand] text-[10px] font-bold leading-none text-white ring-2 ring-gray-950"
+        >
+          +
+        </span>
+      </div>
       <div className="min-w-0">
         <p className="truncate text-sm font-semibold text-white">
-          {userData.addonName || status?.settings?.addonName || 'AIOStreams'}
+          {userData.addonName || status?.settings?.addonName || 'AIOStreams+'}
         </p>
         <p className="truncate text-xs text-[--muted]">{which}</p>
       </div>
