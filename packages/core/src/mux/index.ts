@@ -101,6 +101,7 @@ type MuxDiagnosticStatus =
   | 'no_matching_language'
   | 'no_audio_track'
   | 'duration_mismatch'
+  | 'fps_mismatch'
   | 'confirmed'
   | 'assumed_unlabelled';
 
@@ -632,6 +633,36 @@ function exceedsAudioDurationLimit(
     : MAX_AUDIO_DURATION_DIFF_S;
   const diff = Math.abs(audioSec - videoSec);
   return diff > limit ? diff : null;
+}
+
+function isPalCadence(fps: number): boolean {
+  let base = fps;
+  while (base > 32) base /= 2;
+  return base >= 24.85 && base <= 25.15;
+}
+
+/**
+ * Detects PAL (25/50 fps) vs Film/NTSC (23.976/24/29.97/30 fps) speed mismatch.
+ * A `-r 25` frame-duplicated re-encode keeps the exact same wall-clock duration
+ * (<= 2s diff) and does not drift; true PAL speedup shifts duration by ~4.2%
+ * and causes progressive A/V desync that no constant offset can fix.
+ */
+export function hasIncompatibleFrameRate(
+  videoFps: number | undefined,
+  audioSourceFps: number | undefined,
+  videoDurationSec?: number,
+  audioDurationSec?: number
+): boolean {
+  if (videoFps === undefined || audioSourceFps === undefined) return false;
+  if (isPalCadence(videoFps) === isPalCadence(audioSourceFps)) return false;
+  if (
+    videoDurationSec !== undefined &&
+    audioDurationSec !== undefined &&
+    Math.abs(videoDurationSec - audioDurationSec) <= DURATION_MATCH_TOLERANCE_S
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function audioChannelsRank(stream: ParsedStream): number {
@@ -1572,6 +1603,8 @@ interface AudioTrackProbe {
   assumed: boolean;
   /** Probed container duration in seconds, when ffprobe reported it. */
   duration?: number;
+  /** Frame rate of the donor's own video track, when present (for PAL speedup rejection). */
+  sourceFps?: number;
   resolvedUrl?: string;
 }
 
@@ -1725,6 +1758,17 @@ function pickVideoTrack(info: MediaInfoRecord): ProbedVideoTrack | undefined {
   return best;
 }
 
+function extractSourceVideoFps(
+  info: MediaInfoRecord | null | undefined
+): number | undefined {
+  const track = info ? pickVideoTrack(info) : undefined;
+  const sane = (v: number | undefined) =>
+    v !== undefined && Number.isFinite(v) && v >= 10 && v <= 125
+      ? v
+      : undefined;
+  return sane(track?.fps) ?? sane(track?.avgFps);
+}
+
 function selectAudioTrack(
   info: MediaInfoRecord | null | undefined,
   preferred: string[],
@@ -1756,6 +1800,7 @@ function selectAudioTrack(
     target = audios[0];
     language = preferred[0];
   }
+  const sourceFps = extractSourceVideoFps(info);
   return {
     audios,
     target,
@@ -1768,6 +1813,7 @@ function selectAudioTrack(
       ...(typeof info?.duration === 'number' && Number.isFinite(info.duration)
         ? { duration: info.duration }
         : {}),
+      ...(sourceFps !== undefined ? { sourceFps } : {}),
     },
   };
 }
@@ -2401,6 +2447,7 @@ async function selectMuxPairWithProbe(
   // Reuse the PT-BR track already present in the winning video without opening
   // any external audio donor (probeMediaInfoCache was filled by the video probe).
   const videoInfo = video.url ? probeMediaInfoCache.get(video.url) : undefined;
+  let videoFps = extractSourceVideoFps(videoInfo);
   if (
     videoInfo &&
     isPlausibleAudioCandidate(video, preferred, options.trustedAudioAddons ?? [])
@@ -2493,13 +2540,23 @@ async function selectMuxPairWithProbe(
         prewarmed.index !== null &&
         prewarmed.language !== null;
       const knownDur = prewarmed?.duration ?? streamDurationSeconds(stream);
+      const fpsIncompatible = hasIncompatibleFrameRate(
+        videoFps,
+        prewarmed?.sourceFps,
+        videoDurationSec,
+        knownDur
+      );
       return {
         stream,
+        fpsIncompatible,
         closeness: durationCloseness(knownDur, videoDurationSec),
         score: audioScore(stream, prewarmHit ? Math.max(priority, 2) + 1 : priority, options.filters),
       };
     })
     .sort((a, b) => {
+      if (a.fpsIncompatible !== b.fpsIncompatible) {
+        return Number(a.fpsIncompatible) - Number(b.fpsIncompatible);
+      }
       // Only demote candidates already known to mismatch video duration (>2s);
       // do not skip higher-ranked unprobed candidates (tier 1) before probing them.
       const mismatchA = a.closeness.tier === 2 ? 1 : 0;
@@ -2627,14 +2684,22 @@ async function selectMuxPairWithProbe(
         recordAudioCircuitOnce(audio, value.hasAudio ? null : 'no_audio_track');
         if (value.hasAudio && (value.index !== null || value.assumed)) {
           const audioDur = value.duration ?? streamDurationSeconds(audio);
-          const limitDiff = exceedsAudioDurationLimit(audioDur, videoDurationSec, Boolean(value.assumed));
-          if (limitDiff === null) {
-            confirmed.push(audio);
-            confirmedAudios.push({ audio, probe: value });
-            maybeResolveOnQualityGrace();
-          } else if (Math.abs((audioDur ?? 0) - (videoDurationSec ?? 0)) <= MAX_FALLBACK_AUDIO_DURATION_DIFF_S) {
-            // Keep as consensus candidate (<=300s) for fallback.
-            consensusCandidates.push({ audio, probe: value, diff: limitDiff });
+          const fpsBad = hasIncompatibleFrameRate(
+            videoFps,
+            value.sourceFps,
+            videoDurationSec,
+            audioDur
+          );
+          if (!fpsBad) {
+            const limitDiff = exceedsAudioDurationLimit(audioDur, videoDurationSec, Boolean(value.assumed));
+            if (limitDiff === null) {
+              confirmed.push(audio);
+              confirmedAudios.push({ audio, probe: value });
+              maybeResolveOnQualityGrace();
+            } else if (Math.abs((audioDur ?? 0) - (videoDurationSec ?? 0)) <= MAX_FALLBACK_AUDIO_DURATION_DIFF_S) {
+              // Keep as consensus candidate (<=300s) for fallback.
+              consensusCandidates.push({ audio, probe: value, diff: limitDiff });
+            }
           }
         }
       },
@@ -2787,6 +2852,9 @@ async function selectMuxPairWithProbe(
       selectedVideo = alternate.stream;
       selectedVideoUrl = resolved;
       videoDurationSec = alternate.durationSec;
+      videoFps = alternate.stream.url
+        ? extractSourceVideoFps(probeMediaInfoCache.get(alternate.stream.url))
+        : undefined;
       diag.video(alternate.stream);
       swapped = true;
       break;
@@ -2831,6 +2899,32 @@ async function selectMuxPairWithProbe(
       return { accepted: false };
     }
     const audioDurationSec = audioTrack.duration ?? streamDurationSeconds(audio);
+    if (
+      hasIncompatibleFrameRate(
+        videoFps,
+        audioTrack.sourceFps,
+        videoDurationSec,
+        audioDurationSec
+      )
+    ) {
+      recordAudioCircuitOnce(audio, null);
+      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'fps_mismatch' });
+      diag.audio(audio, audioTrack, 'fps_mismatch');
+      logger.warn(
+        {
+          filename: audio.filename,
+          url: makeUrlLogSafe(audio.url!),
+          videoFps: videoFps !== undefined ? Math.round(videoFps * 1000) / 1000 : undefined,
+          audioSourceFps:
+            audioTrack.sourceFps !== undefined
+              ? Math.round(audioTrack.sourceFps * 1000) / 1000
+              : undefined,
+          reason: 'fps_mismatch',
+        },
+        'selectMuxPairAsync: audio candidate rejected due to PAL/NTSC framerate mismatch'
+      );
+      return { accepted: false };
+    }
     const durationDiff = exceedsAudioDurationLimit(audioDurationSec, videoDurationSec, Boolean(audioTrack.assumed));
     if (durationDiff !== null) {
       // Allow <=300s only via consensus path handled below.
@@ -2855,7 +2949,15 @@ async function selectMuxPairWithProbe(
     for (const [audio, result] of results.entries()) {
       if (audio === winner) continue;
       const probe = result.status === 'fulfilled' ? result.value : undefined;
-      const statusOverride = probe && probe.hasAudio && probe.index !== null && probe.language !== null && exceedsAudioDurationLimit(probe.duration ?? streamDurationSeconds(audio), videoDurationSec, Boolean(probe.assumed)) !== null ? 'duration_mismatch' : undefined;
+      const probeDur = probe ? probe.duration ?? streamDurationSeconds(audio) : undefined;
+      const statusOverride =
+        probe && probe.hasAudio && probe.index !== null && probe.language !== null
+          ? hasIncompatibleFrameRate(videoFps, probe.sourceFps, videoDurationSec, probeDur)
+            ? 'fps_mismatch'
+            : exceedsAudioDurationLimit(probeDur, videoDurationSec, Boolean(probe.assumed)) !== null
+              ? 'duration_mismatch'
+              : undefined
+          : undefined;
       diag.audio(audio, probe, statusOverride);
       if (result.status === 'rejected') {
         const reason = result.reason instanceof AudioTrackProbeError ? result.reason.reason : 'probe_failed';

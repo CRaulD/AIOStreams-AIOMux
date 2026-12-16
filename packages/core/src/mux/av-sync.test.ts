@@ -73,6 +73,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
   let baseUrl: string;
   let hlsDir: string;
   let videoLongMp4: Buffer;
+  let videoMidCutMp4: Buffer;
   let audioDonorMp4: Buffer;
   let audioRecapMp4: Buffer;
   let audioOnlyMp4: Buffer;
@@ -86,6 +87,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     hlsDir = join(rootDir, 'hls');
     mkdirSync(hlsDir, { recursive: true });
     videoLongMp4 = Buffer.alloc(0);
+    videoMidCutMp4 = Buffer.alloc(0);
     audioDonorMp4 = Buffer.alloc(0);
     audioRecapMp4 = Buffer.alloc(0);
     audioOnlyMp4 = Buffer.alloc(0);
@@ -164,6 +166,27 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       );
       videoLongMp4 = padForMinFile(readFileSync(longMp4Path));
 
+      // Incompatible mid-stream cut (24.2s): 3s intro + donor[0..10s] + 1.2s inserted mid-scene + donor[10..20s].
+      // Early checkpoint (~4.4s) sees offset=-3.0s; late checkpoint (~15s) sees offset=-4.2s.
+      const midCutPath = join(rootDir, 'midcut.mp4');
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'color=c=navy:size=320x180:rate=24:duration=3',
+          '-t', '10', '-i', donorPath,
+          '-f', 'lavfi', '-i', 'color=c=crimson:size=320x180:rate=24:duration=1.2',
+          '-ss', '10', '-t', '10', '-i', donorPath,
+          '-filter_complex', '[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]',
+          '-map', '[v]',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '24', '-keyint_min', '24', '-sc_threshold', '0',
+          '-movflags', '+faststart',
+          midCutPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      videoMidCutMp4 = padForMinFile(readFileSync(midCutPath));
+
       // Also package the exact same 24s video as a 4s-segment VOD HLS stream.
       execFileSync(
         'ffmpeg',
@@ -197,6 +220,10 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       }
       if (pathname === '/video-long.mp4' && HAVE_FFMPEG) {
         serveRangedFile(req, res, videoLongMp4, 'video/mp4');
+        return;
+      }
+      if (pathname === '/video-midcut.mp4' && HAVE_FFMPEG) {
+        serveRangedFile(req, res, videoMidCutMp4, 'video/mp4');
         return;
       }
       if (pathname === '/donor.mp4' && HAVE_FFMPEG) {
@@ -383,5 +410,21 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       timeoutMs: 4_000,
     });
     assert.equal(result, null);
+  });
+
+  it('detects a mid-stream cut between early and late checkpoints and skips applying a constant offset', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const result = await detectAvOffsetSec({
+      video: { type: 'url', url: `${baseUrl}/video-midcut.mp4`, durationSec: 24.2 },
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      timeoutMs: 8_000,
+    });
+    assert.ok(result);
+    assert.equal(result.incompatibleCut, true);
+    assert.equal(result.offsetSec, 0);
   });
 });

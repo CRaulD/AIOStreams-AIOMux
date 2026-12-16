@@ -46,6 +46,8 @@ export interface AvOffsetResult {
   offsetSec: number;
   confidence: number;
   elapsedMs: number;
+  /** True when early and late checkpoints disagree (mid-stream cut or progressive drift). */
+  incompatibleCut?: boolean;
 }
 
 function runFfmpegRaw(
@@ -426,6 +428,100 @@ export async function detectAvOffsetSec(
     }
 
     if (finalScore < MIN_FINE_NCC) continue;
+
+    // Dual-point verification (~75% of timeline): confirm the offset stays constant
+    // near the end so mid-movie cuts (Extended vs Theatrical) or progressive drift
+    // do not apply a misleading constant shift to the whole file.
+    const minDur = Math.min(videoDur, audioDur);
+    const maxSafeVideoTime =
+      Math.min(videoDur, audioDur - finalOffset) - PAIR_GAP_SEC - 2.5;
+    const rawLateTarget = pickProbeTime(videoDur, audioDur, 0.75);
+    const lateTargetSec = Math.min(rawLateTarget, maxSafeVideoTime);
+    if (
+      minDur >= 18 &&
+      lateTargetSec - refResult.refTimeSec >= Math.min(8, minDur * 0.25) &&
+      Date.now() < deadline - 800 &&
+      !options.signal?.aborted
+    ) {
+      const lateRefEstimate =
+        options.video.type === 'hls'
+          ? findSegmentAt(options.video.segments, lateTargetSec).start
+          : lateTargetSec;
+      const latePad = 1.6;
+      const lateCenter = lateRefEstimate + finalOffset;
+      const lateStart = Math.max(0, lateCenter - latePad);
+      const lateDur = Math.min(
+        audioDur - lateStart,
+        lateCenter + latePad + PAIR_GAP_SEC + 0.5 - lateStart
+      );
+      if (
+        lateRefEstimate - refResult.refTimeSec >= Math.min(6, minDur * 0.2) &&
+        lateCenter >= 0 &&
+        lateDur >= PAIR_GAP_SEC + 1
+      ) {
+        try {
+          const [lateRef, lateCands] = await Promise.all([
+            extractVideoRefFrames(
+              options.video,
+              lateTargetSec,
+              remainingMs(),
+              options.signal
+            ),
+            extractAudioCandidateFrames(
+              options.audioUrl,
+              lateStart,
+              lateDur,
+              FINE_FPS,
+              remainingMs(),
+              options.signal
+            ),
+          ]);
+          const richLateScene =
+            lateRef !== null &&
+            lateRef.frames.every((f) => f.std >= 14) &&
+            lateCands.some((f) => f.std >= 14);
+          if (richLateScene && lateRef) {
+            const lateMatch = bestMatchIndex(
+              lateRef.frames,
+              lateCands,
+              Math.round(PAIR_GAP_SEC * FINE_FPS)
+            );
+            const lateOffset =
+              lateMatch.index >= 0
+                ? lateStart + lateMatch.index / FINE_FPS - lateRef.refTimeSec
+                : NaN;
+            const drifted =
+              lateMatch.index >= 0 &&
+              lateMatch.score >= MIN_COARSE_NCC &&
+              Math.abs(lateOffset - finalOffset) > 0.5;
+            const cutBroken = lateMatch.score < 0.58;
+            if (drifted || cutBroken) {
+              const elapsedMs = Date.now() - started;
+              logger.warn(
+                {
+                  earlyOffsetSec: Math.round(finalOffset * 1000) / 1000,
+                  lateOffsetSec: Number.isFinite(lateOffset)
+                    ? Math.round(lateOffset * 1000) / 1000
+                    : null,
+                  earlyConfidence: Math.round(finalScore * 1000) / 1000,
+                  lateConfidence: Math.round(lateMatch.score * 1000) / 1000,
+                  elapsedMs,
+                },
+                'A/V auto-sync detected mid-stream cut or progressive drift; skipping constant offset'
+              );
+              return {
+                offsetSec: 0,
+                confidence: finalScore,
+                elapsedMs,
+                incompatibleCut: true,
+              };
+            }
+          }
+        } catch {
+          // Fail-open: keep the confirmed early offset if the late check times out.
+        }
+      }
+    }
 
     const rounded = Math.round(finalOffset * 1000) / 1000;
     const applied = Math.abs(rounded) < MIN_APPLY_OFFSET_SEC ? 0 : rounded;

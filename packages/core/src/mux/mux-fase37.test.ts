@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import {
   deferSlowVideoOrigin,
+  hasIncompatibleFrameRate,
   muxProbe,
   resetMuxProbeState,
   selectMuxPairAsync,
@@ -1202,5 +1203,52 @@ describe('first confirmed video in a batch (Fase 44)', () => {
     // Slot 3 of Batch 1 picked healthyAlt instead of stalled[2].
     assert.equal(opened.includes(stalled[2].url!), false);
     assert.equal(opened.includes(healthyAlt.url!), true);
+  });
+
+  it('rejects PAL 25fps speedup audio against 23.976fps video while allowing frame-duplicated same-duration re-encodes', async (t) => {
+    assert.equal(hasIncompatibleFrameRate(23.976, 25, 1800, 1726), true);
+    assert.equal(hasIncompatibleFrameRate(23.976, 50, 1800, 1726), true);
+    assert.equal(hasIncompatibleFrameRate(23.976, 23.976, 1800, 1795), false);
+    assert.equal(hasIncompatibleFrameRate(23.976, 29.97, 1800, 1795), false);
+    // Same wall-clock duration (<=2s) means -r 25 frame duplication, not PAL speedup.
+    assert.equal(hasIncompatibleFrameRate(23.976, 25, 1800, 1800.5), false);
+
+    const video = { ...stream('https://fps-test.example/4k.mkv', '2160p'), duration: 1800_000 } as ParsedStream;
+    const palAudio = stream('https://fps-pal.example/pt-pal.mp4', '1080p', true);
+    const ntscAudio = stream('https://fps-ntsc.example/pt-ntsc.mp4', '1080p', true);
+
+    mockProbes(t, (url) => {
+      if (url.includes('/4k.mkv')) {
+        return {
+          duration: 1800,
+          chapters: false,
+          tracks: [{ type: 'video', index: 0, width: 3840, height: 2160, fps: 23.976 }],
+        };
+      }
+      if (url.includes('/pt-pal.mp4')) {
+        // 74s diff is under the 90s duration cap, so only the PAL/NTSC fps gate catches it.
+        return {
+          duration: 1726,
+          chapters: false,
+          tracks: [
+            { type: 'video', index: 0, width: 1920, height: 1080, fps: 25 },
+            { type: 'audio', index: 1, language: 'por', codec: 'aac', channels: 2 },
+          ],
+        };
+      }
+      return {
+        duration: 1796,
+        chapters: false,
+        tracks: [
+          { type: 'video', index: 0, width: 1920, height: 1080, fps: 23.976 },
+          { type: 'audio', index: 1, language: 'por', codec: 'aac', channels: 2 },
+        ],
+      };
+    });
+
+    const pair = await selectMuxPairAsync([video, palAudio, ntscAudio]);
+    assert.ok(pair);
+    assert.equal(pair.video, video);
+    assert.equal(pair.audio, ntscAudio);
   });
 });
