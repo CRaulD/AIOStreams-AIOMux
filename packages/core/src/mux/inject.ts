@@ -173,6 +173,9 @@ export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 20_000;
 export const STREAM_MERGE_LIST_MIN_WAIT_MS = 6_000;
 export const STREAM_MERGE_LIST_MAX_WAIT_MS = 12_000;
 const SELECTION_REUSE_TTL_MS = 45_000;
+const SELECTION_RETRY_DELAY_MS = 1_000;
+/** Only retry a null selection that failed fast; a long failure is a real miss. */
+const SELECTION_RETRY_MAX_FIRST_MS = 30_000;
 const SELECTION_REUSE_MAX_ENTRIES = 64;
 
 interface SelectionReuseEntry {
@@ -502,12 +505,25 @@ export async function injectStreamMergeStreams(
             ? await refreshStreams()
             : streams;
         const refreshedCandidates = refreshed.filter(isDonor);
-        const pair = await selectMuxPairAsync(refreshedCandidates, {
-          ...selectionOptions,
-          timeoutMs:
-            options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
-          parallelAudioPrewarm: true,
-        });
+        const selectOnce = () =>
+          selectMuxPairAsync(refreshedCandidates, {
+            ...selectionOptions,
+            timeoutMs:
+              options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
+            parallelAudioPrewarm: true,
+          });
+        const startedAt = Date.now();
+        let pair = await selectOnce();
+        // Cold origins often time out all at once and answer a moment later; one
+        // background retry turns that into a ready card instead of a dead end.
+        if (
+          !pair &&
+          options.selectionTimeoutMs === undefined &&
+          Date.now() - startedAt < SELECTION_RETRY_MAX_FIRST_MS
+        ) {
+          await new Promise((r) => setTimeout(r, SELECTION_RETRY_DELAY_MS));
+          pair = await selectOnce();
+        }
         entry.selectedPair = pair;
         if (!pair && reuseKey && selectionReuseCache.get(reuseKey) === entry) {
           selectionReuseCache.delete(reuseKey);
