@@ -505,24 +505,28 @@ export async function injectStreamMergeStreams(
             ? await refreshStreams()
             : streams;
         const refreshedCandidates = refreshed.filter(isDonor);
-        const selectOnce = () =>
-          selectMuxPairAsync(refreshedCandidates, {
+        const selectFrom = (candidates: ParsedStream[]) =>
+          selectMuxPairAsync(candidates, {
             ...selectionOptions,
             timeoutMs:
               options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
             parallelAudioPrewarm: true,
           });
         const startedAt = Date.now();
-        let pair = await selectOnce();
+        let pair = await selectFrom(refreshedCandidates);
         // Cold origins often time out all at once and answer a moment later; one
-        // background retry turns that into a ready card instead of a dead end.
+        // background retry (refreshing addons when available) turns that into a
+        // ready card instead of re-probing the exact same stalled list.
         if (
           !pair &&
           options.selectionTimeoutMs === undefined &&
           Date.now() - startedAt < SELECTION_RETRY_MAX_FIRST_MS
         ) {
           await new Promise((r) => setTimeout(r, SELECTION_RETRY_DELAY_MS));
-          pair = await selectOnce();
+          const retryCandidates = refreshStreams
+            ? (await refreshStreams().catch(() => refreshed)).filter(isDonor)
+            : refreshedCandidates;
+          pair = await selectFrom(retryCandidates);
         }
         entry.selectedPair = pair;
         if (!pair && reuseKey && selectionReuseCache.get(reuseKey) === entry) {
