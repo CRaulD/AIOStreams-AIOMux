@@ -325,6 +325,11 @@ export async function detectAvOffsetSec(
   const timeoutMs = options.timeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
   const deadline = started + timeoutMs;
   const remainingMs = () => Math.max(250, deadline - Date.now());
+  const failures: string[] = [];
+  const fail = (reason: string) => {
+    failures.push(`${reason}@${Date.now() - started}ms`);
+    return null;
+  };
 
   const videoDur = options.video.durationSec;
   const audioDur = options.audioDurationSec;
@@ -341,7 +346,10 @@ export async function detectAvOffsetSec(
 
   // Try up to two probe positions in case the first lands on a dark/blank scene.
   for (const fraction of [0.22, 0.42]) {
-    if (Date.now() >= deadline - 500 || options.signal?.aborted) return null;
+    if (Date.now() >= deadline - 500 || options.signal?.aborted) {
+      fail('deadline');
+      break;
+    }
     const targetSec = pickProbeTime(videoDur, audioDur, fraction);
     // For HLS, align search window around the exact segment start time.
     const refTimeEstimate =
@@ -369,12 +377,16 @@ export async function detectAvOffsetSec(
       ]);
       refResult = ref;
       windowFrames = candLists;
-    } catch {
+    } catch (error) {
       // Audio-only donor or transient read error; abort cleanly without delaying playback.
-      return null;
+      fail(`extract_error:${error instanceof Error ? error.message.slice(0, 80) : 'unknown'}`);
+      break;
     }
 
-    if (!refResult) continue;
+    if (!refResult) {
+      fail('no_ref_frames');
+      continue;
+    }
 
     let bestCoarseAudioTime = 0;
     let bestCoarseScore = -1;
@@ -391,7 +403,10 @@ export async function detectAvOffsetSec(
         bestCoarseAudioTime = windows[w].startSec + m.index / COARSE_FPS;
       }
     }
-    if (bestCoarseScore < MIN_COARSE_NCC) continue;
+    if (bestCoarseScore < MIN_COARSE_NCC) {
+      fail(`weak_coarse:${Math.round(bestCoarseScore * 1000) / 1000}`);
+      continue;
+    }
 
     const coarseAudioTime = bestCoarseAudioTime;
     const coarseOffset = coarseAudioTime - refResult.refTimeSec;
@@ -427,7 +442,10 @@ export async function detectAvOffsetSec(
       }
     }
 
-    if (finalScore < MIN_FINE_NCC) continue;
+    if (finalScore < MIN_FINE_NCC) {
+      fail(`weak_fine:${Math.round(finalScore * 1000) / 1000}`);
+      continue;
+    }
 
     // Dual-point verification (~75% of timeline): confirm the offset stays constant
     // near the end so mid-movie cuts (Extended vs Theatrical) or progressive drift
@@ -540,5 +558,6 @@ export async function detectAvOffsetSec(
     return { offsetSec: applied, confidence: finalScore, elapsedMs };
   }
 
+  logger.warn({ failures, timeoutMs }, 'A/V auto-sync could not confirm an offset');
   return null;
 }

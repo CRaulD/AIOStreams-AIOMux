@@ -49,6 +49,8 @@ const TARGET_SECONDS = 5;
 const DEFAULT_READ_TIMEOUT_MS = 30_000;
 const DEFAULT_JOB_TIMEOUT_MS = 180_000;
 const FIRST_SEGMENT_TIMEOUT_MS = 25_000;
+// Dexter 4K+1080p matched in 8.0s on a good run and timed out on the next; 8s left no margin.
+const AUTO_SYNC_TIMEOUT_MS = 14_000;
 const DEFAULT_BACKGROUND_SECONDS = 120;
 const BACKGROUND_POLL_MS = 100;
 const KEY_DIR = /^[0-9a-f]{64}$/;
@@ -1762,10 +1764,21 @@ async function prepareContent(
               },
         audioUrl: ctx.audioUrl,
         audioDurationSec: ctx.audioDurationSec,
-        timeoutMs: Math.min(ctx.readTimeoutMs, 8_000),
+        timeoutMs: Math.min(ctx.readTimeoutMs, AUTO_SYNC_TIMEOUT_MS),
         signal: ctx.lifetime.signal,
       }).catch(() => null);
       const offsetSec = detected?.offsetSec ?? 0;
+      logger.info(
+        {
+          videoDurationSec: Math.round(meta.duration * 100) / 100,
+          audioDurationSec: Math.round(ctx.audioDurationSec * 100) / 100,
+          detected: detected !== null,
+          offsetSec,
+          confidence: detected?.confidence,
+          incompatibleCut: detected?.incompatibleCut,
+        },
+        'HLS auto-sync result'
+      );
       ctx.audioOffsetSec = offsetSec;
       // Only persist audioOffsetSec when detection actually succeeded so a transient
       // timeout never permanently pins offset=0 in index.json for future opens.
@@ -1787,6 +1800,16 @@ async function prepareContent(
         });
       }
     } else {
+      logger.info(
+        {
+          videoDurationSec: Math.round(meta.duration * 100) / 100,
+          audioDurationSec:
+            ctx.audioDurationSec !== undefined
+              ? Math.round(ctx.audioDurationSec * 100) / 100
+              : undefined,
+        },
+        'HLS auto-sync skipped (duration gap outside 1-90s)'
+      );
       ctx.audioOffsetSec = 0;
     }
 
