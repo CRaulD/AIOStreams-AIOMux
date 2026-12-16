@@ -53,7 +53,7 @@ export const PAGES: Record<PageId, { title: string; description: string }> = {
       'Proxying, preloading, what happens when you press play and what plays next.',
   },
   'stream-merge': {
-    title: 'Stream Merge',
+    title: 'AIOMux',
     description:
       'Combining video from one stream with audio from another into a single playable stream.',
   },

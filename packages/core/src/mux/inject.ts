@@ -9,6 +9,7 @@ import {
   type MuxPair,
   type StreamMergePoolOptions,
 } from './index.js';
+import { isHlsPlaybackActive, waitForHlsIdle } from './hls-session.js';
 
 const logger = createLogger('mux');
 
@@ -86,7 +87,7 @@ const STREAM_MERGE_ADDON: Addon = {
   preset: { id: 'streammerge', type: 'streammerge', options: {} },
   manifestUrl: 'https://aiostreams.example/stream-merge/manifest.json',
   enabled: true,
-  name: 'Stream Merge',
+  name: 'AIOMux',
   timeout: 60,
   formatPassthrough: true,
 };
@@ -112,7 +113,7 @@ export function buildClientMergeStream(
     type: 'http',
     indexer: 'streammerge',
     url: video.url!,
-    filename: video.filename ?? `Stream Merge ${label}`,
+    filename: video.filename ?? `AIOMux ${label}`,
     parsedFile: {
       audioChannels: [],
       visualTags: [],
@@ -125,7 +126,7 @@ export function buildClientMergeStream(
     addon: pinToTop
       ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
       : STREAM_MERGE_ADDON,
-    originalName: 'Stream Merge (client)',
+    originalName: 'AIOMux (client)',
     originalDescription: `Video [${describeOrigin(video)}] + Audio ${label} [${describeOrigin(audio)}]. The player must support behaviorHints.audioUrl.`,
     otherBehaviorHints: {
       ...video.otherBehaviorHints,
@@ -318,7 +319,7 @@ function buildServerOrHlsMergeStream(
       mode === 'hls'
         ? `${baseUrl}/mux/${sessionId}/index.m3u8`
         : `${baseUrl}/mux/${sessionId}`,
-    filename: video.filename ?? `Stream Merge ${label}`,
+    filename: video.filename ?? `AIOMux ${label}`,
     parsedFile: {
       audioChannels: [],
       visualTags: [],
@@ -331,10 +332,10 @@ function buildServerOrHlsMergeStream(
     addon: pinToTop
       ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
       : STREAM_MERGE_ADDON,
-    originalName: 'Stream Merge',
+    originalName: 'AIOMux',
     originalDescription: confirmedAudio
-      ? `Stream Merge ready: Video [${describeOrigin(video)}] + Audio ${label} [${describeOrigin(confirmedAudio)}].`
-      : `Stream Merge pending: Video [${describeOrigin(video)}]. Audio ${label} will be strictly validated when playback starts; no pair is confirmed yet.`,
+      ? `AIOMux ready: Video [${describeOrigin(video)}] + Audio ${label} [${describeOrigin(confirmedAudio)}].`
+      : `AIOMux pending: Video [${describeOrigin(video)}]. Audio ${label} will be strictly validated when playback starts; no pair is confirmed yet.`,
     // The session owns source headers/playback; do not leak donor alternatives.
     service: undefined,
     proxied: undefined,
@@ -363,6 +364,31 @@ function buildServerOrHlsMergeStream(
     duration: video.duration,
     bitrate: video.bitrate,
   };
+}
+
+const warmedHlsSessions = new Set<string>();
+
+function warmConfirmedHlsSession(baseUrl: string, sessionId: string): void {
+  if (
+    process.env.MUX_HLS_PREFETCH !== '1' ||
+    !/^https?:\/\//i.test(baseUrl) ||
+    warmedHlsSessions.has(sessionId)
+  ) {
+    return;
+  }
+  if (warmedHlsSessions.size >= 100) {
+    const oldest = warmedHlsSessions.values().next().value;
+    if (oldest) warmedHlsSessions.delete(oldest);
+  }
+  warmedHlsSessions.add(sessionId);
+  const url = `${baseUrl.replace(/\/+$/, '')}/mux/hls/${encodeURIComponent(sessionId)}/index.m3u8?warm=1`;
+  const fire = () =>
+    fetch(url, { signal: AbortSignal.timeout(20_000) }).catch(() => {});
+  if (isHlsPlaybackActive()) {
+    void waitForHlsIdle(8_000).then(fire);
+  } else {
+    void fire();
+  }
 }
 
 export async function injectStreamMergeStreams(
@@ -510,6 +536,7 @@ export async function injectStreamMergeStreams(
             ...selectionOptions,
             timeoutMs:
               options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
+            waitBudgetMs: options.waitBudgetMs,
             parallelAudioPrewarm: true,
           });
         const startedAt = Date.now();
@@ -523,12 +550,18 @@ export async function injectStreamMergeStreams(
           Date.now() - startedAt < SELECTION_RETRY_MAX_FIRST_MS
         ) {
           await new Promise((r) => setTimeout(r, SELECTION_RETRY_DELAY_MS));
+          if (isHlsPlaybackActive()) {
+            await waitForHlsIdle(8_000);
+          }
           const retryCandidates = refreshStreams
             ? (await refreshStreams().catch(() => refreshed)).filter(isDonor)
             : refreshedCandidates;
           pair = await selectFrom(retryCandidates);
         }
         entry.selectedPair = pair;
+        if (pair && mode === 'hls' && entry.sessionId) {
+          warmConfirmedHlsSession(baseUrl, entry.sessionId);
+        }
         if (!pair && reuseKey && selectionReuseCache.get(reuseKey) === entry) {
           selectionReuseCache.delete(reuseKey);
         }
@@ -610,6 +643,7 @@ export async function injectStreamMergeStreams(
         pinToTop,
         resolvedPair.audio
       );
+      warmConfirmedHlsSession(baseUrl, sessionId);
       return options.onlyMerged ? [confirmed] : [...streams, confirmed];
     }
 

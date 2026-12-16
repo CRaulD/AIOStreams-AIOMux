@@ -3,7 +3,6 @@ import {
   createLogger,
   deferSlowVideoOrigin,
   muxRegistry,
-  spawnFfmpegMux,
   openProbedInput,
   withLoopbackUrl,
   buildHlsPlaylist,
@@ -21,13 +20,8 @@ import {
   type HlsSession,
 } from '@aiostreams/core';
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { createReadStream } from 'node:fs';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { serveRangeStream } from '../utils/range-stream.js';
 
 const router: Router = Router();
 
@@ -69,7 +63,6 @@ async function openMuxInput(
 }
 
 type MuxSession = NonNullable<ReturnType<typeof muxRegistry.get>>;
-type Ffmpeg = ReturnType<typeof spawnFfmpegMux>;
 
 function promoteBackupAudio(
   session: MuxSession,
@@ -212,50 +205,6 @@ async function resolveRouteSession(
     if (res.destroyed) return null;
   }
   return { sessionId, session };
-}
-
-async function withFfmpegMux(
-  session: MuxSession,
-  signal: AbortSignal,
-  consume: (ff: Ffmpeg) => Promise<void>
-): Promise<void> {
-  const video = await openMuxInput(
-    session.videoUrl,
-    signal,
-    session.videoHeaders
-  );
-  await withLoopbackUrl(
-    video.file,
-    async (videoLoop) => {
-      if (!session.audioUrl) {
-        await consume(spawnFfmpegMux(videoLoop, null));
-        return;
-      }
-      if (session.audioTrackIndex === null) {
-        throw new Error('Mux session has no confirmed audio track');
-      }
-      const audio = await openMuxInput(
-        session.audioUrl,
-        signal,
-        session.audioHeaders
-      );
-      await withLoopbackUrl(
-        audio.file,
-        (audioLoop) =>
-          consume(
-            spawnFfmpegMux(
-              videoLoop,
-              audioLoop,
-              undefined,
-              undefined,
-              session.audioTrackIndex
-            )
-          ),
-        audio.sequential
-      );
-    },
-    video.sequential
-  );
 }
 
 const hlsCache = createHlsCacheFromEnv();
@@ -783,170 +732,5 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
     res.removeListener('close', onClientClose);
   }
 });
-
-router.get('/:sessionId', async (req: Request, res: Response) => {
-  const requestStartedAt = Date.now();
-  const routeSession = await resolveRouteSession(req, res);
-  if (!routeSession) return;
-  const { sessionId, session } = routeSession;
-
-  // For file inputs, ffmpeg can't fetch signed addon URLs itself (403), so
-  // this server reads them via httpReader (instance proxy/host rules) and
-  // re-serves the bytes on a loopback URL. HLS uses its playlist directly.
-  const abort = new AbortController();
-  const onClientClose = () => abort.abort();
-  res.on('close', onClientClose);
-
-  const range = req.headers.range;
-  const initialRange = /^\s*bytes\s*=\s*0\s*-/i.test(range ?? '');
-  logger.info(
-    {
-      sessionId,
-      mode: range && !initialRange ? 'spool-range' : 'progressive',
-      range: Boolean(range),
-      initialRange,
-    },
-    'mux playback mode'
-  );
-
-  try {
-    if (range && !initialRange) {
-      // Positive-offset seek/resume still spools the whole file; replace with progressive seek later.
-      const directory = await mkdtemp(join(tmpdir(), 'aiostreams-mux-'));
-      const file = join(directory, 'combined.mkv');
-      try {
-        await withFfmpegMux(session, abort.signal, (ff) =>
-          spoolMux(res, ff, file, sessionId)
-        );
-        await serveRangeStream(req, res, {
-          disposition: 'none',
-          contentType: () => 'video/x-matroska',
-          open: async (range) => {
-            const info = await stat(file);
-            const size = info.size;
-            const suffix = range?.suffixLength;
-            const start =
-              suffix !== undefined
-                ? Math.max(0, size - suffix)
-                : Math.max(0, range?.start ?? 0);
-            const end =
-              suffix !== undefined
-                ? size
-                : Math.min(size, range?.endExclusive ?? size);
-            return {
-              size,
-              start,
-              end,
-              stream:
-                start < end
-                  ? createReadStream(file, { start, end: end - 1 })
-                  : Readable.from([]),
-              filename: 'combined.mkv',
-              etag: `"${sessionId}-${size}"`,
-              lastModified: info.mtime,
-            };
-          },
-        });
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
-      return;
-    }
-
-    await withFfmpegMux(session, abort.signal, (ff) =>
-      pipeMux(res, ff, sessionId, requestStartedAt)
-    );
-  } catch (err) {
-    if (res.headersSent) {
-      res.destroy();
-      return;
-    }
-    logger.error(
-      { sessionId, err: safeError(err) },
-      `mux input fetch failed for ${masked(session.videoUrl)}`
-    );
-    const originStatus = /read failed \((401|403|404|410)\)/.exec(
-      String(err)
-    )?.[1];
-    res.status(originStatus ? 410 : 502).json({
-      error: originStatus
-        ? `Media origin returned HTTP ${originStatus}; refresh addon streams to renew an expired URL or replace a dead origin`
-        : 'Failed to fetch mux input from addon (upstream refused the request)',
-    });
-  } finally {
-    res.removeListener('close', onClientClose);
-  }
-});
-
-async function spoolMux(
-  res: Response,
-  ff: Ffmpeg,
-  file: string,
-  sessionId: string
-): Promise<void> {
-  let stderr = '';
-  ff.stderr?.on('data', (chunk: Buffer) => {
-    stderr += chunk.toString();
-    logger.warn({ sessionId }, chunk.toString().trim());
-  });
-  res.on('close', () => ff.kill('SIGKILL'));
-  const closed = new Promise<number | null>((resolve) =>
-    ff.on('close', (code) => resolve(code))
-  );
-  await pipeline(ff.stdout!, createWriteStream(file));
-  const code = await closed;
-  if (code !== 0) {
-    throw new Error(`ffmpeg mux failed (${code}): ${stderr.trim()}`);
-  }
-}
-
-async function pipeMux(
-  res: Response,
-  ff: Ffmpeg,
-  sessionId: string,
-  requestStartedAt: number
-): Promise<void> {
-  let stderr = '';
-  ff.stderr?.on('data', (chunk: Buffer) => {
-    stderr += chunk.toString();
-    logger.warn({ sessionId }, chunk.toString().trim());
-  });
-
-  res.status(200).set({
-    'content-type': 'video/x-matroska',
-    'cache-control': 'no-store',
-  });
-  let firstByte = false;
-  ff.stdout?.once('data', () => {
-    firstByte = true;
-    logger.info(
-      { sessionId, firstByteMs: Date.now() - requestStartedAt },
-      'mux first byte'
-    );
-  });
-  ff.stdout?.pipe(res, { end: false });
-  ff.stdout?.once('end', () => {
-    if (firstByte) res.end();
-  });
-
-  res.on('close', () => {
-    ff.kill('SIGKILL');
-  });
-  return new Promise<void>((resolve, reject) =>
-    ff.on('close', (code) => {
-      if (!firstByte) {
-        reject(new Error(`ffmpeg mux produced no output (${code})`));
-        return;
-      }
-      if (code !== 0) {
-        logger.error(
-          { sessionId, code, stderr: stderr.trim() },
-          'ffmpeg mux failed'
-        );
-      }
-      resolve();
-    })
-  );
-}
 
 export default router;

@@ -633,9 +633,13 @@ function exceedsAudioDurationLimit(
   assumedUnlabelled: boolean
 ): number | null {
   if (videoSec === undefined || audioSec === undefined) return null;
+  const labelledLimit = Math.min(
+    150,
+    Math.max(MAX_AUDIO_DURATION_DIFF_S, Math.round(videoSec * 0.015))
+  );
   const limit = assumedUnlabelled
     ? MAX_UNLABELLED_AUDIO_DURATION_DIFF_S
-    : MAX_AUDIO_DURATION_DIFF_S;
+    : labelledLimit;
   const diff = Math.abs(audioSec - videoSec);
   return diff > limit ? diff : null;
 }
@@ -1869,7 +1873,16 @@ async function probeAudioTrackIndex(
   const preferred = preferredLanguagesOf(languages, language);
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
-  const trusted = isTrustedAudioAddon(stream, trustedAudioAddons);
+  const hasExplicitTargetFilename =
+    preferred.some((lang) => /^pt|portugu/i.test(lang)) &&
+    typeof stream.filename === 'string' &&
+    /\b(portugu[eê]s|portuguese|pt[-_. ]?br|ptbrdubaudio|dublado)\b/i.test(
+      stream.filename
+    ) &&
+    !/\b(dual|multi|legendado|subbed)\b/i.test(stream.filename);
+  const trusted =
+    isTrustedAudioAddon(stream, trustedAudioAddons) ||
+    hasExplicitTargetFilename;
   const cacheKey = JSON.stringify([preferred, url, trusted]);
   const mediaInfo = probeMediaInfoCache.get(url);
   const cached = probeAudioTrackCache.get(cacheKey);
@@ -2134,6 +2147,8 @@ export interface StreamMergeOptions extends StreamMergePoolOptions {
   preserveVideoOrder?: boolean;
   /** Start probing up to 3 plausible target-language audio candidates while video probes run. */
   parallelAudioPrewarm?: boolean;
+  /** List-wait budget (ms) so selection can settle early instead of missing the first response. */
+  waitBudgetMs?: number;
 }
 
 export async function selectMuxPairAsync(
@@ -2234,6 +2249,11 @@ async function selectMuxPairWithProbe(
   );
 
   const diag = new MuxDiagnostics();
+  const selectionStartedAt = Date.now();
+  const remainingWaitBudgetMs = (): number | undefined =>
+    options.waitBudgetMs !== undefined && options.waitBudgetMs > 0
+      ? options.waitBudgetMs - (Date.now() - selectionStartedAt)
+      : undefined;
   throwIfSelectionAborted(options.signal, diag);
   const videoPool = streams.filter(
     (s) => (s.url || s.torrent?.infoHash) && isMergeVideoCandidate(s, options)
@@ -2514,9 +2534,26 @@ async function selectMuxPairWithProbe(
       .join(' ');
     return /\b(multi|dual|dublado|dub|pt[-_. ]?br|portugu[eê]s)\b/i.test(text);
   };
+  const isForeignSingleLanguageAudio = (stream: ParsedStream): boolean => {
+    const fn = [stream.filename, stream.originalName].filter(Boolean).join(' ');
+    if (
+      /\b(multi|dual|pt[-_. ]?br|ptbrdubaudio|portugu[eê]s|portuguese|dublado)\b/i.test(
+        fn
+      )
+    ) {
+      return false;
+    }
+    return /\b(russian|russiandubaudio|spanish|esladubaudio|hindi|french|german|italian|japanese|korean|arabic|turkish|polish)\b/i.test(
+      fn
+    );
+  };
   const scoredAudio = audioRanked
     .filter(
-      (s) => s !== video && !!s.url && !pairingConflictReason(video, s)
+      (s) =>
+        s !== video &&
+        !!s.url &&
+        !pairingConflictReason(video, s) &&
+        !isForeignSingleLanguageAudio(s)
     )
     .map((stream) => ({
       stream,
@@ -2546,12 +2583,19 @@ async function selectMuxPairWithProbe(
     })
     .map(({ stream, priority }) => {
       const prewarmed = stream.url ? prewarmResolved.get(stream.url) : undefined;
-      const prewarmHit =
+      const prewarmHit = Boolean(
         prewarmed &&
         prewarmed.hasAudio &&
         prewarmed.index !== null &&
-        prewarmed.language !== null;
+        prewarmed.language !== null
+      );
       const knownDur = prewarmed?.duration ?? streamDurationSeconds(stream);
+      const hardMismatch =
+        exceedsAudioDurationLimit(
+          knownDur,
+          videoDurationSec,
+          Boolean(prewarmed?.assumed)
+        ) !== null;
       const fpsIncompatible = hasIncompatibleFrameRate(
         videoFps,
         prewarmed?.sourceFps,
@@ -2560,6 +2604,8 @@ async function selectMuxPairWithProbe(
       );
       return {
         stream,
+        prewarmReady: prewarmHit && !hardMismatch,
+        hardMismatch,
         fpsIncompatible,
         closeness: durationCloseness(knownDur, videoDurationSec),
         score: audioScore(stream, prewarmHit ? Math.max(priority, 2) + 1 : priority, options.filters),
@@ -2569,8 +2615,14 @@ async function selectMuxPairWithProbe(
       if (a.fpsIncompatible !== b.fpsIncompatible) {
         return Number(a.fpsIncompatible) - Number(b.fpsIncompatible);
       }
-      // Only demote candidates already known to mismatch video duration (>2s);
-      // do not skip higher-ranked unprobed candidates (tier 1) before probing them.
+      if (a.hardMismatch !== b.hardMismatch) {
+        return Number(a.hardMismatch) - Number(b.hardMismatch);
+      }
+      // Never demote an already prewarm-confirmed donor within the valid sync
+      // window below unprobed candidates just because its duration differs >2s.
+      if (a.prewarmReady !== b.prewarmReady) {
+        return Number(b.prewarmReady) - Number(a.prewarmReady);
+      }
       const mismatchA = a.closeness.tier === 2 ? 1 : 0;
       const mismatchB = b.closeness.tier === 2 ? 1 : 0;
       return (
@@ -2645,10 +2697,24 @@ async function selectMuxPairWithProbe(
     if (settledWinner || qualityGraceTimer) return;
     const best = pickBestConfirmed();
     if (!best) return;
+    const budgetLeft = remainingWaitBudgetMs();
+    const settleNow = () => {
+      settledWinner = best;
+      abortInFlightExcept(best);
+      poolNotify();
+    };
     const bestRes = results.get(best);
     const bestDur = bestRes?.status === 'fulfilled' ? (bestRes.value.duration ?? streamDurationSeconds(best)) : streamDurationSeconds(best);
     const bestClose = durationCloseness(bestDur, videoDurationSec);
     if (bestClose.tier > 1) {
+      if (budgetLeft !== undefined && budgetLeft <= 2_500) {
+        settleNow();
+        return;
+      }
+      const delayMs =
+        budgetLeft !== undefined
+          ? Math.min(AUDIO_DURATION_GRACE_MS, Math.max(200, budgetLeft - 1_500))
+          : AUDIO_DURATION_GRACE_MS;
       // Give in-flight siblings AUDIO_DURATION_GRACE_MS to produce an exact
       // <=2s match, then settle on the best confirmed candidate instead of
       // exhausting all 9 candidates.
@@ -2656,25 +2722,31 @@ async function selectMuxPairWithProbe(
         qualityGraceTimer = undefined;
         const b = pickBestConfirmed();
         if (b && !settledWinner) { settledWinner = b; abortInFlightExcept(b); poolNotify(); }
-      }, AUDIO_DURATION_GRACE_MS);
+      }, delayMs);
       (qualityGraceTimer as any).unref?.();
       return;
     }
     const bestQ = audioChannelQuality(best);
     const higherInFlight = [...inFlight.keys()].some((s) => audioChannelQuality(s) > Math.max(bestQ, 0));
     if (bestQ > 0 && bestQ <= 2 && higherInFlight) {
+      if (budgetLeft !== undefined && budgetLeft <= 2_500) {
+        settleNow();
+        return;
+      }
+      const delayMs =
+        budgetLeft !== undefined
+          ? Math.min(AUDIO_QUALITY_GRACE_MS, Math.max(200, budgetLeft - 1_500))
+          : AUDIO_QUALITY_GRACE_MS;
       qualityGraceTimer = setTimeout(() => {
         qualityGraceTimer = undefined;
         const b = pickBestConfirmed();
         if (b && !settledWinner) { settledWinner = b; abortInFlightExcept(b); poolNotify(); }
-      }, AUDIO_QUALITY_GRACE_MS);
+      }, delayMs);
       (qualityGraceTimer as any).unref?.();
       return;
     }
     // If nothing higher in flight, or best is already good quality, accept now.
-    settledWinner = best;
-    abortInFlightExcept(best);
-    poolNotify();
+    settleNow();
   };
 
   const startOne = (audio: ParsedStream) => {

@@ -225,7 +225,7 @@ describe('Stream Merge pipeline', () => {
     const { sortedStreams } = await runPipeline(streams, { enabled: true });
     assert.equal(sortedStreams.length, 3);
     const merged = sortedStreams.find(
-      (stream) => stream.addon.name === 'Stream Merge'
+      (stream) => stream.addon.name === 'AIOMux'
     );
     assert.ok(merged);
     assert.equal(await resolveMerge(merged), null);
@@ -240,7 +240,7 @@ describe('Stream Merge pipeline', () => {
     });
     assert.equal(sortedStreams.length, 3);
     const merged = sortedStreams.find(
-      (stream) => stream.addon.name === 'Stream Merge'
+      (stream) => stream.addon.name === 'AIOMux'
     );
     assert.ok(merged);
     assert.equal(await resolveMerge(merged), null);
@@ -323,7 +323,7 @@ describe('Stream Merge pipeline', () => {
       assert.equal(merged.indexer, 'streammerge');
       assert.equal(merged.filename, video.filename);
       assert.equal(merged.addon.pinPosition, 'top');
-      assert.match(merged.originalDescription!, /Stream Merge pending/);
+      assert.match(merged.originalDescription!, /AIOMux pending/);
       assert.match(
         merged.originalDescription!,
         /validated when playback starts; no pair is confirmed yet/
@@ -407,7 +407,7 @@ describe('Stream Merge pipeline', () => {
       }
     );
     const merged = sortedStreams.find(
-      (stream) => stream.addon.name === 'Stream Merge'
+      (stream) => stream.addon.name === 'AIOMux'
     );
     assert.ok(merged);
     assert.equal(refreshes, 0);
@@ -539,7 +539,7 @@ describe('Stream Merge pipeline', () => {
       });
       assert.equal(mismatched.sortedStreams.length, 3);
       const mismatchMerged = mismatched.sortedStreams.find(
-        (stream) => stream.addon.name === 'Stream Merge'
+        (stream) => stream.addon.name === 'AIOMux'
       );
       assert.ok(mismatchMerged);
       assert.equal(await resolveMerge(mismatchMerged), null);
@@ -550,7 +550,7 @@ describe('Stream Merge pipeline', () => {
         { userData: { preferredLanguages: ['Spanish'] } }
       );
       const fallbackMerged = fallback.sortedStreams.find(
-        (stream) => stream.addon.name === 'Stream Merge'
+        (stream) => stream.addon.name === 'AIOMux'
       );
       assert.ok(fallbackMerged);
       assert.match(fallbackMerged.originalDescription!, /Audio Spanish/);
@@ -574,7 +574,7 @@ describe('Stream Merge pipeline', () => {
         }
       );
       const merged = sortedStreams.find(
-        (stream) => stream.addon.name === 'Stream Merge'
+        (stream) => stream.addon.name === 'AIOMux'
       );
       assert.ok(merged);
       assert.equal(sortedStreams.length, 3);
@@ -604,7 +604,7 @@ describe('Stream Merge pipeline', () => {
         [90, 90, 10]
       );
       assert.equal(merged.service, undefined);
-      assert.match(merged.url!, /\/mux\/[0-9a-f-]+$/);
+      assert.match(merged.url!, /\/mux\/[0-9a-f-]+\/index\.m3u8$/);
       assert.match(merged.originalDescription!, /Video Addon/);
       assert.match(merged.originalDescription!, /no pair is confirmed yet/);
       assert.doesNotMatch(merged.originalDescription!, /Audio Addon/);
@@ -723,7 +723,7 @@ describe('Stream Merge pipeline', () => {
 
       const off = await runPipeline([video, audio], { enabled: true });
       const offMerged = off.sortedStreams.find(
-        (stream) => stream.addon.name === 'Stream Merge'
+        (stream) => stream.addon.name === 'AIOMux'
       );
       assert.ok(offMerged, 'a merge was inserted');
       assert.equal(offMerged.addon.pinPosition, undefined);
@@ -734,7 +734,7 @@ describe('Stream Merge pipeline', () => {
         {}
       );
       const onMerged = on.sortedStreams.find(
-        (stream) => stream.addon.name === 'Stream Merge'
+        (stream) => stream.addon.name === 'AIOMux'
       );
       assert.ok(onMerged, 'a merge was inserted');
       assert.equal(onMerged.addon.pinPosition, 'top');

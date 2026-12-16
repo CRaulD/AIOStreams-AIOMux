@@ -130,7 +130,7 @@ describe('buildClientMergeStream', () => {
     assert.equal(merged.regexScore, 42);
     assert.equal(merged.addon.preset.type, 'streammerge');
     assert.equal(merged.addon.pinPosition, 'top');
-    assert.equal(merged.originalName, 'Stream Merge (client)');
+    assert.equal(merged.originalName, 'AIOMux (client)');
     assert.ok(merged.originalDescription?.includes('Test: Movie.1080p.mkv'));
     assert.ok(
       merged.originalDescription?.includes('Audio Addon: Movie.PT-BR.mkv')
@@ -141,7 +141,7 @@ describe('buildClientMergeStream', () => {
       { ...pair, video: { ...video, filename: undefined } },
       'Portuguese'
     );
-    assert.equal(unpinned.filename, 'Stream Merge Portuguese');
+    assert.equal(unpinned.filename, 'AIOMux Portuguese');
     assert.equal(unpinned.addon.pinPosition, undefined);
   });
 });

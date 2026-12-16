@@ -264,4 +264,55 @@ describe('mux prewarm', () => {
     // external donor must have been opened (self-audio assumed must not short-circuit)
     assert.equal(opened.filter((u) => u === aExt.url).length, 1);
   });
+
+  it('does not demote a prewarm-confirmed donor with >2s duration diff below unprobed candidates', async (t) => {
+    const v1 = stream('https://v.softdiff.test/v1.mkv', '2160p');
+    const aConfirmed = stream('https://a.softdiff-good.test/pt.mp4', '480p', true);
+    const foreignFail = Array.from({ length: 10 }, (_, i) =>
+      stream(`https://a.softdiff-bad${i}.test/dual-${i}.mkv`, '1080p', false)
+    );
+
+    mockProbes(t, async (url) => {
+      if (url === v1.url) {
+        await new Promise((r) => setTimeout(r, 40));
+        return { ...media(true), duration: 7200 };
+      }
+      if (url === aConfirmed.url) {
+        return { ...media(false, 'por'), duration: 7210 };
+      }
+      return media(false, 'rus');
+    });
+
+    const pair = await selectMuxPairAsync([v1, ...foreignFail, aConfirmed], {
+      parallelAudioPrewarm: true,
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.video.url, v1.url);
+    assert.equal(pair.audio.url, aConfirmed.url);
+    assert.equal(pair.audioLanguage, 'Portuguese');
+  });
+
+  it('accepts >90s (<=1.5%, capped at 150s) labelled audio diff on long movies and settles inside waitBudgetMs', async (t) => {
+    const v1 = stream('https://v.longfilm.test/v1.mkv', '2160p');
+    const a1 = stream('https://a.longfilm.test/pt1.mp4', '1080p', true);
+    const aSlow = stream('https://a.longfilm.test/pt2.mp4', '1080p', true);
+
+    mockProbes(t, async (url) => {
+      if (url === v1.url) return { ...media(true), duration: 12033 };
+      if (url === a1.url) return { ...media(false, 'por'), duration: 12126 }; // 93s diff (<1.5%)
+      await new Promise((r) => setTimeout(r, 4000));
+      return { ...media(false, 'por'), duration: 12033 };
+    });
+
+    const started = Date.now();
+    const pair = await selectMuxPairAsync([v1, a1, aSlow], {
+      waitBudgetMs: 1800,
+    });
+    const elapsed = Date.now() - started;
+
+    assert.ok(pair);
+    assert.equal(pair.audio.url, a1.url);
+    assert.ok(elapsed < 1200, `expected early settle inside waitBudgetMs, got ${elapsed}ms`);
+  });
 });

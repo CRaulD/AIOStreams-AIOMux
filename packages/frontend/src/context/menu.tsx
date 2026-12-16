@@ -47,6 +47,7 @@ const MenuContext = createContext<MenuContextType>({
 const PAGE_TAB_KEYS: Partial<Record<PageId, string>> = {
   filters: 'filter',
   addons: 'view',
+  'stream-merge': 'view',
 };
 /** Old addresses' menus and tab keys. */
 const LEGACY_MENU_PAGES = new Map<string, PageId>([

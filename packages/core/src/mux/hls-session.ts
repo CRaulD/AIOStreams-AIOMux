@@ -17,6 +17,7 @@ import {
   rename,
   rm,
   stat,
+  statfs,
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
@@ -90,6 +91,40 @@ export interface HlsSessionOptions {
   audioOffsetSec?: number;
   /** Stable release key (independent of expiring URL tokens) to reuse confirmed sync offsets across restarts. */
   syncCacheKey?: string;
+}
+
+let activeHlsCriticalOps = 0;
+const hlsIdleWaiters: Array<() => void> = [];
+
+export function isHlsPlaybackActive(): boolean {
+  return activeHlsCriticalOps > 0;
+}
+
+export function waitForHlsIdle(maxWaitMs = 8_000): Promise<void> {
+  if (activeHlsCriticalOps <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      if (timer) clearTimeout(timer);
+      const idx = hlsIdleWaiters.indexOf(done);
+      if (idx !== -1) hlsIdleWaiters.splice(idx, 1);
+      resolve();
+    };
+    hlsIdleWaiters.push(done);
+    timer = setTimeout(done, maxWaitMs);
+    timer.unref();
+  });
+}
+
+function trackHlsCritical<T>(fn: () => Promise<T>): Promise<T> {
+  activeHlsCriticalOps += 1;
+  return fn().finally(() => {
+    activeHlsCriticalOps = Math.max(0, activeHlsCriticalOps - 1);
+    if (activeHlsCriticalOps === 0) {
+      const waiters = hlsIdleWaiters.splice(0);
+      for (const w of waiters) w();
+    }
+  });
 }
 
 export interface HlsSegment {
@@ -542,9 +577,35 @@ async function evictOldestSegment(state: RootState): Promise<{ key: string; inde
   return { key: victim.key, index: victim.seg.index, bytes: freed };
 }
 
+const DEFAULT_MIN_FREE_DISK_BYTES = 1 * 1024 ** 3;
+
+function minFreeDiskBytes(): number {
+  const raw = Number(process.env.MUX_HLS_MIN_FREE_BYTES);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MIN_FREE_DISK_BYTES;
+}
+
+async function hasLowDiskSpace(
+  dir: string,
+  minBytes: number
+): Promise<boolean> {
+  if (minBytes <= 0) return false;
+  try {
+    const info = await statfs(dir);
+    const free = Number(info.bavail) * Number(info.bsize);
+    return Number.isFinite(free) && free < minBytes;
+  } catch {
+    return false;
+  }
+}
+
 async function enforceLimit(state: RootState, onEvict: (bytes: number) => void): Promise<void> {
+  const minFree = minFreeDiskBytes();
   let guard = 0;
-  while (state.bytes > state.maxBytes && guard++ < 10_000) {
+  while (
+    guard++ < 10_000 &&
+    (state.bytes > state.maxBytes ||
+      (state.bytes > 0 && (await hasLowDiskSpace(state.dir, minFree))))
+  ) {
     const inactive = await evictInactive(state);
     if (inactive > 0) {
       onEvict(inactive);
@@ -1054,7 +1115,7 @@ class HlsSessionImpl implements HlsSession {
     } catch (error) {
       return Promise.reject(error);
     }
-    const promise = this.fetchOnce(index, false);
+    const promise = trackHlsCritical(() => this.fetchOnce(index, false));
     promise.then(
       () => {
         if (!this.closed) this.scheduleNext(index);
@@ -1837,7 +1898,8 @@ async function prepareContent(
     } else if (
       ctx.audioDurationSec !== undefined &&
       Math.abs(meta.duration - ctx.audioDurationSec) > 1.0 &&
-      Math.abs(meta.duration - ctx.audioDurationSec) <= 90
+      Math.abs(meta.duration - ctx.audioDurationSec) <=
+        Math.min(150, Math.max(90, Math.round(meta.duration * 0.015)))
     ) {
       const detected = await detectAvOffsetSec({
         video:
@@ -1903,8 +1965,12 @@ async function prepareContent(
             ctx.audioDurationSec !== undefined
               ? Math.round(ctx.audioDurationSec * 100) / 100
               : undefined,
+          maxGapSec: Math.min(
+            150,
+            Math.max(90, Math.round(meta.duration * 0.015))
+          ),
         },
-        'HLS auto-sync skipped (duration gap outside 1-90s)'
+        'HLS auto-sync skipped (duration gap outside sync range)'
       );
       ctx.audioOffsetSec = 0;
     }

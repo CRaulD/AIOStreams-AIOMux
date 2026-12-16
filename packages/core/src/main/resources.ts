@@ -22,6 +22,7 @@ import { resolveStoredMediaInfo } from '../media-info/lookup.js';
 import { injectStreamMergeStreams } from '../mux/inject.js';
 import { computeStreamMergeWaitBudgetMs } from '../mux/inject.js';
 import { muxRegistry } from '../mux/index.js';
+import { isHlsPlaybackActive, waitForHlsIdle } from '../mux/hls-session.js';
 import { idsFromVideoId, onPreloadRedirect } from '../media-info/play.js';
 import { PLAYBACK_PATH_PREFIX, withPlayPath } from '../debrid/utils.js';
 import type { ContributionIds } from '../media-info/contribute.js';
@@ -438,7 +439,7 @@ export async function processStreams(
         streamMerge.pinToTop === true,
         streamMerge.trustedAudioAddons,
         refreshStreams,
-        streamMerge.mode ?? 'server',
+        streamMerge.mode === 'client' ? 'client' : 'hls',
         {
           onlyMerged: streamMerge.onlyMerged === true,
           waitBudgetMs: streamMergeWaitBudgetMs,
@@ -641,6 +642,9 @@ async function precacheNextEpisode(
     seasonToPrecache?.toString(),
     episodeToPrecache?.toString()
   );
+  if (isHlsPlaybackActive()) {
+    await waitForHlsIdle(10_000);
+  }
   logger.debug(
     {
       titleId: parsedId.value,

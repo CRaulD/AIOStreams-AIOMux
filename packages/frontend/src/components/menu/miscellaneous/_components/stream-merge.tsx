@@ -1,8 +1,7 @@
-import { useState } from 'react';
 import type { UserData } from '@aiostreams/core';
 import { Combobox } from '@aiostreams/ui/combobox';
-import { Select } from '@aiostreams/ui/select';
 import { Switch } from '@aiostreams/ui/switch';
+import { useMenu } from '@/context/menu';
 import { useMode } from '@/context/mode';
 import { useStatus } from '@/context/status';
 import { useUserData } from '@/context/userData';
@@ -118,7 +117,15 @@ export function StreamMergeCard() {
   const { userData, setUserData } = useUserData();
   const { mode } = useMode();
   const { status } = useStatus();
-  const [view, setView] = useState<string | null>(null);
+  const { pageTab, setPage, back } = useMenu();
+  const view = pageTab;
+  const setView = (next: string | null) => {
+    if (next) {
+      setPage('stream-merge', next);
+    } else {
+      back();
+    }
+  };
 
   // The status field is optional for older servers: only an explicit `false` disables the feature.
   const available = status?.settings?.streamMerge?.available !== false;
@@ -210,12 +217,12 @@ export function StreamMergeCard() {
   if (!available) {
     return (
       <SettingsCard
-        title="Stream Merge"
+        title="AIOMux"
         id="streamMerge"
         description="Combines the video from one stream with the audio track of another."
       >
         <p className="text-sm text-[--muted]">
-          Stream Merge is not available on this server. Ask the administrator
+          AIOMux is not available on this server. Ask the administrator
           to enable it before configuring these options.
         </p>
       </SettingsCard>
@@ -228,8 +235,8 @@ export function StreamMergeCard() {
     );
     return (
       <DrillIn
-        back="Stream Merge"
-        title={VIEW_TITLES[view] ?? 'Stream Merge'}
+        back="AIOMux"
+        title={VIEW_TITLES[view] ?? 'AIOMux'}
         onBack={() => setView(null)}
       >
         <button
@@ -237,7 +244,7 @@ export function StreamMergeCard() {
           onClick={() => setView(null)}
           className="text-sm text-[--muted] hover:text-white md:hidden"
         >
-          &larr; Back to Stream Merge
+          &larr; Back to AIOMux
         </button>
         {view === 'resolution' && (
           <SettingsCard
@@ -245,32 +252,32 @@ export function StreamMergeCard() {
             description="Limits which candidates may donate the video. Candidates without parsed resolution are never restricted."
           >
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Select
+              <Combobox
+                multiple={false}
                 label="Minimum resolution"
-                value={merge.minResolution ?? ''}
-                options={[
-                  { label: 'No minimum', value: '' },
-                  ...RESOLUTIONS.map((resolution) => ({
-                    label: resolution,
-                    value: resolution,
-                  })),
-                ]}
-                onValueChange={(value) =>
-                  changeResolution('minResolution', value)
+                placeholder="No minimum"
+                emptyMessage="No resolution found."
+                value={merge.minResolution ? [merge.minResolution] : []}
+                options={RESOLUTIONS.map((resolution) => ({
+                  label: resolution,
+                  value: resolution,
+                }))}
+                onValueChange={(values) =>
+                  changeResolution('minResolution', values[0] ?? '')
                 }
               />
-              <Select
+              <Combobox
+                multiple={false}
                 label="Maximum resolution"
-                value={merge.maxResolution ?? ''}
-                options={[
-                  { label: 'No maximum', value: '' },
-                  ...RESOLUTIONS.map((resolution) => ({
-                    label: resolution,
-                    value: resolution,
-                  })),
-                ]}
-                onValueChange={(value) =>
-                  changeResolution('maxResolution', value)
+                placeholder="No maximum"
+                emptyMessage="No resolution found."
+                value={merge.maxResolution ? [merge.maxResolution] : []}
+                options={RESOLUTIONS.map((resolution) => ({
+                  label: resolution,
+                  value: resolution,
+                }))}
+                onValueChange={(values) =>
+                  changeResolution('maxResolution', values[0] ?? '')
                 }
               />
             </div>
@@ -328,7 +335,7 @@ export function StreamMergeCard() {
         {view === 'stream-types' && (
           <SettingsCard
             title="Allowed stream types"
-            description="Only candidates with these stream types may be used by Stream Merge. Empty means every type."
+            description="Only candidates with these stream types may be used by AIOMux. Empty means every type."
           >
             <Combobox
               label="Stream types"
@@ -465,39 +472,19 @@ export function StreamMergeCard() {
         />
         {enabled && (
           <>
-            <Select
-              label="Mode"
-              help={
-                (merge.mode ?? 'server') === 'client'
-                  ? 'Direct video + separate audio URL. Requires player support for behaviorHints.audioUrl.'
-                  : (merge.mode ?? 'server') === 'hls'
-                    ? 'HLS on the server. Copies codecs into independent segments for seeking without spooling the full file.'
-                    : 'FFmpeg on the server. Uses VPS bandwidth and works with the current player.'
-              }
-              value={merge.mode ?? 'server'}
-              options={[
-                { label: 'Server', value: 'server' },
-                { label: 'Client', value: 'client' },
-                { label: 'HLS', value: 'hls' },
-              ]}
-              onValueChange={(value) => {
-                update((next) => {
-                  next.mode = value as NonNullable<StreamMergeConfig['mode']>;
-                });
-              }}
-            />
-            <Select
+            <Combobox
+              multiple={false}
               label="Language"
               help="Target audio language. Leave empty to use the Preferred Languages order."
-              value={merge.language ?? ''}
-              options={[
-                { label: 'Preferred languages (default)', value: '' },
-                ...LANGUAGES.map((language) => ({
-                  label: capitaliseLanguage(language),
-                  value: language,
-                })),
-              ]}
-              onValueChange={(value) => {
+              placeholder="Preferred languages (default)"
+              emptyMessage="No language found."
+              value={merge.language ? [merge.language] : []}
+              options={LANGUAGES.map((language) => ({
+                label: capitaliseLanguage(language),
+                value: language,
+              }))}
+              onValueChange={(values) => {
+                const value = values[0];
                 update((next) => {
                   if (value) {
                     next.language = value as NonNullable<

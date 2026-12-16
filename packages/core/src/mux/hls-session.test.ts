@@ -1158,6 +1158,23 @@ describe('HLS VOD controller (fase 8B)', () => {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
   });
+
+  it('evicts cached segments when free disk space is below MUX_HLS_MIN_FREE_BYTES', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const savedMinFree = process.env.MUX_HLS_MIN_FREE_BYTES;
+    process.env.MUX_HLS_MIN_FREE_BYTES = String(100 * 1024 ** 4); // 100 TiB: guaranteed above free disk
+    try {
+      const cacheRoot = newCacheRoot();
+      await withSession(longOptionsFor(cacheRoot, { cacheMaxBytes: 5 * 1024 ** 3 }), async (session) => {
+        await session.getSegment(0);
+        await session.getSegment(1);
+        assert.ok(session.stats().evictions > 0, 'expected low-disk guard to trigger eviction');
+      });
+    } finally {
+      if (savedMinFree === undefined) delete process.env.MUX_HLS_MIN_FREE_BYTES;
+      else process.env.MUX_HLS_MIN_FREE_BYTES = savedMinFree;
+    }
+  });
 });
 
 describe('MUX_HLS_BACKGROUND', () => {
