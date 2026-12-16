@@ -3,6 +3,11 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { ParsedStream } from '../db/schemas.js';
 import {
+  pairingConflictReason,
+  pendingDownloadReason,
+  unplayableVideoReason,
+} from './pair-guards.js';
+import {
   createLogger,
   makeUrlLogSafe,
   normaliseLanguage,
@@ -853,6 +858,9 @@ export function isMergeVideoCandidate(
   options: StreamMergePoolOptions = {}
 ): boolean {
   if (isDashManifest(stream) || isSlowArchiveVideo(stream)) return false;
+  if (pendingDownloadReason(stream) || unplayableVideoReason(stream)) {
+    return false;
+  }
   return (
     matchesMergeStreamTypes(stream, options.streamTypes) &&
     withinMergeResolutionBounds(
@@ -871,7 +879,7 @@ export function isMergeAudioCandidate(
   options: StreamMergePoolOptions = {}
 ): boolean {
   // MPEG-DASH manifests (.mpd) cannot be opened by httpReader/HLS follow-seek.
-  if (isDashManifest(stream)) return false;
+  if (isDashManifest(stream) || pendingDownloadReason(stream)) return false;
   return (
     matchesMergeStreamTypes(stream, options.streamTypes) &&
     matchesMergeAddonAllowList(stream, options.audioAddons) &&
@@ -2505,7 +2513,9 @@ async function selectMuxPairWithProbe(
     return /\b(multi|dual|dublado|dub|pt[-_. ]?br|portugu[eê]s)\b/i.test(text);
   };
   const scoredAudio = audioRanked
-    .filter((s) => s !== video && !!s.url)
+    .filter(
+      (s) => s !== video && !!s.url && !pairingConflictReason(video, s)
+    )
     .map((stream) => ({
       stream,
       priority: preferred.some((language) =>
