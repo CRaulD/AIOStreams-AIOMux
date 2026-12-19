@@ -1,4 +1,4 @@
-<p align="center">
+﻿<p align="center">
   <img src="https://cdn.jsdelivr.net/gh/selfhst/icons/png/aiostreams.png" width="120" alt="AIOStreams logo" />
 </p>
 
@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/aiomux/card.png" alt="AIOMux card pairing a 4K REMUX video source with a PT-BR audio source" width="420" />
+  <img src="docs/images/aiomux/overview.webp" alt="AIOMux overview: best video plus best audio in one stream" width="960" />
 </p>
 
 ---
@@ -50,10 +50,6 @@ Instead of juggling multiple addons with different settings and messy results, y
 
 **Example:** take a high-quality **4K REMUX (DV/HDR10+)** video from one source and pair it with a confirmed **Portuguese (Brazil)** audio track from another source — automatically.
 
-<p align="center">
-  <img src="docs/images/aiomux/main.png" alt="AIOMux settings page" width="920" />
-</p>
-
 ### Why AIOMux?
 
 Sometimes the best video has no audio in your language, and the source with your language has lower video quality. AIOMux fixes that by matching them for you.
@@ -69,13 +65,11 @@ Sometimes the best video has no audio in your language, and the source with your
 ## Screenshots
 
 <p align="center">
-  <img src="docs/images/aiomux/quality.png" alt="AIOMux quality filter" width="260" />
-  <img src="docs/images/aiomux/resolution.png" alt="AIOMux resolution bounds" width="260" />
-  <img src="docs/images/aiomux/language.png" alt="AIOMux audio language selection" width="260" />
+  <img src="docs/images/aiomux/overview.webp" alt="AIOMux overview: best video plus best audio in one stream" width="960" />
 </p>
 
 <p align="center">
-  <img src="docs/images/aiomux/audio_addons.png" alt="AIOMux audio addons and trusted addons for untagged audio" width="420" />
+  <img src="docs/images/aiomux/settings.png" alt="AIOMux settings page in AIOStreams" width="960" />
 </p>
 
 ## Quick start
