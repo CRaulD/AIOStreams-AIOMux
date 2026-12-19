@@ -458,7 +458,7 @@ export function StreamMergeCard() {
       <SettingsCard
         title="General"
         id="streamMerge"
-        description="Combines the video from one stream with the audio track of another. Server mode uses VPS bandwidth and works with the current player; client mode avoids server-side FFmpeg but requires player support for separate audio. A merge is only generated when ffprobe confirms the target audio track inside the file; leaving the language empty uses your Preferred Languages order."
+        description="Combines the video from one stream with the audio track of another. A merge is only generated when ffprobe confirms the target audio track inside the file; leaving the language empty uses your Preferred Languages order."
       >
         <Switch
           label="Enable"
@@ -521,11 +521,10 @@ export function StreamMergeCard() {
               />
               {merge.onlyMerged && (
                 <p className="rounded-[--radius-md] border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-                  Dead end risk: in Server and HLS modes the list only contains
-                  a pending merge; the audio pair is validated when playback
-                  starts, and there is no way back to the other streams at that
-                  point. If validation fails, the title has nothing playable.
-                  Client mode confirms the pair before returning the list.
+                  Dead end risk: the list only contains a pending merge; the
+                  audio pair is validated when playback starts, and there is no
+                  way back to the other streams at that point. If validation
+                  fails, the title has nothing playable.
                 </p>
               )}
             </div>
