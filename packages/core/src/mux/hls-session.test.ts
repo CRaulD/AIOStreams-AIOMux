@@ -802,6 +802,33 @@ describe('HLS VOD controller (fase 8B)', () => {
     }
   });
 
+  it('paces the background worker to the configured read rate', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    origin.delayVideoRange(15);
+    const options = longOptionsFor(newCacheRoot(), {
+      background: true,
+      backgroundSeconds: 30,
+      backgroundReadRate: 2.5,
+    });
+    const startedAt = Date.now();
+    try {
+      await withSession(options, async (session) => {
+        const first = await session.getSegment(0);
+        assert.ok(first.size > 0);
+        await waitFor(
+          () => readdirSync(join(options.cacheRoot, keyOf(options), 'jobs')).length === 0,
+          30_000
+        );
+        const elapsed = Date.now() - startedAt;
+        // 12s initial burst + the rest of the ~30s window at 2.5x => ~5-7s.
+        assert.ok(elapsed >= 4_000, `worker finished too fast (${elapsed}ms); readrate not applied`);
+        assert.ok(session.stats().bytesGenerated > 0);
+      });
+    } finally {
+      origin.delayVideoRange(0);
+    }
+  });
+
   it('hits the cache inside the window and uses a cold job outside it', async (t) => {
     if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
     origin.delayVideoRange(15);

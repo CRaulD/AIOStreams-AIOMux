@@ -8,6 +8,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { setPriority } from 'node:os';
 import {
   chmod,
   mkdir,
@@ -58,6 +59,11 @@ const AUTO_SYNC_TIMEOUT_MS = 14_000;
 const AUTO_SYNC_CRITICAL_WAIT_MS = 2_000;
 const DEFAULT_BACKGROUND_SECONDS = 120;
 const BACKGROUND_POLL_MS = 100;
+/** Background ffmpeg reads this many seconds unthrottled so playback can start fast. */
+const BACKGROUND_READRATE_INITIAL_BURST_SECONDS = 12;
+const BACKGROUND_MAX_READ_RATE = 10;
+/** Background remux workers yield CPU to foreground segment delivery. */
+const BACKGROUND_WORKER_NICE = 19;
 const KEY_DIR = /^[0-9a-f]{64}$/;
 const MAX_PREFETCH_AHEAD = 4;
 const MAX_RUNNING_PREFETCHES = 2;
@@ -85,6 +91,8 @@ export interface HlsSessionOptions {
   background?: boolean;
   /** Horizon in seconds; core clamps to 1..600. Default 120. */
   backgroundSeconds?: number;
+  /** Opt-in: pace the background worker to N× realtime (1..10). Unset disables pacing. */
+  backgroundReadRate?: number;
   /** When true, index the media but do not start the background worker until ensureBackground(). */
   deferBackground?: boolean;
   /** Max wait for transient retry on audio reads (ms). Defaults to 5_500. */
@@ -246,6 +254,8 @@ interface SessionContext {
   jobTimeoutMs: number;
   background: boolean;
   backgroundSeconds: number;
+  /** 0 disables readrate pacing of the background worker. */
+  backgroundReadRate: number;
   deferBackground: boolean;
   lifetime: AbortController;
   releaseLoopbacks: () => void;
@@ -291,6 +301,13 @@ function clampBackgroundSeconds(value: unknown): number {
   return isFiniteNumber(value)
     ? Math.min(600, Math.max(1, Math.trunc(value)))
     : DEFAULT_BACKGROUND_SECONDS;
+}
+
+/** 0 disables pacing; otherwise 1..10× realtime. */
+function clampBackgroundReadRate(value: unknown): number {
+  return isFiniteNumber(value) && value >= 1
+    ? Math.min(BACKGROUND_MAX_READ_RATE, value)
+    : 0;
 }
 
 /** Route-facing env helpers; raw values are never logged. */
@@ -1892,6 +1909,18 @@ class HlsSessionImpl implements HlsSession {
       let args: string[];
       let videoMarkers: string[] = [this.ctx.videoUrl];
       const offset = this.ctx.audioOffsetSec;
+      // Optional readrate pacing keeps the worker just ahead of playback instead
+      // of saturating the VM's CPUs. The initial burst lets the first segments
+      // land quickly so startup is not delayed by the steady-state pace.
+      const inputPacingArgs = [
+        ...(this.ctx.backgroundReadRate > 0
+          ? [
+              '-readrate', this.ctx.backgroundReadRate.toFixed(2),
+              '-readrate_initial_burst', String(BACKGROUND_READRATE_INITIAL_BURST_SECONDS),
+            ]
+          : []),
+        '-threads', '1',
+      ];
       if (this.ctx.hlsVideoSegments) {
         const videoWindowPath = path.join(dir, 'video-window.m3u8');
         const windowPlaylist = this.ctx.hlsVideoProxy
@@ -1911,12 +1940,15 @@ class HlsSessionImpl implements HlsSession {
           '-fflags', '+discardcorrupt',
           '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
           '-allowed_extensions', 'ALL',
+          ...inputPacingArgs,
           '-i', videoWindowPath,
           ...(audioDelay > 0 ? ['-itsoffset', audioDelay.toFixed(6)] : []),
+          ...inputPacingArgs,
           '-vn', '-ss', audioSeek.toFixed(6), '-t', audioDur.toFixed(6), '-i', this.ctx.audioUrl,
           '-map', '0:v:0', '-map', map,
           '-map_chapters', '-1', '-map_metadata', '-1',
           '-c', 'copy',
+          '-threads', '1',
           // Drop negative-PTS audio packets before the seek point so MP4 audio donors align to 0ms.
           '-ss', '0',
           '-f', 'segment', '-segment_format', 'mpegts',
@@ -1935,20 +1967,26 @@ class HlsSessionImpl implements HlsSession {
           offset !== 0
             ? [
                 '-vn',
+                ...inputPacingArgs,
                 '-itsoffset', (-offset).toFixed(6),
                 '-ss', Math.max(0, start + offset).toFixed(6),
                 '-to', Math.max(Math.max(0, start + offset) + 0.001, end + offset).toFixed(6),
                 '-i', this.ctx.audioUrl,
               ]
-            : ['-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.audioUrl];
+            : [
+                ...inputPacingArgs,
+                '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.audioUrl,
+              ];
         args = [
           '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-y',
           '-copyts', '-start_at_zero',
+          ...inputPacingArgs,
           '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.videoUrl,
           ...audioInputArgs,
           '-map', '0:v:0', '-map', map,
           '-map_chapters', '-1', '-map_metadata', '-1',
           '-c', 'copy',
+          '-threads', '1',
           ...(start > 0 || offset !== 0 ? ['-copypriorss', '0'] : []),
           '-avoid_negative_ts', 'disabled',
           '-f', 'segment', '-segment_format', 'mpegts',
@@ -1963,6 +2001,14 @@ class HlsSessionImpl implements HlsSession {
         ];
       }
       const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      if (child.pid) {
+        try {
+          // Best effort: lower scheduling priority so foreground delivery wins the CPUs.
+          setPriority(child.pid, BACKGROUND_WORKER_NICE);
+        } catch {
+          // Platforms without setPriority keep the default niceness.
+        }
+      }
       const state: BackgroundState = {
         generation: ++this.backgroundGeneration,
         startIndex, lastIndex, nextIndex: startIndex, dir, child,
@@ -2730,6 +2776,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     jobTimeoutMs,
     background: options.background ?? false,
     backgroundSeconds: clampBackgroundSeconds(options.backgroundSeconds),
+    backgroundReadRate: clampBackgroundReadRate(options.backgroundReadRate),
     deferBackground: options.deferBackground ?? false,
     lifetime,
     releaseLoopbacks,

@@ -512,7 +512,13 @@ function hlsError(
  * complete VOD playlist built from the container index, so it is independent
  * of how far the background worker has got; segments follow seeks on demand.
  */
-const HLS_FOLLOW_WINDOW_SECONDS = 600;
+const HLS_FOLLOW_WINDOW_SECONDS = 180;
+/**
+ * Pace the background remux worker to just ahead of playback. Generating the
+ * whole window at full CDN speed saturated both VM CPUs (+ disk writeback) and
+ * starved foreground segment delivery from ~280 Mbps down to ~15-25 Mbps.
+ */
+const HLS_FOLLOW_BACKGROUND_READRATE = 1.5;
 const HLS_SWEEP_MS = 15_000;
 const HLS_FOLLOW_IDLE_CLOSE_MS = 90_000;
 const HLS_SEGMENT_TRANSIENT_RETRIES = 3;
@@ -529,6 +535,18 @@ function routeEnvPositiveMs(name: string, fallback: number): number {
 
 function hlsIdleCloseMs(): number {
   return routeEnvPositiveMs('MUX_HLS_IDLE_CLOSE_MS', HLS_FOLLOW_IDLE_CLOSE_MS);
+}
+
+function hlsFollowBackgroundReadRate(): number {
+  const raw = process.env.MUX_HLS_BACKGROUND_READRATE?.trim();
+  if (!raw) return HLS_FOLLOW_BACKGROUND_READRATE;
+  const value = Number(raw);
+  if (Number.isFinite(value) && value >= 1 && value <= 4) return value;
+  logger.warn(
+    { value: '<invalid>' },
+    'invalid MUX_HLS_BACKGROUND_READRATE; using default'
+  );
+  return HLS_FOLLOW_BACKGROUND_READRATE;
 }
 
 // muxHlsCacheDir() is read once, like hlsCache: tests set the env before import.
@@ -680,6 +698,7 @@ async function getOrOpenFollowSeekSession(
             prefetchAhead: muxHlsPrefetchAhead(),
             background: true,
             backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
+            backgroundReadRate: hlsFollowBackgroundReadRate(),
             deferBackground,
           });
           // The mux session may have expired or been closed while the index was
