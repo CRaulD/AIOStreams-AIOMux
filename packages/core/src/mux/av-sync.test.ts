@@ -5,7 +5,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -426,5 +428,266 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     assert.ok(result);
     assert.equal(result.incompatibleCut, true);
     assert.equal(result.offsetSec, 0);
+  });
+
+  type CachedSyncEntry = {
+    offsetSec: number;
+    state?: 'ok' | 'timeout';
+    incompatibleCut?: boolean;
+    updatedAt: number;
+  };
+
+  const delay = (ms: number) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  function sessionCacheDir(cacheRoot: string): string {
+    const dirs = readdirSync(cacheRoot).filter((name) => /^[0-9a-f]{64}$/.test(name));
+    assert.equal(dirs.length, 1, `expected one session cache dir, got ${dirs.join(', ')}`);
+    return join(cacheRoot, dirs[0]);
+  }
+
+  function readSyncCacheRows(cacheRoot: string): [string, CachedSyncEntry][] {
+    try {
+      return JSON.parse(
+        readFileSync(join(cacheRoot, 'sync-offsets.json'), 'utf8')
+      ) as [string, CachedSyncEntry][];
+    } catch {
+      return [];
+    }
+  }
+
+  async function waitForSyncCacheEntry(
+    cacheRoot: string,
+    key: string,
+    predicate: (entry: CachedSyncEntry) => boolean,
+    timeoutMs = 15_000
+  ): Promise<CachedSyncEntry> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const entry = readSyncCacheRows(cacheRoot).find(([k]) => k === key)?.[1];
+      if (entry && predicate(entry)) return entry;
+      if (Date.now() > deadline) {
+        assert.fail(
+          `timed out waiting for cached sync entry ${key}; rows=${JSON.stringify(readSyncCacheRows(cacheRoot))}`
+        );
+      }
+      await delay(100);
+    }
+  }
+
+  it('defers auto-sync to background, caches the offset and reuses it aligned on reopen', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-deferred-sync');
+    mkdirSync(cacheRoot, { recursive: true });
+    const options = {
+      videoUrl: `${baseUrl}/video-long.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      syncCacheKey: 'release-deferred',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: false,
+      deferBackground: true,
+      autoSyncWaitMs: 0,
+      autoSyncTimeoutMs: 12_000,
+    };
+    const first = await createHlsSession(options);
+    try {
+      const seg0 = await first.getSegment(0);
+      assert.ok(seg0.size > 0);
+      const indexAfterFirst = JSON.parse(
+        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+      ) as {
+        audioOffsetSec?: number;
+        bytes: number;
+        segments: { bytes: number; offsetSec?: number }[];
+      };
+      assert.equal(indexAfterFirst.audioOffsetSec, undefined);
+      assert.equal(indexAfterFirst.segments[0].offsetSec, 0);
+      assert.ok(indexAfterFirst.segments[0].bytes > 0);
+
+      const cached = await waitForSyncCacheEntry(
+        cacheRoot,
+        'release-deferred',
+        (entry) =>
+          entry.state === 'ok' && Math.abs(entry.offsetSec - -4.0) <= 0.2
+      );
+      assert.ok(Math.abs(cached.offsetSec - -4.0) <= 0.2);
+    } finally {
+      await first.close();
+    }
+
+    const second = await createHlsSession(options);
+    try {
+      const indexOnReopen = JSON.parse(
+        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+      ) as {
+        audioOffsetSec?: number;
+        bytes: number;
+        segments: { bytes: number; offsetSec?: number }[];
+      };
+      assert.ok(
+        typeof indexOnReopen.audioOffsetSec === 'number' &&
+          Math.abs(indexOnReopen.audioOffsetSec - -4.0) <= 0.2,
+        `expected cached ~ -4.0s offset, got ${indexOnReopen.audioOffsetSec}`
+      );
+      assert.equal(indexOnReopen.bytes, 0, 'stale offset-0 segments must be dropped');
+      assert.equal(indexOnReopen.segments[0].bytes, 0);
+
+      const seg2 = await second.getSegment(2);
+      assert.ok(seg2.size > 0);
+      const indexAfterSeg = JSON.parse(
+        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+      ) as { segments: { offsetSec?: number }[] };
+      assert.equal(
+        indexAfterSeg.segments[2].offsetSec,
+        indexOnReopen.audioOffsetSec
+      );
+      const probe = JSON.parse(
+        execFileSync(
+          'ffprobe',
+          ['-v', 'error', '-print_format', 'json', '-show_entries', 'stream=codec_type,start_time', seg2.file],
+          { encoding: 'utf8' }
+        )
+      ) as { streams: { codec_type: string; start_time: string }[] };
+      const vStart = Number(probe.streams.find((s) => s.codec_type === 'video')?.start_time);
+      const aStart = Number(probe.streams.find((s) => s.codec_type === 'audio')?.start_time);
+      assert.ok(Number.isFinite(vStart) && Number.isFinite(aStart));
+      assert.ok(
+        Math.abs(vStart - aStart) <= 0.3,
+        `expected aligned PTS after cached reopen, got video=${vStart} audio=${aStart}`
+      );
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('skips auto-sync during the 10 minute cached timeout', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-timeout-sync');
+    mkdirSync(cacheRoot, { recursive: true });
+    const updatedAt = Date.now();
+    writeFileSync(
+      join(cacheRoot, 'sync-offsets.json'),
+      JSON.stringify([
+        ['release-timeout', { offsetSec: 0, state: 'timeout', updatedAt }],
+      ])
+    );
+    const startedAt = Date.now();
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/video-long.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      syncCacheKey: 'release-timeout',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: false,
+      deferBackground: true,
+      autoSyncWaitMs: 6_000,
+      autoSyncTimeoutMs: 12_000,
+    });
+    const openedMs = Date.now() - startedAt;
+    try {
+      assert.ok(openedMs < 5_000, `cached timeout should skip waiting, took ${openedMs}ms`);
+      const index = JSON.parse(
+        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+      ) as { audioOffsetSec?: number };
+      assert.equal(index.audioOffsetSec, undefined);
+      const cached = readSyncCacheRows(cacheRoot).find(
+        ([key]) => key === 'release-timeout'
+      )?.[1];
+      assert.ok(cached);
+      assert.equal(cached.state, 'timeout');
+      assert.equal(cached.updatedAt, updatedAt);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('expires the cached auto-sync timeout after 10 minutes and retries detection', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-expired-timeout');
+    mkdirSync(cacheRoot, { recursive: true });
+    writeFileSync(
+      join(cacheRoot, 'sync-offsets.json'),
+      JSON.stringify([
+        [
+          'release-expired',
+          {
+            offsetSec: 0,
+            state: 'timeout',
+            updatedAt: Date.now() - 11 * 60 * 1000,
+          },
+        ],
+      ])
+    );
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/video-long.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      syncCacheKey: 'release-expired',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: false,
+      deferBackground: true,
+      autoSyncWaitMs: 0,
+      autoSyncTimeoutMs: 12_000,
+    });
+    try {
+      const cached = await waitForSyncCacheEntry(
+        cacheRoot,
+        'release-expired',
+        (entry) =>
+          entry.state === 'ok' && Math.abs(entry.offsetSec - -4.0) <= 0.2
+      );
+      assert.ok(Math.abs(cached.offsetSec - -4.0) <= 0.2);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('keeps a legacy ok offset entry usable for 30 days', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-legacy-ok');
+    mkdirSync(cacheRoot, { recursive: true });
+    const updatedAt = Date.now() - 20 * 24 * 60 * 60 * 1000;
+    writeFileSync(
+      join(cacheRoot, 'sync-offsets.json'),
+      JSON.stringify([
+        ['release-legacy', { offsetSec: 1.75, updatedAt }],
+      ])
+    );
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/video-long.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      syncCacheKey: 'release-legacy',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: false,
+      deferBackground: true,
+      autoSyncWaitMs: 0,
+      autoSyncTimeoutMs: 12_000,
+    });
+    try {
+      const index = JSON.parse(
+        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+      ) as { audioOffsetSec?: number };
+      assert.equal(index.audioOffsetSec, 1.75);
+    } finally {
+      await session.close();
+    }
   });
 });

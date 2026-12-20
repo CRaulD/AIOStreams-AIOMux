@@ -52,6 +52,8 @@ const DEFAULT_JOB_TIMEOUT_MS = 180_000;
 const FIRST_SEGMENT_TIMEOUT_MS = 25_000;
 // Dexter 4K+1080p matched in 8.0s on a good run and timed out on the next; 8s left no margin.
 const AUTO_SYNC_TIMEOUT_MS = 14_000;
+/** Playlist open waits at most this long for auto-sync, then plays with the last known offset. */
+const AUTO_SYNC_CRITICAL_WAIT_MS = 6_000;
 const DEFAULT_BACKGROUND_SECONDS = 120;
 const BACKGROUND_POLL_MS = 100;
 const KEY_DIR = /^[0-9a-f]{64}$/;
@@ -91,6 +93,10 @@ export interface HlsSessionOptions {
   audioOffsetSec?: number;
   /** Stable release key (independent of expiring URL tokens) to reuse confirmed sync offsets across restarts. */
   syncCacheKey?: string;
+  /** Max time playlist open waits for auto-sync before deferring it to background. Defaults to 6s. */
+  autoSyncWaitMs?: number;
+  /** Wall-clock cap for auto-sync detection (including the background run). Defaults to 14s. */
+  autoSyncTimeoutMs?: number;
 }
 
 let activeHlsCriticalOps = 0;
@@ -167,6 +173,8 @@ interface SegmentMeta {
   end: number;
   bytes: number;
   lastAccess: number;
+  /** Offset used when this segment was generated; missing on legacy cache entries. */
+  offsetSec?: number;
 }
 
 /** No URLs, headers or absolute paths are stored: the directory name is the key. */
@@ -210,6 +218,10 @@ interface SessionContext {
   explicitAudioOffsetSec?: number;
   syncCacheKey?: string;
   audioOffsetSec: number;
+  autoSyncWaitMs: number;
+  autoSyncTimeoutMs: number;
+  /** Background auto-sync still running after the first open; awaited on close. */
+  deferredSync?: Promise<void>;
   prefetch: boolean;
   prefetchAhead: number;
   readTimeoutMs: number;
@@ -309,14 +321,29 @@ function canonicalHeaders(headers: Record<string, string>): [string, string][] {
   return [...byName.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
+type SyncOffsetCacheState = 'ok' | 'timeout';
+
 interface SyncOffsetCacheEntry {
   offsetSec: number;
   incompatibleCut?: boolean;
+  /** `ok` (including confirmed incompatible cut) or short-lived `timeout`. Missing = legacy ok. */
+  state?: SyncOffsetCacheState;
   updatedAt: number;
 }
 
 const SYNC_OFFSET_CACHE_MAX = 500;
 const SYNC_OFFSET_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SYNC_OFFSET_TIMEOUT_TTL_MS = 10 * 60 * 1000;
+
+function syncOffsetCacheTtlMs(entry: SyncOffsetCacheEntry): number {
+  return entry.state === 'timeout'
+    ? SYNC_OFFSET_TIMEOUT_TTL_MS
+    : SYNC_OFFSET_CACHE_TTL_MS;
+}
+
+function sameOffsetSec(a: number, b: number): boolean {
+  return Math.abs(a - b) < 1e-6;
+}
 
 function parseSyncOffsetRows(
   raw: string,
@@ -331,17 +358,33 @@ function parseSyncOffsetRows(
   if (!Array.isArray(parsed)) return null;
   const map = new Map<string, SyncOffsetCacheEntry>();
   for (const row of parsed.slice(-SYNC_OFFSET_CACHE_MAX)) {
+    if (!Array.isArray(row) || typeof row[0] !== 'string') continue;
+    const rawEntry = row[1] as Partial<SyncOffsetCacheEntry> | null;
     if (
-      Array.isArray(row) &&
-      typeof row[0] === 'string' &&
-      row[1] &&
-      typeof row[1] === 'object' &&
-      typeof (row[1] as SyncOffsetCacheEntry).offsetSec === 'number' &&
-      Number.isFinite((row[1] as SyncOffsetCacheEntry).offsetSec) &&
-      typeof (row[1] as SyncOffsetCacheEntry).updatedAt === 'number' &&
-      now - (row[1] as SyncOffsetCacheEntry).updatedAt <= SYNC_OFFSET_CACHE_TTL_MS
+      !rawEntry ||
+      typeof rawEntry !== 'object' ||
+      typeof rawEntry.offsetSec !== 'number' ||
+      !Number.isFinite(rawEntry.offsetSec) ||
+      typeof rawEntry.updatedAt !== 'number' ||
+      !Number.isFinite(rawEntry.updatedAt)
     ) {
-      map.set(row[0], row[1] as SyncOffsetCacheEntry);
+      continue;
+    }
+    if (
+      rawEntry.state !== undefined &&
+      rawEntry.state !== 'ok' &&
+      rawEntry.state !== 'timeout'
+    ) {
+      continue;
+    }
+    const entry: SyncOffsetCacheEntry = {
+      offsetSec: rawEntry.offsetSec,
+      updatedAt: rawEntry.updatedAt,
+      ...(rawEntry.incompatibleCut === true ? { incompatibleCut: true } : {}),
+      ...(rawEntry.state ? { state: rawEntry.state } : {}),
+    };
+    if (now - entry.updatedAt <= syncOffsetCacheTtlMs(entry)) {
+      map.set(row[0], entry);
     }
   }
   return map;
@@ -559,8 +602,16 @@ function parseMetadata(raw: string): CacheMetadata | null {
     if (!seg || seg.index !== i || !isFiniteNumber(seg.start) || !isFiniteNumber(seg.end) || seg.end <= seg.start) return null;
     const bytes = seg.bytes;
     if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0 || !isFiniteNumber(seg.lastAccess)) return null;
+    if (seg.offsetSec !== undefined && !isFiniteNumber(seg.offsetSec)) return null;
     if (Math.abs(seg.start - meta.cuts[i]) > 1e-6 || Math.abs(seg.end - meta.cuts[i + 1]) > 1e-6) return null;
-    segments.push({ index: i, start: seg.start, end: seg.end, bytes, lastAccess: seg.lastAccess });
+    segments.push({
+      index: i,
+      start: seg.start,
+      end: seg.end,
+      bytes,
+      lastAccess: seg.lastAccess,
+      ...(isFiniteNumber(seg.offsetSec) ? { offsetSec: seg.offsetSec } : {}),
+    });
   }
   if (segments.length !== meta.cuts.length - 1) return null;
   for (let i = 1; i < meta.keyframes.length; i++) {
@@ -595,6 +646,21 @@ async function readMetadata(dir: string): Promise<CacheMetadata | null> {
 
 function writeMetadata(dir: string, meta: CacheMetadata): Promise<void> {
   return atomicWrite(path.join(dir, 'index.json'), JSON.stringify(meta));
+}
+
+/**
+ * A cached segment is reusable only when its timeline offset matches this
+ * session. Legacy files without a tag were produced with meta.audioOffsetSec.
+ */
+function segmentMatchesOffset(
+  meta: CacheMetadata,
+  seg: SegmentMeta | undefined,
+  offsetSec: number
+): boolean {
+  if (!seg) return false;
+  if (isFiniteNumber(seg.offsetSec)) return sameOffsetSec(seg.offsetSec, offsetSec);
+  const legacyOffset = isFiniteNumber(meta.audioOffsetSec) ? meta.audioOffsetSec : 0;
+  return sameOffsetSec(legacyOffset, offsetSec);
 }
 
 async function sizeOf(file: string): Promise<number> {
@@ -762,6 +828,7 @@ async function recordSegmentBytes(ctx: SessionContext, index: number, size: numb
     const now = Date.now();
     meta.segments[index].bytes = size;
     meta.segments[index].lastAccess = now;
+    meta.segments[index].offsetSec = ctx.audioOffsetSec;
     meta.lastAccess = now;
     meta.bytes = meta.segments.reduce((sum, seg) => sum + seg.bytes, 0);
     const previous = ctx.root.byKey.get(ctx.key) ?? 0;
@@ -1296,6 +1363,7 @@ class HlsSessionImpl implements HlsSession {
       await Promise.allSettled([...this.pending.values()]);
       await this.backgroundQueue.catch(() => undefined);
       await this.backgroundDone?.catch(() => undefined);
+      await this.ctx.deferredSync?.catch(() => undefined);
       const jobsDir = path.join(this.ctx.dir, 'jobs');
       for (const name of await readdir(jobsDir).catch(() => [])) {
         await rm(path.join(jobsDir, name), { recursive: true, force: true });
@@ -1353,9 +1421,15 @@ class HlsSessionImpl implements HlsSession {
     try {
       const file = segmentFile(this.ctx.dir, index);
       const meta = await readMetadata(this.ctx.dir);
-      const segMeta = meta?.segments[index];
+      const seg = meta?.segments[index];
       const size = await sizeOf(file);
-      if (meta && segMeta && size > 0 && size === segMeta.bytes) {
+      if (
+        meta &&
+        seg &&
+        size > 0 &&
+        size === seg.bytes &&
+        segmentMatchesOffset(meta, seg, this.ctx.audioOffsetSec)
+      ) {
         this.counters.cacheHits++;
         this.counters.bytesServed += size;
         await touchSegment(this.ctx, index);
@@ -1481,7 +1555,11 @@ class HlsSessionImpl implements HlsSession {
         let startIndex = -1;
         for (let index = 0; index <= lastIndex; index++) {
           const size = await sizeOf(segmentFile(this.ctx.dir, index));
-          if (size === 0 || size !== meta.segments[index]?.bytes) {
+          if (
+            size === 0 ||
+            size !== meta.segments[index]?.bytes ||
+            !segmentMatchesOffset(meta, meta.segments[index], this.ctx.audioOffsetSec)
+          ) {
             startIndex = index;
             break;
           }
@@ -1508,7 +1586,12 @@ class HlsSessionImpl implements HlsSession {
     let startIndex = lastIndex + 1; // target became cached while the restart waited
     for (let i = index; i <= lastIndex; i++) {
       const size = await sizeOf(segmentFile(this.ctx.dir, i));
-      if (size === 0 || size !== meta?.segments[i]?.bytes) {
+      if (
+        size === 0 ||
+        size !== meta?.segments[i]?.bytes ||
+        !meta ||
+        !segmentMatchesOffset(meta, meta.segments[i], this.ctx.audioOffsetSec)
+      ) {
         startIndex = i;
         break;
       }
@@ -1945,6 +2028,68 @@ class HlsSessionImpl implements HlsSession {
   }
 }
 
+function nextSyncOffsetCacheEntry(
+  detected: { offsetSec: number; incompatibleCut?: boolean } | null
+): SyncOffsetCacheEntry {
+  if (detected === null) {
+    // Short-lived negative cache so every reopen does not wait for the same
+    // stalled detection; a confirmed 0 (including an incompatible cut) is ok.
+    return { offsetSec: 0, state: 'timeout', updatedAt: Date.now() };
+  }
+  return {
+    offsetSec: detected.offsetSec,
+    ...(detected.incompatibleCut ? { incompatibleCut: true } : {}),
+    state: 'ok',
+    updatedAt: Date.now(),
+  };
+}
+
+/** Persist a detection outcome for future opens without touching the live session's offset. */
+async function writeSyncOutcomeForFutureOpens(
+  ctx: SessionContext,
+  detected: { offsetSec: number; incompatibleCut?: boolean } | null
+): Promise<void> {
+  await withLock(ctx.root, async () => {
+    if (ctx.lifetime.signal.aborted) return;
+    await writeSyncOffsetCache(
+      ctx.root.dir,
+      ctx.syncCacheKey,
+      nextSyncOffsetCacheEntry(detected)
+    );
+  });
+}
+
+/**
+ * Record a confirmed offset in index.json before the session is exposed. Stale
+ * cached segments from a different offset are dropped so aligned audio is served.
+ */
+async function applyConfirmedOffsetBeforeSession(
+  ctx: SessionContext,
+  meta: CacheMetadata,
+  offsetSec: number
+): Promise<CacheMetadata> {
+  return withLock(ctx.root, async () => {
+    const fresh = (await readMetadata(ctx.dir)) ?? meta;
+    const previousOffset = isFiniteNumber(fresh.audioOffsetSec)
+      ? fresh.audioOffsetSec
+      : 0;
+    fresh.audioOffsetSec = offsetSec;
+    if (!sameOffsetSec(previousOffset, offsetSec) && fresh.bytes > 0) {
+      await rm(path.join(ctx.dir, 'segments'), { recursive: true, force: true }).catch(() => undefined);
+      for (const seg of fresh.segments) {
+        seg.bytes = 0;
+        seg.offsetSec = undefined;
+      }
+      const previousBytes = ctx.root.byKey.get(ctx.key) ?? 0;
+      fresh.bytes = 0;
+      ctx.root.byKey.set(ctx.key, 0);
+      ctx.root.bytes = Math.max(0, ctx.root.bytes - previousBytes);
+    }
+    await writeMetadata(ctx.dir, fresh);
+    return fresh;
+  });
+}
+
 /** Stale jobs are never trusted; a crash can leave partial MPEG-TS files. */
 async function prepareContent(
   ctx: SessionContext,
@@ -2071,8 +2216,28 @@ async function prepareContent(
       ctx.audioOffsetSec = ctx.explicitAudioOffsetSec;
     } else if (typeof meta.audioOffsetSec === 'number' && Number.isFinite(meta.audioOffsetSec)) {
       ctx.audioOffsetSec = meta.audioOffsetSec;
+    } else if (cachedReleaseSync?.state === 'timeout') {
+      ctx.audioOffsetSec = 0;
+      logger.info(
+        {
+          cachedAt: cachedReleaseSync.updatedAt,
+          retryAfterMs: SYNC_OFFSET_TIMEOUT_TTL_MS,
+        },
+        'HLS auto-sync skipped (cached timeout)'
+      );
     } else if (cachedReleaseSync) {
       ctx.audioOffsetSec = cachedReleaseSync.offsetSec;
+      meta = await applyConfirmedOffsetBeforeSession(
+        ctx,
+        meta,
+        cachedReleaseSync.offsetSec
+      ).catch((error) => {
+        logger.warn(
+          { error: safeMessage(error, ctx) },
+          'HLS auto-sync could not persist release cache offset'
+        );
+        return meta;
+      });
       logger.info(
         {
           offsetSec: cachedReleaseSync.offsetSec,
@@ -2086,7 +2251,9 @@ async function prepareContent(
       Math.abs(meta.duration - ctx.audioDurationSec) <=
         Math.min(150, Math.max(90, Math.round(meta.duration * 0.015)))
     ) {
-      const detected = await detectAvOffsetSec({
+      const videoDurationSec = meta.duration;
+      const audioDurationSec = ctx.audioDurationSec;
+      const detectedPromise = detectAvOffsetSec({
         video:
           ctx.hlsVideoSegments && ctx.hlsVideoProxy
             ? {
@@ -2102,45 +2269,96 @@ async function prepareContent(
               },
         audioUrl: ctx.audioUrl,
         audioDurationSec: ctx.audioDurationSec,
-        timeoutMs: Math.min(ctx.readTimeoutMs, AUTO_SYNC_TIMEOUT_MS),
+        timeoutMs: Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs),
         signal: ctx.lifetime.signal,
       }).catch(() => null);
-      const offsetSec = detected?.offsetSec ?? 0;
-      logger.info(
-        {
-          videoDurationSec: Math.round(meta.duration * 100) / 100,
-          audioDurationSec: Math.round(ctx.audioDurationSec * 100) / 100,
-          detected: detected !== null,
-          offsetSec,
-          confidence: detected?.confidence,
-          incompatibleCut: detected?.incompatibleCut,
-        },
-        'HLS auto-sync result'
-      );
-      ctx.audioOffsetSec = offsetSec;
-      // Only persist audioOffsetSec when detection actually succeeded so a transient
-      // timeout never permanently pins offset=0 in index.json for future opens.
-      if (detected !== null) {
-        await withLock(root, async () => {
-          const fresh = (await readMetadata(dir)) ?? meta!;
-          fresh.audioOffsetSec = offsetSec;
-          if (offsetSec !== 0 && fresh.bytes > 0) {
-            // Drop stale pre-sync cached segments so playback serves the aligned audio.
-            await rm(path.join(dir, 'segments'), { recursive: true, force: true }).catch(() => undefined);
-            for (const seg of fresh.segments) seg.bytes = 0;
-            const previous = root.byKey.get(key) ?? 0;
-            fresh.bytes = 0;
-            root.byKey.set(key, 0);
-            root.bytes = Math.max(0, root.bytes - previous);
+      let waitTimer: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        detectedPromise.then((detected) => ({
+          settled: true as const,
+          detected,
+        })),
+        new Promise<{ settled: false }>((resolve) => {
+          waitTimer = setTimeout(
+            () => resolve({ settled: false }),
+            ctx.autoSyncWaitMs
+          );
+          waitTimer.unref?.();
+        }),
+      ]).finally(() => {
+        if (waitTimer) clearTimeout(waitTimer);
+      });
+      const logOutcome = (
+        detected: { offsetSec: number; confidence?: number; incompatibleCut?: boolean } | null,
+        deferred: boolean
+      ): void => {
+        logger.info(
+          {
+            videoDurationSec: Math.round(videoDurationSec * 100) / 100,
+            audioDurationSec: Math.round(audioDurationSec * 100) / 100,
+            detected: detected !== null,
+            offsetSec: detected?.offsetSec ?? 0,
+            confidence: detected?.confidence,
+            incompatibleCut: detected?.incompatibleCut,
+            deferred,
+          },
+          'HLS auto-sync result'
+        );
+      };
+
+      if (outcome.settled) {
+        const detected = outcome.detected;
+        const offsetSec = detected?.offsetSec ?? 0;
+        ctx.audioOffsetSec = offsetSec;
+        logOutcome(detected, false);
+        try {
+          // Only persist audioOffsetSec when detection succeeded so a timeout
+          // never permanently pins offset=0 in index.json for future opens.
+          if (detected !== null) {
+            meta = await applyConfirmedOffsetBeforeSession(ctx, meta, offsetSec);
           }
-          await writeMetadata(dir, fresh);
-          await writeSyncOffsetCache(root.dir, ctx.syncCacheKey, {
-            offsetSec,
-            incompatibleCut: detected.incompatibleCut,
-            updatedAt: Date.now(),
+          await writeSyncOutcomeForFutureOpens(ctx, detected);
+        } catch (error) {
+          logger.warn(
+            { error: safeMessage(error, ctx) },
+            'HLS auto-sync result could not be persisted'
+          );
+        }
+      } else {
+        // Player watchdog is ~20s: deliver the stream now with the last known
+        // offset (0 when none is confirmed) and cache the result in background
+        // for the next open instead of blocking playback or hot-patching mid-play.
+        ctx.audioOffsetSec = 0;
+        logger.info(
+          {
+            waitMs: ctx.autoSyncWaitMs,
+            videoDurationSec: Math.round(videoDurationSec * 100) / 100,
+            audioDurationSec: Math.round(audioDurationSec * 100) / 100,
+          },
+          'HLS auto-sync deferred to background'
+        );
+        ctx.deferredSync = detectedPromise
+          .then(async (detected) => {
+            if (ctx.lifetime.signal.aborted) return;
+            logOutcome(detected, true);
+            await writeSyncOutcomeForFutureOpens(ctx, detected);
+            logger.info(
+              {
+                detected: detected !== null,
+                offsetSec: detected?.offsetSec ?? 0,
+                incompatibleCut: detected?.incompatibleCut,
+              },
+              'HLS auto-sync cached for next open'
+            );
+          })
+          .catch((error) => {
+            if (!ctx.lifetime.signal.aborted) {
+              logger.warn(
+                { error: safeMessage(error, ctx) },
+                'HLS auto-sync background task failed'
+              );
+            }
           });
-          meta = fresh;
-        });
       }
     } else {
       logger.info(
@@ -2162,7 +2380,7 @@ async function prepareContent(
 
     const session = new HlsSessionImpl(
       ctx,
-      meta.segments.map(({ index, start, end }) => ({ index, start, end }))
+      meta!.segments.map(({ index, start, end }) => ({ index, start, end }))
     );
     if (!ctx.deferBackground) {
       await session.startBackground();
@@ -2216,6 +2434,18 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
   });
 
   const audioRetryMaxWaitMs = options.audioRetryMaxWaitMs ?? 5_500;
+  const autoSyncWaitMs =
+    typeof options.autoSyncWaitMs === 'number' &&
+    Number.isFinite(options.autoSyncWaitMs) &&
+    options.autoSyncWaitMs >= 0
+      ? options.autoSyncWaitMs
+      : AUTO_SYNC_CRITICAL_WAIT_MS;
+  const autoSyncTimeoutMs =
+    typeof options.autoSyncTimeoutMs === 'number' &&
+    Number.isFinite(options.autoSyncTimeoutMs) &&
+    options.autoSyncTimeoutMs > 0
+      ? options.autoSyncTimeoutMs
+      : AUTO_SYNC_TIMEOUT_MS;
   const ctx: SessionContext = {
     root,
     key,
@@ -2235,6 +2465,8 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
       options.audioOffsetSec !== undefined && Number.isFinite(options.audioOffsetSec)
         ? options.audioOffsetSec
         : 0,
+    autoSyncWaitMs,
+    autoSyncTimeoutMs,
     prefetch: options.prefetch ?? false,
     prefetchAhead: clampPrefetchAhead(options.prefetchAhead),
     readTimeoutMs,

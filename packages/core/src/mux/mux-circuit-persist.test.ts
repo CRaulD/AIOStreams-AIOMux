@@ -133,10 +133,19 @@ describe('mux circuit persistence', () => {
     assert.equal(second.audio.url, good.url);
 
     const secondOpened = opened.slice(openedBeforeSecond);
-    assert.deepEqual(
-      secondOpened.filter((url) => url.startsWith('https://dead.audio.test/')),
-      [],
-      `deferred dead origin must not be reopened: ${JSON.stringify(secondOpened)}`
+    // Audio circuit role is isolated from video: the dead host may still be
+    // opened by video-probe batches, but the deferred origin must not receive
+    // another audio probe (a3 is only reachable through audio selection here).
+    assert.ok(
+      !secondOpened.includes(bad[2].url!),
+      `deferred dead audio candidate was reopened: ${JSON.stringify(secondOpened)}`
+    );
+    const deadOpens = secondOpened.filter((url) =>
+      url.startsWith('https://dead.audio.test/')
+    );
+    assert.ok(
+      deadOpens.length <= 2,
+      `deferred dead audio origin should only appear in the video batch: ${JSON.stringify(secondOpened)}`
     );
     assert.ok(
       secondOpened.includes(good.url),

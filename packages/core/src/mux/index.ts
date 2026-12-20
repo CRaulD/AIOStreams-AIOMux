@@ -37,26 +37,48 @@ const logger = createLogger('mux');
 
 const MUX_TTL_MS = 10 * 60 * 1000;
 const HLS_MUX_TTL_MS = 6 * 60 * 60 * 1000;
-// Player startup watchdog is ~20s: a slow-to-open host must fail fast so the
-// next candidate confirms inside that window instead of stalling the playlist.
-const PROBE_TIMEOUT_MS = 5_000;
-const AUDIO_PROBE_TIMEOUT_MS = 3_500;
+function envPositiveMs(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+// Player startup watchdog is ~20s: slow origins must fail inside the 10s
+// global selection deadline so the next batch/candidate can still confirm.
+// Defaults keep measured legitimate successes (open ~3.5s, probe ~3.5s).
+const AUDIO_PROBE_TIMEOUT_MS = envPositiveMs('MUX_AUDIO_PROBE_TIMEOUT_MS', 5_000);
 /** Opening only learns size/range; it must not eat the probe's budget. */
-const OPEN_TIMEOUT_MS = 3_500;
-/** First video batch must finish well inside the 6-12s list wait budget so Batch 2 can still confirm. */
-const FIRST_VIDEO_OPEN_TIMEOUT_MS = 4_500;
+const OPEN_TIMEOUT_MS = envPositiveMs('MUX_OPEN_TIMEOUT_MS', 4_000);
+/** First video batch must finish well inside the 10s selection deadline so Batch 2 can still confirm. */
+const FIRST_VIDEO_OPEN_TIMEOUT_MS = envPositiveMs('MUX_OPEN_TIMEOUT_MS', 4_000);
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
 const MAX_AUDIO_INFLIGHT_PER_ORIGIN = 2;
-const VIDEO_PROBE_TIMEOUT_MS = 3_500;
+const VIDEO_PROBE_TIMEOUT_MS = envPositiveMs('MUX_VIDEO_PROBE_TIMEOUT_MS', 4_000);
 /** Grace for a better-ranked video candidate before a faster SDR sibling wins. */
 const VIDEO_PREFERENCE_GRACE_MS = 1_200;
 const DURATION_MATCH_TOLERANCE_S = 2;
 /** Wait for a duration-matching sibling before accepting a confirmed mismatch. */
 const AUDIO_DURATION_GRACE_MS = 1_200;
-// Open (<=5s) and audio ffprobe (<=3.5s) run in sequence; cap combined candidate
-// wait at 6.5s so stalled donors free their origin slot quickly for healthy backups.
-const AUDIO_CANDIDATE_TIMEOUT_MS = 6_500;
+// Open (<=4s) and audio ffprobe (<=5s) run in sequence; cap combined candidate
+// wait at 9s so stalled donors free their origin slot quickly for healthy backups.
+const AUDIO_CANDIDATE_TIMEOUT_MS = envPositiveMs('MUX_AUDIO_CANDIDATE_TIMEOUT_MS', 9_000);
+/** Below this remaining selection deadline, local probe timers clamp so failures settle before it. */
+const ADAPTIVE_BUDGET_MIN_MS = 1_000;
+/** Headroom before the global deadline for diagnostics and abort cleanup. */
+const DEADLINE_RESERVE_MS = 150;
+
+function clampTimeoutToDeadline(
+  baseMs: number,
+  deadlineAt: number | undefined
+): number {
+  if (deadlineAt === undefined) return baseMs;
+  const remaining = deadlineAt - Date.now();
+  // Very short deadlines (tests/caller caps) stay owned by the global abort.
+  if (remaining < ADAPTIVE_BUDGET_MIN_MS) return baseMs;
+  return Math.max(250, Math.min(baseMs, remaining - DEADLINE_RESERVE_MS));
+}
 const AUDIO_QUALITY_GRACE_MS = 1_000;
 const MAX_AUDIO_DURATION_DIFF_S = 90;
 const MAX_UNLABELLED_AUDIO_DURATION_DIFF_S = 15;
@@ -1039,10 +1061,12 @@ async function probeRealResolution(
   stream: ParsedStream,
   parentSignal?: AbortSignal,
   opened?: Set<string>,
-  openTimeoutMs: number = OPEN_TIMEOUT_MS
+  openTimeoutMs: number = OPEN_TIMEOUT_MS,
+  deadlineAt?: number
 ): Promise<number | null> {
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
+  const openBudgetMs = clampTimeoutToDeadline(openTimeoutMs, deadlineAt);
   // A reuse path always returns below, before the input is read.
   let input!: Awaited<ReturnType<typeof openProbedInput>>;
   const cached = probeResolutionCache.get(url);
@@ -1058,7 +1082,7 @@ async function probeRealResolution(
   if (!reuseCache) {
     // A cold CDN spent the old shared 8s opening the file, so ffprobe started
     // already aborted; only the probe is on that clock now.
-    const openTimeout = setTimeout(() => controller.abort(), openTimeoutMs);
+    const openTimeout = setTimeout(() => controller.abort(), openBudgetMs);
     const openStarted = Date.now();
     mergeSnapshot(url, {
       openFailed: null,
@@ -1109,7 +1133,7 @@ async function probeRealResolution(
       try {
         hlsIndex = await extractHlsVideoIndex(input.file.hlsUrl, {
           headers: hlsVideoHeaders,
-          timeoutMs: Math.min(openTimeoutMs, 5_000),
+          timeoutMs: Math.min(openBudgetMs, 5_000),
           signal,
         });
       } catch (error) {
@@ -1139,7 +1163,8 @@ async function probeRealResolution(
     });
     return track ? track.height || null : 0;
   }
-  const timeout = setTimeout(() => controller.abort(), VIDEO_PROBE_TIMEOUT_MS);
+  const probeTimeoutMs = clampTimeoutToDeadline(VIDEO_PROBE_TIMEOUT_MS, deadlineAt);
+  const timeout = setTimeout(() => controller.abort(), probeTimeoutMs);
   const probeStarted = Date.now();
   let result: number | null = null;
   try {
@@ -1155,7 +1180,7 @@ async function probeRealResolution(
               undefined,
               true
             ),
-          { timeoutMs: VIDEO_PROBE_TIMEOUT_MS }
+          { timeoutMs: probeTimeoutMs }
         ).then((info) =>
           info ? { ...info, duration: hlsIndex.duration } : undefined
         )
@@ -1389,7 +1414,8 @@ async function selectVideoWithProbe(
   signal?: AbortSignal,
   opened?: Set<string>,
   preferenceGraceMs = 0,
-  preserveOrder = false
+  preserveOrder = false,
+  deadlineAt?: number
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -1470,13 +1496,19 @@ async function selectVideoWithProbe(
         graceTimer.unref();
       }
     };
-    const batchOpenTimeoutMs = (attempted - batch.length) === 0 ? FIRST_VIDEO_OPEN_TIMEOUT_MS : OPEN_TIMEOUT_MS;
+    const batchOpenTimeoutMs = clampTimeoutToDeadline(
+      (attempted - batch.length) === 0
+        ? FIRST_VIDEO_OPEN_TIMEOUT_MS
+        : OPEN_TIMEOUT_MS,
+      deadlineAt
+    );
     const probes = batch.map((s, index) => {
       const probing = probeRealResolution(
         s,
         controller.signal,
         opened,
-        batchOpenTimeoutMs
+        batchOpenTimeoutMs,
+        deadlineAt
       ).then(
         (real) => ({
           stream: s,
@@ -1870,8 +1902,11 @@ async function probeAudioTrackIndex(
   language?: string,
   trustedAudioAddons: string[] = [],
   parentSignal?: AbortSignal,
-  opened?: Set<string>
+  opened?: Set<string>,
+  deadlineAt?: number
 ): Promise<AudioTrackProbe> {
+  const openBudgetMs = clampTimeoutToDeadline(OPEN_TIMEOUT_MS, deadlineAt);
+  const probeBudgetMs = clampTimeoutToDeadline(AUDIO_PROBE_TIMEOUT_MS, deadlineAt);
   const preferred = preferredLanguagesOf(languages, language);
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
@@ -1899,7 +1934,7 @@ async function probeAudioTrackIndex(
   let hlsIndex: HlsVideoIndexResult | undefined;
   let hlsVideoHeaders: Record<string, string> | undefined;
   if (!reuseCache) {
-    const openTimeout = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
+    const openTimeout = setTimeout(() => controller.abort(), openBudgetMs);
     const openStarted = Date.now();
     mergeSnapshot(url, {
       openFailed: null,
@@ -1956,7 +1991,7 @@ async function probeAudioTrackIndex(
     mergeSnapshot(url, { cached: true });
     return cached;
   }
-  const timeout = setTimeout(() => controller.abort(), AUDIO_PROBE_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), probeBudgetMs);
   const probeStarted = Date.now();
   try {
     return await withLoopbackUrl(
@@ -2252,6 +2287,12 @@ async function selectMuxPairWithProbe(
 
   const diag = new MuxDiagnostics();
   const selectionStartedAt = Date.now();
+  const selectionDeadlineAt =
+    options.timeoutMs !== undefined &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? selectionStartedAt + options.timeoutMs
+      : undefined;
   const remainingWaitBudgetMs = (): number | undefined =>
     options.waitBudgetMs !== undefined && options.waitBudgetMs > 0
       ? options.waitBudgetMs - (Date.now() - selectionStartedAt)
@@ -2385,7 +2426,8 @@ async function selectMuxPairWithProbe(
         undefined,
         options.trustedAudioAddons,
         prewarmSignal,
-        opened
+        opened,
+        selectionDeadlineAt
       );
       prewarmInFlight.set(audio.url!, p);
       p.then(
@@ -2430,7 +2472,8 @@ async function selectMuxPairWithProbe(
       undefined,
       options.trustedAudioAddons,
       signal,
-      opened
+      opened,
+      selectionDeadlineAt
     );
   };
   try {
@@ -2445,7 +2488,8 @@ async function selectMuxPairWithProbe(
     options.signal,
     opened,
     videoGraceMs,
-    Boolean(options.preserveVideoOrder)
+    Boolean(options.preserveVideoOrder),
+    selectionDeadlineAt
   );
   if (!video) {
     diag.emit('no_video');
@@ -2656,6 +2700,8 @@ async function selectMuxPairWithProbe(
   const inFlight = new Map<ParsedStream, Promise<void>>();
   const inFlightOrigins = new Map<string, number>();
   const inFlightControllers = new Map<ParsedStream, AbortController>();
+  /** Candidates aborted only because another audio winner settled; never strike them. */
+  const abortedForWinner = new Set<ParsedStream>();
   const results = new Map<ParsedStream, PromiseSettledResult<AudioTrackProbe>>();
   const confirmed: ParsedStream[] = [];
   let settledWinner: ParsedStream | null = null;
@@ -2667,6 +2713,7 @@ async function selectMuxPairWithProbe(
   const abortInFlightExcept = (keep?: ParsedStream | null) => {
     for (const [s, c] of inFlightControllers.entries()) {
       if (keep && s === keep) continue;
+      if (!results.has(s)) abortedForWinner.add(s);
       try { c.abort(); } catch { /* noop */ }
     }
   };
@@ -2761,7 +2808,10 @@ async function selectMuxPairWithProbe(
     const onParentAbort = () => controller.abort(options.signal?.reason);
     if (options.signal?.aborted) onParentAbort();
     else options.signal?.addEventListener('abort', onParentAbort, { once: true });
-    const timeout = setTimeout(() => controller.abort(new Error('audio_candidate_timeout')), AUDIO_CANDIDATE_TIMEOUT_MS);
+    const timeout = setTimeout(
+      () => controller.abort(new Error('audio_candidate_timeout')),
+      clampTimeoutToDeadline(AUDIO_CANDIDATE_TIMEOUT_MS, selectionDeadlineAt)
+    );
     (timeout as any).unref?.();
     const probing = probeAudioTrack(audio, controller.signal);
     const wrapped = probing.then(
@@ -2791,8 +2841,9 @@ async function selectMuxPairWithProbe(
       },
       (reason) => {
         results.set(audio, { status: 'rejected', reason });
-        // Do not strike an origin that was merely aborted because a winner already settled.
-        if (!settledWinner) {
+        // Do not strike an origin that was merely aborted because a winner
+        // settled or the whole selection hit its global deadline.
+        if (!settledWinner && !abortedForWinner.has(audio) && !options.signal?.aborted) {
           const kind =
             reason instanceof AudioTrackProbeError ? reason.reason : 'probe_failed';
           recordAudioCircuitOnce(audio, kind);
@@ -2860,6 +2911,7 @@ async function selectMuxPairWithProbe(
   } else {
     await Promise.allSettled([...inFlight.values()]);
   }
+  throwIfSelectionAborted(options.signal, diag);
 
   let winner = settledWinner ?? pickBestConfirmed();
 
@@ -3046,8 +3098,10 @@ async function selectMuxPairWithProbe(
           : undefined;
       diag.audio(audio, probe, statusOverride);
       if (result.status === 'rejected') {
-        const reason = result.reason instanceof AudioTrackProbeError ? result.reason.reason : 'probe_failed';
-        recordAudioCircuitOnce(audio, reason);
+        if (!abortedForWinner.has(audio) && !options.signal?.aborted) {
+          const reason = result.reason instanceof AudioTrackProbeError ? result.reason.reason : 'probe_failed';
+          recordAudioCircuitOnce(audio, reason);
+        }
       } else if (probe) {
         if (!probe.hasAudio) recordAudioCircuitOnce(audio, 'no_audio_track');
         else recordAudioCircuitOnce(audio, null);

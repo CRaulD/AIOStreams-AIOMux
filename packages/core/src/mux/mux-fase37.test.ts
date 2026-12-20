@@ -1251,4 +1251,68 @@ describe('first confirmed video in a batch (Fase 44)', () => {
     assert.equal(pair.video, video);
     assert.equal(pair.audio, ntscAudio);
   });
+
+  it('does not strike an audio origin for siblings aborted when a winner settles', async (t) => {
+    const video = stream('https://video.winner-abort.test/v.mkv', '2160p');
+    const slow = [0, 1, 2].map((i) =>
+      stream(`https://slow-abort.f44.test/${i}.mkv`, `${720 - i * 10}p`, true)
+    );
+    const fast = stream(
+      'https://fast-abort.f44.test/pt.mkv',
+      '240p',
+      true
+    );
+    const aborted: string[] = [];
+    mockProbes(t, (url, signal) => {
+      if (url === video.url) return media(true);
+      if (url === fast.url) return media(false, 'por');
+      if (url.includes('slow-abort.f44.test')) {
+        return pendingVideo(url, signal, aborted);
+      }
+      throw new Error(`unexpected probe: ${url}`);
+    });
+    const circuits = circuitEvents(t);
+
+    for (let i = 0; i < 3; i++) {
+      const pair = await selectMuxPairAsync([video, ...slow, fast], {
+        timeoutMs: 500,
+      });
+      assert.ok(pair);
+      assert.equal(pair.audio.url, fast.url);
+    }
+    assert.ok(aborted.length > 0, 'slow siblings should be aborted by winner');
+    assert.deepEqual(
+      circuits.filter((event) => event.role === 'audio'),
+      [],
+      'aborted audio siblings must not strike the origin'
+    );
+  });
+
+  it('does not strike an audio origin when the global deadline aborts selection', async (t) => {
+    const video = stream('https://video.dead-abort.test/v.mkv', '2160p');
+    const slow = [0, 1, 2].map((i) =>
+      stream(`https://slow-dead.f44.test/${i}.mkv`, `${720 - i * 10}p`, true)
+    );
+    const aborted: string[] = [];
+    mockProbes(t, (url, signal) => {
+      if (url === video.url) return media(true);
+      if (url.includes('slow-dead.f44.test')) {
+        return pendingVideo(url, signal, aborted);
+      }
+      throw new Error(`unexpected probe: ${url}`);
+    });
+    const circuits = circuitEvents(t);
+
+    await assert.rejects(
+      selectMuxPairAsync([video, ...slow], { timeoutMs: 150 }),
+      /deadline_exceeded/
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.ok(aborted.length > 0, 'deadline should abort in-flight audio probes');
+    assert.deepEqual(
+      circuits,
+      [],
+      'deadline aborts must not open or strike the audio circuit'
+    );
+  });
 });

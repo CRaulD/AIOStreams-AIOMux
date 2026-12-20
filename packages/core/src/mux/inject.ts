@@ -39,7 +39,8 @@ export async function injectMuxStreams(
   baseUrl: string
 ): Promise<ParsedStream[]> {
   const pair = await selectMuxPairAsync(
-    streams.filter((stream) => stream.addon.preset.type !== 'streammerge')
+    streams.filter((stream) => stream.addon.preset.type !== 'streammerge'),
+    { timeoutMs: streamMergeSelectionTimeoutMs(), parallelAudioPrewarm: true }
   );
   if (!pair) return streams;
 
@@ -168,15 +169,15 @@ export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
 }
 
 /** How long a pending selection keeps probing in the background. */
-export const STREAM_MERGE_SELECTION_TIMEOUT_MS = 120_000;
+export const STREAM_MERGE_SELECTION_TIMEOUT_MS = 10_000;
 /** Total listing budget the wait below is carved out of. */
 export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 20_000;
 export const STREAM_MERGE_LIST_MIN_WAIT_MS = 6_000;
 export const STREAM_MERGE_LIST_MAX_WAIT_MS = 12_000;
 const SELECTION_REUSE_TTL_MS = 45_000;
 const SELECTION_RETRY_DELAY_MS = 1_000;
-/** Only retry a null selection that failed fast; a long failure is a real miss. */
-const SELECTION_RETRY_MAX_FIRST_MS = 30_000;
+/** Only retry a null selection that failed fast; a near-deadline failure is a real miss. */
+const SELECTION_RETRY_MAX_FIRST_MS = 8_000;
 const SELECTION_REUSE_MAX_ENTRIES = 64;
 
 interface SelectionReuseEntry {
