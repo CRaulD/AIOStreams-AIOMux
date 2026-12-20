@@ -1338,4 +1338,166 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     assert.equal(calls.length, 2, 'sorter runs before inject and after');
     assert.ok(findMerge(sortedStreams));
   });
+
+  it('does not skip a native target-language video under best-of-both and labels the confirmed card', async (t) => {
+    setServerGate(t, true);
+    const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+    t.after(() => {
+      if (previousFlag === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
+    });
+    const base = 'https://best-of-both-inject.test';
+    const video = makeStream({
+      url: `${base}/video.mkv`,
+      filename: 'Movie.2160p.PT-BR.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        languages: ['Portuguese'],
+      }),
+    });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio.mkv`;
+    audio.parsedFile = parsedFile({
+      languages: ['Portuguese'],
+      audioTags: ['DD+', 'Atmos'],
+      audioChannels: ['5.1'],
+    });
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      return hlsFile(url);
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url: string) => {
+      if (url.endsWith('/video.mkv')) {
+        return {
+          chapters: false,
+          duration: 100,
+          tracks: [
+            { type: 'video', index: 0, width: 3840, height: 2160 },
+            {
+              type: 'audio',
+              index: 1,
+              language: 'por',
+              codec: 'ac3',
+              channels: 2,
+              channelLayout: 'stereo',
+              bitrate: 192000,
+            },
+          ],
+        };
+      }
+      return {
+        chapters: false,
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+            profile: 'Dolby Digital Plus + Dolby Atmos',
+          },
+        ],
+      };
+    });
+
+    const result = await injectStreamMergeStreams(
+      [video, audio],
+      'http://localhost:3000',
+      'Portuguese',
+      undefined,
+      false,
+      undefined,
+      undefined,
+      'hls',
+      { waitBudgetMs: 3_000, preserveVideoOrder: true, selectionTimeoutMs: 5_000 }
+    );
+    const merged = findMerge(result);
+    assert.ok(merged, 'external better audio must produce a confirmed card');
+    assert.ok(opened.includes(video.url!), 'native video must be probed, not skipped');
+    assert.ok(opened.includes(audio.url!), 'external audio must be probed');
+    const label = 'Portuguese · EAC3 Atmos 5.1';
+    assert.ok(merged!.parsedFile?.languages.includes(label));
+    assert.ok(merged!.originalDescription?.includes(`Audio ${label}`));
+    const ready = await resolveMerge(merged!);
+    assert.ok(ready);
+    assert.equal(ready.videoUrl, video.url);
+    assert.equal(ready.audioUrl, audio.url);
+  });
+
+  it('skips an unconfirmed pending HLS card under best-of-both while selection continues', async (t) => {
+    setServerGate(t, true);
+    const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+    t.after(() => {
+      if (previousFlag === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const base = 'https://best-of-both-pending.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio.mkv`;
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      await gate;
+      return hlsFile(url);
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url: string) =>
+      url.endsWith('/video.mkv')
+        ? {
+            chapters: false,
+            duration: 100,
+            tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+          }
+        : {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'ac3',
+                channels: 6,
+                channelLayout: '5.1',
+                bitrate: 448000,
+              },
+            ],
+          }
+    );
+    const sessionsBefore = new Set(
+      [...((muxRegistry as unknown as { sessions: Map<string, unknown> }).sessions.keys())]
+    );
+    try {
+      const result = await injectStreamMergeStreams(
+        [video, audio],
+        'http://localhost:3000',
+        'Portuguese',
+        undefined,
+        false,
+        undefined,
+        undefined,
+        'hls'
+      );
+      assert.equal(findMerge(result), undefined);
+      assert.deepEqual(result, [video, audio]);
+    } finally {
+      release();
+    }
+    const newSessionIds = [
+      ...((muxRegistry as unknown as { sessions: Map<string, unknown> }).sessions.keys()),
+    ].filter((id) => !sessionsBefore.has(id));
+    assert.equal(newSessionIds.length, 1);
+    const ready = await muxRegistry.resolve(newSessionIds[0]!);
+    assert.ok(ready);
+    assert.equal(ready.videoUrl, video.url);
+    assert.equal(ready.audioUrl, audio.url);
+  });
 });

@@ -6,7 +6,9 @@ import {
   isMergeVideoCandidate,
   muxRegistry,
   selectMuxPairAsync,
+  streamMergeBestOfBothEnabled,
   videoHasTargetLanguage,
+  type MuxAudioTrackDetails,
   type MuxPair,
   type StreamMergePoolOptions,
 } from './index.js';
@@ -101,13 +103,48 @@ function describeOrigin(stream: ParsedStream): string {
   return `${stream.addon.name}${service}: ${stream.filename ?? 'unknown'}`;
 }
 
+function formatAudioTrackDetails(
+  baseLabel: string,
+  details: MuxAudioTrackDetails | undefined
+): string {
+  if (!details) return baseLabel;
+  const codecNames: Record<string, string> = {
+    truehd: 'TrueHD',
+    eac3: 'EAC3',
+    'ec-3': 'EAC3',
+    ac3: 'AC3',
+    aac: 'AAC',
+    dts: 'DTS',
+    flac: 'FLAC',
+    opus: 'OPUS',
+  };
+  const codec = details.codec
+    ? codecNames[details.codec] ?? details.codec.toUpperCase()
+    : null;
+  const parts: string[] = [];
+  if (codec) parts.push(codec);
+  if (details.atmos && !(codec ?? '').toLowerCase().includes('atmos')) {
+    parts.push('Atmos');
+  }
+  if (details.channelLabel && details.channelLabel !== 'Unknown') {
+    parts.push(details.channelLabel);
+  } else if (details.channels) {
+    parts.push(`${details.channels}ch`);
+  }
+  return parts.length > 0 ? `${baseLabel} · ${parts.join(' ')}` : baseLabel;
+}
+
 export function buildClientMergeStream(
   pair: MuxPair,
   label: string,
   pinToTop = false
 ): ParsedStream {
   const { video, audio } = pair;
-  const audioHeaders = pair.audio.requestHeaders ?? pair.audio.responseHeaders;
+  const audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
+  const cardLabel =
+    streamMergeBestOfBothEnabled() && pair.audioTrack
+      ? formatAudioTrackDetails(label, pair.audioTrack)
+      : label;
   return {
     // Preserve every video-derived sort/SEL field, including precomputed scores.
     ...video,
@@ -122,14 +159,14 @@ export function buildClientMergeStream(
       audioTags: [],
       ...video.parsedFile,
       languages: [
-        ...new Set([...(video.parsedFile?.languages ?? []), label]),
+        ...new Set([...(video.parsedFile?.languages ?? []), cardLabel]),
       ],
     },
     addon: pinToTop
       ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
       : STREAM_MERGE_ADDON,
     originalName: 'AIOMux (client)',
-    originalDescription: `Video [${describeOrigin(video)}] + Audio ${label} [${describeOrigin(audio)}]. The player must support behaviorHints.audioUrl.`,
+    originalDescription: `Video [${describeOrigin(video)}] + Audio ${cardLabel} [${describeOrigin(audio)}]. The player must support behaviorHints.audioUrl.`,
     otherBehaviorHints: {
       ...video.otherBehaviorHints,
       audioUrl: audio.url!,
@@ -237,6 +274,7 @@ function buildSelectionReuseKey(
         trustedAudioAddons: trustedAudioAddons ?? null,
         poolOptions,
         preserveVideoOrder: Boolean(preserveVideoOrder),
+        bestOfBoth: streamMergeBestOfBothEnabled(),
       })
     )
     .digest('hex');
@@ -314,8 +352,15 @@ function buildServerOrHlsMergeStream(
   label: string,
   mode: 'server' | 'client' | 'hls',
   pinToTop: boolean,
-  confirmedAudio?: ParsedStream
+  confirmedAudio?: ParsedStream,
+  confirmedAudioTrack?: MuxAudioTrackDetails
 ): ParsedStream {
+  const cardLabel =
+    confirmedAudio &&
+    streamMergeBestOfBothEnabled() &&
+    confirmedAudioTrack
+      ? formatAudioTrackDetails(label, confirmedAudioTrack)
+      : label;
   return {
     // Preserve every video-derived sort/SEL field, including precomputed scores.
     ...video,
@@ -333,7 +378,7 @@ function buildServerOrHlsMergeStream(
       audioTags: [],
       ...video.parsedFile,
       languages: [
-        ...new Set([...(video.parsedFile?.languages ?? []), label]),
+        ...new Set([...(video.parsedFile?.languages ?? []), cardLabel]),
       ],
     },
     addon: pinToTop
@@ -341,7 +386,7 @@ function buildServerOrHlsMergeStream(
       : STREAM_MERGE_ADDON,
     originalName: 'AIOMux',
     originalDescription: confirmedAudio
-      ? `AIOMux ready: Video [${describeOrigin(video)}] + Audio ${label} [${describeOrigin(confirmedAudio)}].`
+      ? `AIOMux ready: Video [${describeOrigin(video)}] + Audio ${cardLabel} [${describeOrigin(confirmedAudio)}].`
       : `AIOMux pending: Video [${describeOrigin(video)}]. Audio ${label} will be strictly validated when playback starts; no pair is confirmed yet.`,
     // The session owns source headers/playback; do not leak donor alternatives.
     service: undefined,
@@ -466,8 +511,12 @@ export async function injectStreamMergeStreams(
   }
 
   // The winning video already carries the target audio: muxing would only add
-  // a ghost card, so keep the native stream.
-  if (videoHasTargetLanguage(video, preferred, language)) {
+  // a ghost card, so keep the native stream. Best-of-both instead probes its
+  // real track and only skips the card if that self track beats external donors.
+  if (
+    !streamMergeBestOfBothEnabled() &&
+    videoHasTargetLanguage(video, preferred, language)
+  ) {
     logger.info(
       {
         mode,
@@ -504,7 +553,12 @@ export async function injectStreamMergeStreams(
         timeoutMs: 15_000,
         parallelAudioPrewarm: true,
       });
-      if (!pair || videoHasTargetLanguage(pair.video, preferred, language)) {
+      if (
+        !pair ||
+        (streamMergeBestOfBothEnabled()
+          ? pair.video.url === pair.audio.url
+          : videoHasTargetLanguage(pair.video, preferred, language))
+      ) {
         logger.warn(
           { language: label },
           'client Stream Merge selection skipped (no pair or video already has the target language)'
@@ -706,7 +760,8 @@ export async function injectStreamMergeStreams(
         label,
         mode,
         pinToTop,
-        resolvedPair.audio
+        resolvedPair.audio,
+        resolvedPair.audioTrack
       );
       warmConfirmedHlsSession(baseUrl, sessionId);
       return options.onlyMerged ? [confirmed] : [...streams, confirmed];
@@ -739,6 +794,18 @@ export async function injectStreamMergeStreams(
     // Option A: never emit an unconfirmed pending HLS card that can fail with
     // 502 on click (e.g. when no target-language audio exists). The background
     // selection stays in selectionReuseCache so a quick refresh gets it immediately.
+    return streams;
+  }
+
+  if (streamMergeBestOfBothEnabled() && mode === 'hls') {
+    logger.info(
+      {
+        sessionId,
+        language: label,
+        videoFilename: video.filename,
+      },
+      'Stream Merge best-of-both skips unconfirmed pending card; selection continues in background'
+    );
     return streams;
   }
 

@@ -199,14 +199,26 @@ function toTrack(
       };
       return track;
     }
-    case 'audio':
+    case 'audio': {
+      const atmosText = [
+        stream.profile,
+        stream.tags?.title,
+        stream.tags?.handler_name,
+        ...(stream.side_data_list ?? []).map((data) => data.side_data_type),
+      ]
+        .filter(Boolean)
+        .join(' ');
       return {
         ...common,
         type: 'audio',
         channels: number(stream.channels),
         channelLayout: text(stream.channel_layout),
         sampleRate: number(stream.sample_rate),
+        ...(/atmos|\bjoc\b|joint object coding/i.test(atmosText)
+          ? { atmos: true }
+          : {}),
       };
+    }
     case 'subtitle':
       return { ...common, type: 'subtitle' };
     default:

@@ -1,4 +1,4 @@
-import { after, describe, it, mock } from 'node:test';
+import { after, describe, it, mock, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
@@ -3611,5 +3611,895 @@ describe('Stream Merge selection restore (Fase B)', () => {
     assert.equal(isMergeVideoCandidate(archiveDirect), false);
     assert.equal(isMergeVideoCandidate(archiveSootio), false);
     assert.equal(isMergeVideoCandidate(healthy), true);
+  });
+});
+
+describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
+  const base = 'https://bob.test';
+
+  function enableBestOfBoth(t: TestContext): void {
+    const previous = process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+    resetMuxProbeState();
+    t.after(() => {
+      if (previous === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      else process.env.STREAM_MERGE_BEST_OF_BOTH = previous;
+      resetMuxProbeState();
+    });
+  }
+
+  function boStream(
+    path: string,
+    options: {
+      filename?: string;
+      parsed?: Partial<NonNullable<ParsedStream['parsedFile']>>;
+      addonName?: string;
+      torrent?: ParsedStream['torrent'];
+    } = {}
+  ): ParsedStream {
+    return makeStream({
+      url: `${base}${path}`,
+      filename: options.filename ?? path.replace(/^\//, ''),
+      ...(options.torrent ? { torrent: options.torrent } : {}),
+      ...(options.addonName
+        ? { addon: { ...makeStream({}).addon, name: options.addonName } }
+        : {}),
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: [],
+        ...options.parsed,
+      },
+    });
+  }
+
+  function mockOpen(
+    t: TestContext,
+    sizes: Record<string, number> = {}
+  ): void {
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      let path = url;
+      try {
+        path = new URL(url).pathname;
+      } catch {
+        // keep raw
+      }
+      return {
+        file: {
+          size: sizes[path] ?? 17 * 1024 * 1024,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+  }
+
+  function mockMedia(
+    t: TestContext,
+    table: Record<
+      string,
+      | {
+          tracks: MediaInfoRecord['tracks'];
+          duration?: number;
+          delayMs?: number;
+        }
+      | ((url: string) => Promise<MediaInfoRecord | null>)
+    >
+  ): void {
+    t.mock.method(
+      muxProbe,
+      'mediaInfo',
+      async (_path: string, url: string) => {
+        let path = url;
+        try {
+          path = new URL(url).pathname;
+        } catch {
+          // keep raw
+        }
+        const entry = table[path];
+        if (!entry) throw new Error(`unexpected mediaInfo for ${path}`);
+        if (typeof entry === 'function') return entry(url);
+        if (entry.delayMs) {
+          await new Promise((resolve) => setTimeout(resolve, entry.delayMs));
+        }
+        return {
+          chapters: false,
+          ...(entry.duration !== undefined ? { duration: entry.duration } : {}),
+          tracks: entry.tracks,
+        } as MediaInfoRecord;
+      }
+    );
+  }
+
+  function videoTrack(height = 2160, width = 3840) {
+    return { type: 'video' as const, index: 0, width, height };
+  }
+
+  it('picks the best target track inside a donor and applies channel filters on the real track', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a-pt.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 192000,
+            default: true,
+          },
+          {
+            type: 'audio',
+            index: 1,
+            language: 'por',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1(side)',
+            bitrate: 768000,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const audio = boStream('/a-pt.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+'],
+      },
+    });
+
+    const best = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+    assert.ok(best);
+    assert.equal(best.audio, audio);
+    assert.equal(best.audioTrackIndex, 1);
+    assert.equal(best.audioTrack?.codec, 'eac3');
+    assert.equal(best.audioTrack?.channelLabel, '5.1');
+    assert.equal(best.audioTrack?.bitrate, 768000);
+
+    resetMuxProbeState();
+    const stereo = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+      filters: { audioChannels: { required: ['2.0'] } },
+    });
+    assert.ok(stereo);
+    assert.equal(stereo.audioTrackIndex, 0);
+    assert.equal(stereo.audioTrack?.codec, 'ac3');
+    assert.equal(stereo.audioTrack?.channelLabel, '2.0');
+  });
+
+  it('keeps the configured language above codec quality and supports any language', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/pt.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+      '/en.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'eng',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+            profile: 'Dolby Digital Plus + Dolby Atmos',
+            title: 'Atmos',
+          },
+        ],
+      },
+      '/es.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'spa',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 640000,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const pt = boStream('/pt.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD'],
+      },
+    });
+    const en = boStream('/en.mkv', {
+      filename: 'Movie.English.mkv',
+      parsed: {
+        languages: ['English'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+', 'Atmos'],
+      },
+    });
+    const es = boStream('/es.mkv', {
+      filename: 'Movie.Spanish.mkv',
+      parsed: {
+        languages: ['Spanish'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+'],
+      },
+    });
+
+    const ptPair = await selectMuxPairAsync([video, pt, en, es], {
+      language: 'Portuguese',
+    });
+    assert.ok(ptPair);
+    assert.equal(ptPair.audio, pt, 'language wins over English Atmos');
+    assert.equal(ptPair.audioTrack?.codec, 'ac3');
+
+    resetMuxProbeState();
+    const enPair = await selectMuxPairAsync([video, pt, en, es], {
+      language: 'English',
+    });
+    assert.ok(enPair);
+    assert.equal(enPair.audio, en);
+    assert.equal(enPair.audioTrack?.codec, 'eac3');
+    assert.equal(enPair.audioTrack?.atmos, true);
+
+    resetMuxProbeState();
+    const esPair = await selectMuxPairAsync([video, pt, en, es], {
+      language: 'Spanish',
+    });
+    assert.ok(esPair);
+    assert.equal(esPair.audio, es);
+    assert.equal(esPair.audioLanguage, 'Spanish');
+    assert.equal(esPair.audioTrack?.codec, 'eac3');
+  });
+
+  it('evaluates audio filters on the confirmed track, not only on release tags', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a-atmos.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+            profile: 'Dolby Digital Plus + Dolby Atmos',
+            title: 'Atmos',
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    // Metadata is empty, so the stream starts outside the strict pool; the
+    // confirmed Atmos track still satisfies the required filter.
+    const audio = boStream('/a-atmos.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: [],
+        audioTags: [],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+      filters: { audioCodecs: { required: ['Atmos'] } },
+    });
+    assert.ok(pair);
+    assert.equal(pair.audio, audio);
+    assert.equal(pair.audioTrack?.atmos, true);
+    assert.equal(pair.filterFallback?.audio, undefined);
+  });
+
+  it('falls back to the best available audio when no confirmed strict track passes the filters', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a-strict.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 192000,
+          },
+        ],
+      },
+      '/a-fallback.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const strict = boStream('/a-strict.mkv', {
+      filename: 'Movie.PT-BR.Strict.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+', 'Atmos'],
+      },
+    });
+    const fallback = boStream('/a-fallback.mkv', {
+      filename: 'Movie.PT-BR.Fallback.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+'],
+      },
+    });
+
+    const previousLevel = process.env.LOG_LEVEL;
+    setLogLevel('info');
+    const logLines: Record<string, unknown>[] = [];
+    const onLine = (record: { line: string }) => {
+      if (!record.line.includes('filter_fallback')) return;
+      try {
+        logLines.push(JSON.parse(record.line) as Record<string, unknown>);
+      } catch {
+        // ignore non-json lines
+      }
+    };
+    logRingBuffer.bus.on('line', onLine);
+    try {
+      const pair = await selectMuxPairAsync([video, strict, fallback], {
+        language: 'Portuguese',
+        filters: { audioCodecs: { required: ['Atmos'] } },
+      });
+      assert.ok(pair);
+      assert.equal(pair.audio, fallback, 'best available confirmed track wins');
+      assert.equal(pair.audioTrack?.codec, 'eac3');
+      assert.equal(pair.audioTrack?.channelLabel, '5.1');
+      assert.equal(pair.filterFallback?.audio, true);
+      const fallbackLog = logLines.find(
+        (line) => line.reason === 'filter_fallback' && line.role === 'audio'
+      );
+      assert.ok(fallbackLog, 'filter fallback must be logged');
+      assert.equal(fallbackLog!.filename, fallback.filename);
+    } finally {
+      logRingBuffer.bus.removeListener('line', onLine);
+      setLogLevel(previousLevel ?? 'error');
+    }
+  });
+
+  it('lets the winning video self audio compete with external donors', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v-self.mkv': {
+        duration: 100,
+        tracks: [
+          videoTrack(1080, 1920),
+          {
+            type: 'audio',
+            index: 1,
+            language: 'por',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+          },
+        ],
+      },
+      '/v-weak.mkv': {
+        duration: 100,
+        tracks: [
+          videoTrack(1080, 1920),
+          {
+            type: 'audio',
+            index: 1,
+            language: 'por',
+            codec: 'ac3',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 192000,
+          },
+        ],
+      },
+      '/a-weak.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 192000,
+          },
+        ],
+      },
+      '/a-strong.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+            profile: 'Dolby Digital Plus + Dolby Atmos',
+            title: 'Atmos',
+          },
+        ],
+      },
+    });
+    const video = boStream('/v-self.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const weak = boStream('/a-weak.mkv', {
+      filename: 'Movie.PT-BR.Weak.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['2.0'],
+        audioTags: ['DD'],
+      },
+    });
+
+    const selfWins = await selectMuxPairAsync([video, weak], {
+      language: 'Portuguese',
+    });
+    assert.ok(selfWins);
+    assert.equal(selfWins.video, video);
+    assert.equal(selfWins.audio, video);
+    assert.equal(selfWins.audioTrack?.codec, 'eac3');
+    assert.equal(selfWins.audioTrack?.channelLabel, '5.1');
+
+    resetMuxProbeState();
+    const weakSelfVideo = boStream('/v-weak.mkv', {
+      filename: 'Movie.1080p.WeakSelf.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const strong = boStream('/a-strong.mkv', {
+      filename: 'Movie.PT-BR.Strong.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+', 'Atmos'],
+      },
+    });
+    const externalWins = await selectMuxPairAsync([weakSelfVideo, strong], {
+      language: 'Portuguese',
+    });
+    assert.ok(externalWins);
+    assert.equal(externalWins.video, weakSelfVideo);
+    assert.equal(externalWins.audio, strong, 'better external audio replaces self');
+    assert.equal(externalWins.audioTrack?.codec, 'eac3');
+    assert.equal(externalWins.audioTrack?.atmos, true);
+  });
+
+  it('picks the best video by probed resolution and real file bitrate', async (t) => {
+    enableBestOfBoth(t);
+    const sizes = {
+      '/v-small.mkv': 4 * 1024 ** 3,
+      '/v-fake.mkv': 20 * 1024 ** 3,
+      '/v-large.mkv': 8 * 1024 ** 3,
+    };
+    mockOpen(t, sizes);
+    mockMedia(t, {
+      '/v-small.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/v-fake.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/v-large.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const metadata = {
+      resolution: '2160p',
+      quality: 'WEB-DL',
+      encode: 'HEVC',
+    };
+    const small = boStream('/v-small.mkv', {
+      filename: 'Movie.2160p.Small.mkv',
+      parsed: metadata,
+    });
+    const fake = boStream('/v-fake.mkv', {
+      filename: 'Movie.2160p.Fake.mkv',
+      parsed: metadata,
+    });
+    const large = boStream('/v-large.mkv', {
+      filename: 'Movie.2160p.Large.mkv',
+      parsed: metadata,
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([small, fake, large, audio], {
+      language: 'Portuguese',
+    });
+    assert.ok(pair);
+    assert.equal(pair.video, large);
+    assert.equal(pair.audio, audio);
+  });
+
+  it('falls back per role when no video passes filters or strict videos fail to probe', async (t) => {
+    enableBestOfBoth(t);
+    const sizes = {
+      '/v-a.mkv': 2 * 1024 ** 3,
+      '/v-b.mkv': 6 * 1024 ** 3,
+    };
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === '/v-dead.mkv') throw new Error('dead origin');
+      return {
+        file: {
+          size: sizes[path as keyof typeof sizes] ?? 17 * 1024 * 1024,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    mockMedia(t, {
+      '/v-a.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/v-b.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const videoA = boStream('/v-a.mkv', {
+      filename: 'Movie.1080p.A.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL' },
+    });
+    const videoB = boStream('/v-b.mkv', {
+      filename: 'Movie.1080p.B.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL' },
+    });
+    const deadStrict = boStream('/v-dead.mkv', {
+      filename: 'Movie.1080p.BluRay.mkv',
+      parsed: { resolution: '1080p', quality: 'BluRay' },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD'],
+      },
+    });
+
+    const emptyStrict = await selectMuxPairAsync([videoA, videoB, audio], {
+      language: 'Portuguese',
+      filters: { qualities: { required: ['BluRay'] } },
+    });
+    assert.ok(emptyStrict);
+    assert.equal(emptyStrict.video, videoB, 'higher real bitrate wins the relaxed pool');
+    assert.equal(emptyStrict.filterFallback?.video, true);
+
+    resetMuxProbeState();
+    const strictFailed = await selectMuxPairAsync(
+      [deadStrict, videoA, videoB, audio],
+      {
+        language: 'Portuguese',
+        filters: { qualities: { required: ['BluRay'] } },
+      }
+    );
+    assert.ok(strictFailed);
+    assert.equal(strictFailed.video, videoB);
+    assert.equal(strictFailed.filterFallback?.video, true);
+  });
+
+  it('rejects incompatible audio codecs and falls back to the next compatible donor or track', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a-truehd.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'truehd',
+            channels: 8,
+            channelLayout: '7.1',
+            bitrate: 4000000,
+          },
+        ],
+      },
+      '/a-ac3.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+      '/a-mixed.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'truehd',
+            channels: 8,
+            channelLayout: '7.1',
+            bitrate: 4000000,
+          },
+          {
+            type: 'audio',
+            index: 1,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const truehd = boStream('/a-truehd.mkv', {
+      filename: 'Movie.PT-BR.TrueHD.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['7.1'],
+        audioTags: ['TrueHD'],
+      },
+    });
+    const ac3 = boStream('/a-ac3.mkv', {
+      filename: 'Movie.PT-BR.AC3.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([video, truehd, ac3], {
+      language: 'Portuguese',
+    });
+    assert.ok(pair);
+    assert.equal(pair.audio, ac3);
+    assert.equal(pair.audioTrack?.codec, 'ac3');
+
+    resetMuxProbeState();
+    const mixed = boStream('/a-mixed.mkv', {
+      filename: 'Movie.PT-BR.Mixed.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['7.1'],
+        audioTags: ['TrueHD'],
+      },
+    });
+    const mixedPair = await selectMuxPairAsync([video, mixed], {
+      language: 'Portuguese',
+    });
+    assert.ok(mixedPair);
+    assert.equal(mixedPair.audio, mixed);
+    assert.equal(mixedPair.audioTrackIndex, 1);
+    assert.equal(mixedPair.audioTrack?.codec, 'ac3');
+  });
+
+  it('waits within the grace window for a better audio already in flight', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a-fast.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 192000,
+          },
+        ],
+      },
+      '/a-slow.mkv': {
+        duration: 100,
+        delayMs: 250,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const fast = boStream('/a-fast.mkv', {
+      filename: 'Movie.PT-BR.Fast.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+'],
+      },
+    });
+    const slow = boStream('/a-slow.mkv', {
+      filename: 'Movie.PT-BR.Slow.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['2.0'],
+        audioTags: ['DD'],
+      },
+    });
+
+    const started = Date.now();
+    const pair = await selectMuxPairAsync([video, fast, slow], {
+      language: 'Portuguese',
+    });
+    assert.ok(pair);
+    assert.equal(pair.audio, slow, 'slower better audio is not aborted');
+    assert.equal(pair.audioTrack?.codec, 'eac3');
+    assert.equal(pair.audioTrack?.channelLabel, '5.1');
+    assert.ok(Date.now() - started < 5_000);
+  });
+
+  it('shows the confirmed audio details on the card only when the flag is on', () => {
+    const video = makeStream({
+      id: 'card-video',
+      url: 'https://card.test/video.mkv',
+      filename: 'Movie.2160p.mkv',
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['English'],
+        resolution: '2160p',
+      },
+    });
+    const audio = makeStream({
+      id: 'card-audio',
+      url: 'https://card.test/audio.mkv',
+      filename: 'Movie.PT-BR.mkv',
+      parsedFile: {
+        audioChannels: [],
+        visualTags: [],
+        audioTags: [],
+        languages: ['Portuguese'],
+      },
+    });
+    const pair: MuxPair = {
+      video,
+      audio,
+      audioTrackIndex: 1,
+      audioLanguage: 'Portuguese',
+      audioTrack: {
+        codec: 'eac3',
+        profile: null,
+        channels: 6,
+        channelLayout: '5.1',
+        channelLabel: '5.1',
+        bitrate: 768000,
+        atmos: false,
+        default: false,
+        forced: false,
+        commentary: false,
+        copyCompatible: true,
+      },
+    };
+    const previous = process.env.STREAM_MERGE_BEST_OF_BOTH;
+    try {
+      delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      const off = buildClientMergeStream(pair, 'Portuguese');
+      assert.deepEqual(off.parsedFile?.languages, ['English', 'Portuguese']);
+      assert.ok(!off.originalDescription?.includes('EAC3'));
+
+      process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+      const on = buildClientMergeStream(pair, 'Portuguese');
+      assert.deepEqual(on.parsedFile?.languages, [
+        'English',
+        'Portuguese · EAC3 5.1',
+      ]);
+      assert.ok(on.originalDescription?.includes('Portuguese · EAC3 5.1'));
+    } finally {
+      if (previous === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      else process.env.STREAM_MERGE_BEST_OF_BOTH = previous;
+    }
   });
 });

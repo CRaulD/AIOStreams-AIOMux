@@ -54,6 +54,8 @@ const AudioTrackSchema = z.object({
   channels: count,
   channelLayout: text,
   sampleRate: count,
+  /** Dolby Atmos / E-AC-3 JOC or TrueHD Atmos reported by the prober. */
+  atmos: z.boolean().optional(),
 });
 
 const SubtitleTrackSchema = z.object({
