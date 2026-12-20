@@ -81,6 +81,33 @@ it('contentRange parses flexible headers into tri-state sizes', () => {
   }
 });
 
+it('sends a browser User-Agent by default and preserves an explicit one', async () => {
+  const agents: string[] = [];
+  const { server, base } = await listen((req, res) => {
+    agents.push(String(req.headers['user-agent'] ?? ''));
+    res
+      .writeHead(206, {
+        'content-type': 'video/mp4',
+        'content-length': '1',
+        'content-range': `bytes 0-0/${SIZE}`,
+      })
+      .end(Buffer.from([0x41]));
+  });
+  const controller = new AbortController();
+  try {
+    await httpReader(`${base}/default.mkv`, controller.signal);
+    await httpReader(`${base}/explicit.mkv`, controller.signal, {
+      'user-agent': 'CustomPlayer/1.0',
+    });
+    assert.match(agents[0], /^Mozilla\/5\.0 /);
+    assert.notEqual(agents[0].toLowerCase(), 'undici');
+    assert.equal(agents[1], 'CustomPlayer/1.0');
+  } finally {
+    controller.abort();
+    await closeServer(server);
+  }
+});
+
 it('accepts whitespace/case 206 Content-Range on probe and reads', async () => {
   const requests: string[] = [];
   const { server, base } = await listen((req, res) => {

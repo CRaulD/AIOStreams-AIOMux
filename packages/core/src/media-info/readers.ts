@@ -332,6 +332,16 @@ export async function httpReader(
   headers: Record<string, string> = {},
   opts: HttpReaderOptions = {}
 ): Promise<OpenedFile> {
+  // Some signed play URLs (e.g. FrostStream) reject undici's default
+  // User-Agent with 403. A browser-like UA is the same one ffmpeg inputs use;
+  // respect any UA the addon/stream explicitly supplied.
+  if (!Object.keys(headers).some((key) => key.toLowerCase() === 'user-agent')) {
+    headers = {
+      ...headers,
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    };
+  }
   // Through makeRequest, so reads take the instance's proxy and host rules.
   const read = (
     target: string,
