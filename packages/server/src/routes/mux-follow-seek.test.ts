@@ -34,6 +34,7 @@ let tryPromoteBackup: typeof import('./mux.js').tryPromoteBackup;
 let sweepIdleHlsSessions: typeof import('./mux.js').sweepIdleHlsSessions;
 let activeHlsFollowSessionCount: typeof import('./mux.js').activeHlsFollowSessionCount;
 let activeHlsFollowOpeningCount: typeof import('./mux.js').activeHlsFollowOpeningCount;
+let hlsFollowBackgroundReadRate: typeof import('./mux.js').hlsFollowBackgroundReadRate;
 let rangedOrigin: Origin;
 let plainOrigin: Origin;
 
@@ -149,6 +150,7 @@ before(async () => {
     sweepIdleHlsSessions,
     activeHlsFollowSessionCount,
     activeHlsFollowOpeningCount,
+    hlsFollowBackgroundReadRate,
   } = await import('./mux.js'));
 
   const videoFile = join(root, 'video.mp4');
@@ -796,3 +798,31 @@ it(
     assert.equal(expired.status, 404);
   }
 );
+
+it('raises the background readrate only for best-of-both sessions', () => {
+  const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
+  const previousRate = process.env.MUX_HLS_BACKGROUND_READRATE;
+  try {
+    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    delete process.env.MUX_HLS_BACKGROUND_READRATE;
+    assert.equal(hlsFollowBackgroundReadRate(), 1.5);
+
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+    assert.equal(hlsFollowBackgroundReadRate(), 4);
+
+    process.env.MUX_HLS_BACKGROUND_READRATE = '2.5';
+    assert.equal(hlsFollowBackgroundReadRate(), 2.5);
+
+    process.env.MUX_HLS_BACKGROUND_READRATE = '9';
+    assert.equal(hlsFollowBackgroundReadRate(), 4);
+
+    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    delete process.env.MUX_HLS_BACKGROUND_READRATE;
+    assert.equal(hlsFollowBackgroundReadRate(), 1.5);
+  } finally {
+    if (previousFlag === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
+    if (previousRate === undefined) delete process.env.MUX_HLS_BACKGROUND_READRATE;
+    else process.env.MUX_HLS_BACKGROUND_READRATE = previousRate;
+  }
+});

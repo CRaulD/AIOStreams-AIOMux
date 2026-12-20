@@ -14,6 +14,7 @@ import {
   muxHlsCacheMaxBytes,
   muxHlsPrefetch,
   muxHlsPrefetchAhead,
+  streamMergeBestOfBothEnabled,
   streamMergeSelectionTimeoutMs,
   HlsCopyError,
   type HlsIndex,
@@ -519,6 +520,14 @@ const HLS_FOLLOW_WINDOW_SECONDS = 180;
  * starved foreground segment delivery from ~280 Mbps down to ~15-25 Mbps.
  */
 const HLS_FOLLOW_BACKGROUND_READRATE = 1.5;
+/**
+ * ffmpeg counts the keyframe pre-roll of a cold `-ss` seek against readrate, so
+ * 1.5x stretches a ~10s resume segment to ~15-20s before its first byte lands
+ * (past the player's 15s read timeout). Best-of-both opens resume at arbitrary
+ * positions more often, so use the top of the supported range there; the flag
+ * keeps the validated legacy pacing as the default fallback.
+ */
+const HLS_FOLLOW_BACKGROUND_READRATE_BEST_OF_BOTH = 4;
 const HLS_SWEEP_MS = 5_000;
 // An abandoned player (zapping to another title) must release its worker fast
 // so the next cold start does not compete with a dead session's ffmpeg.
@@ -539,16 +548,19 @@ function hlsIdleCloseMs(): number {
   return routeEnvPositiveMs('MUX_HLS_IDLE_CLOSE_MS', HLS_FOLLOW_IDLE_CLOSE_MS);
 }
 
-function hlsFollowBackgroundReadRate(): number {
+export function hlsFollowBackgroundReadRate(): number {
+  const fallback = streamMergeBestOfBothEnabled()
+    ? HLS_FOLLOW_BACKGROUND_READRATE_BEST_OF_BOTH
+    : HLS_FOLLOW_BACKGROUND_READRATE;
   const raw = process.env.MUX_HLS_BACKGROUND_READRATE?.trim();
-  if (!raw) return HLS_FOLLOW_BACKGROUND_READRATE;
+  if (!raw) return fallback;
   const value = Number(raw);
   if (Number.isFinite(value) && value >= 1 && value <= 4) return value;
   logger.warn(
     { value: '<invalid>' },
     'invalid MUX_HLS_BACKGROUND_READRATE; using default'
   );
-  return HLS_FOLLOW_BACKGROUND_READRATE;
+  return fallback;
 }
 
 // muxHlsCacheDir() is read once, like hlsCache: tests set the env before import.
