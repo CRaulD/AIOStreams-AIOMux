@@ -1092,6 +1092,41 @@ describe('HLS VOD controller (fase 8B)', () => {
     }
   });
 
+  it('serves the initial segment-1 probe cold without spawning a worker', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    origin.delayVideoRange(15);
+    const options = longOptionsFor(newCacheRoot(), {
+      background: true,
+      backgroundSeconds: 11,
+      deferBackground: true,
+    });
+    const session = await createHlsSession(options);
+    try {
+      // Nuvio's HlsParameterSetInit asks for segment 1 before the resume seek.
+      const probe = await session.getSegment(1);
+      assert.ok(probe.size > 0);
+      let stats = session.stats();
+      assert.equal(stats.backgroundStarts, 0, 'probe must not spawn a worker');
+      assert.equal(stats.backgroundRestarts, 0);
+      assert.equal(stats.jobs[1], 1, 'probe runs as a single cold job');
+      // The first real playback request opens the worker at its own index.
+      const resume = await session.getSegment(4);
+      assert.ok(resume.size > 0);
+      stats = session.stats();
+      assert.equal(stats.backgroundStarts, 1);
+      assert.equal(stats.backgroundRestarts, 1);
+      assert.equal(stats.jobs[4], 1, 'resume spawns only the worker at its index');
+      const next = await session.getSegment(5);
+      assert.ok(next.size > 0);
+      stats = session.stats();
+      assert.equal(stats.backgroundStarts, 1);
+      assert.equal(stats.jobs[5], undefined, 'next segment belongs to the same worker');
+    } finally {
+      origin.delayVideoRange(0);
+      await session.close();
+    }
+  });
+
   it('serves a reload probe behind the worker with a cold job and keeps the worker', async (t) => {
     if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
     origin.delayVideoRange(15);

@@ -655,7 +655,8 @@ function canFollowSeek(session: MuxSession): boolean {
 async function getOrOpenFollowSeekSession(
   sessionId: string,
   session: MuxSession,
-  deferBackground = false
+  deferBackground = false,
+  warmAudioHead = false
 ): Promise<HlsSession | null> {
   if (!canFollowSeek(session)) return Promise.resolve(null);
   const closing = hlsFollowClosures.get(sessionId);
@@ -702,6 +703,7 @@ async function getOrOpenFollowSeekSession(
             backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
             backgroundReadRate: hlsFollowBackgroundReadRate(),
             deferBackground,
+            warmAudioHead,
           });
           // The mux session may have expired or been closed while the index was
           // being built. peek() is read-only: opening must not renew the TTL.
@@ -979,7 +981,8 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
   try {
     // Warm requests only open the session/index; they never send the playlist.
     // Both warm and normal playlist open deferred: the worker starts on first segment.
-    const follow = await getOrOpenFollowSeekSession(sessionId, session, true);
+    // Only explicit ?warm=1 preloads warm the audio head during that deferral.
+    const follow = await getOrOpenFollowSeekSession(sessionId, session, true, warmOnly);
     if (abort.signal.aborted) return;
     if (warmOnly) {
       if (!follow) await getHlsIndex(session, abort.signal);
@@ -1039,6 +1042,20 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
     return;
   }
   const requestStartedAt = Date.now();
+  let segmentResponseFinished = false;
+  res.once('finish', () => { segmentResponseFinished = true; });
+  res.once('close', () => {
+    if (segmentResponseFinished || res.writableFinished) return;
+    logger.info(
+      {
+        sessionId,
+        segment: rawIndex,
+        afterMs: Date.now() - requestStartedAt,
+        headersSent: res.headersSent,
+      },
+      'HLS segment request closed before completion'
+    );
+  });
 
   // A playlist request opens the follow-seek session; its segments are served
   // from that session. After an idle close, a direct segment request reopens it

@@ -97,6 +97,8 @@ export interface HlsSessionOptions {
   backgroundReadRate?: number;
   /** When true, index the media but do not start the background worker until ensureBackground(). */
   deferBackground?: boolean;
+  /** Opt-in: warm the audio head while playback is deferred (explicit ?warm=1 preloads only). */
+  warmAudioHead?: boolean;
   /** Max wait for transient retry on audio reads (ms). Defaults to 5_500. */
   audioRetryMaxWaitMs?: number;
   /** Known audio donor duration (seconds) to trigger auto-sync when editions differ. */
@@ -262,9 +264,20 @@ interface SessionContext {
   /** 0 disables readrate pacing of the background worker. */
   backgroundReadRate: number;
   deferBackground: boolean;
+  warmAudioHead: boolean;
+  /** Recent loopback reads, used only for passive cold-start timing logs. */
+  recentOpens: SessionOpenTrace[];
   lifetime: AbortController;
   releaseLoopbacks: () => void;
   lifecycle: Promise<void>;
+}
+
+interface SessionOpenTrace {
+  role: 'video' | 'audio';
+  requestedAt: number;
+  readyAt: number;
+  start: number;
+  end: number;
 }
 
 interface BackgroundWaiter {
@@ -280,6 +293,7 @@ interface BackgroundState {
   lastIndex: number;
   nextIndex: number;
   dir: string;
+  spawnedAt: number;
   child: ChildProcess | null;
   error: Error | null;
   stderr: string;
@@ -1485,6 +1499,49 @@ export function cachedRangeReader(
   };
 }
 
+/** Wraps a loopback reader to record request/ready times for cold-start diagnostics. */
+function traceReader(
+  reader: FileReader,
+  role: 'video' | 'audio',
+  ctx: SessionContext
+): FileReader {
+  return {
+    size: reader.size,
+    hlsUrl: reader.hlsUrl,
+    onRead: reader.onRead,
+    open: async (start, end, signal) => {
+      const requestedAt = Date.now();
+      const stream = await reader.open(start, end, signal);
+      const readyAt = Date.now();
+      ctx.recentOpens.push({ role, requestedAt, readyAt, start, end });
+      if (ctx.recentOpens.length > 64) ctx.recentOpens.shift();
+      return stream;
+    },
+  };
+}
+
+/** First loopback open per input after a job spawned, relative to its spawn. */
+function openBreakdown(
+  ctx: SessionContext,
+  spawnedAt: number,
+  readyAt: number
+): Record<string, number> {
+  const breakdown: Record<string, number> = {};
+  for (const role of ['video', 'audio'] as const) {
+    let first: SessionOpenTrace | undefined;
+    for (const entry of ctx.recentOpens) {
+      if (entry.role !== role) continue;
+      if (entry.requestedAt < spawnedAt || entry.requestedAt > readyAt) continue;
+      if (!first || entry.requestedAt < first.requestedAt) first = entry;
+    }
+    if (first) {
+      breakdown[`${role}OpenMs`] = first.requestedAt - spawnedAt;
+      breakdown[`${role}ReadyMs`] = first.readyAt - spawnedAt;
+    }
+  }
+  return breakdown;
+}
+
 async function warmHead(reader: FileReader, signal: AbortSignal): Promise<void> {
   const size = reader.size;
   const end = Math.min(size > 0 ? size : WARM_HEAD_BYTES, WARM_HEAD_BYTES);
@@ -1847,7 +1904,10 @@ class HlsSessionImpl implements HlsSession {
    */
   private backgroundNeedsRestart(state: BackgroundState | undefined, index: number): boolean {
     if (!this.ctx.background || this.closed) return false;
-    if (!state) return true;
+    // Nuvio's HlsParameterSetInit probes segment 1 right after the playlist;
+    // a deferred worker must not be born at 1 only to be superseded when the
+    // real resume request arrives. Serve that probe cold instead.
+    if (!state) return index !== 1;
     if (state.error) return index < state.startIndex || index > state.lastIndex;
     if (!this.isBackgroundCurrent(state)) return true;
     return index > state.lastIndex;
@@ -2084,6 +2144,7 @@ class HlsSessionImpl implements HlsSession {
           path.join(dir, 'seg%d.ts'),
         ];
       }
+      const spawnedAt = Date.now();
       const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
       if (child.pid) {
         try {
@@ -2095,7 +2156,7 @@ class HlsSessionImpl implements HlsSession {
       }
       const state: BackgroundState = {
         generation: ++this.backgroundGeneration,
-        startIndex, lastIndex, nextIndex: startIndex, dir, child,
+        startIndex, lastIndex, nextIndex: startIndex, dir, spawnedAt, child,
         error: null, stderr: '', videoMarkers, waiters: new Map(),
       };
       this.background = state;
@@ -2244,6 +2305,20 @@ class HlsSessionImpl implements HlsSession {
       this.counters.bytesGenerated += size;
       this.done.set(index, this.makeResult(index, target, size));
       state.nextIndex = index + 1;
+      if (index === state.startIndex) {
+        const readyAt = Date.now();
+        logger.info(
+          {
+            startIndex: state.startIndex,
+            lastIndex: state.lastIndex,
+            segment: index,
+            ms: readyAt - state.spawnedAt,
+            bytes: size,
+            ...openBreakdown(this.ctx, state.spawnedAt, readyAt),
+          },
+          'background HLS first segment ready'
+        );
+      }
       const waiters = state.waiters.get(index);
       state.waiters.delete(index);
       for (const waiter of waiters ?? []) waiter.resolve();
@@ -2369,6 +2444,7 @@ class HlsSessionImpl implements HlsSession {
         path.join(jobDir, 'seg%d.ts'),
       ];
     }
+    const spawnedAt = Date.now();
     const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     this.activeJobs.add(child);
     if (this.closed) child.kill('SIGKILL');
@@ -2437,6 +2513,18 @@ class HlsSessionImpl implements HlsSession {
     const finalSize = await sizeOf(target);
     if (finalSize === 0) throw new Error(`ffmpeg seg${index} produced no file`);
     await recordSegmentBytes(this.ctx, index, finalSize, onEvict);
+    const readyAt = Date.now();
+    if (readyAt - spawnedAt >= 1500) {
+      logger.info(
+        {
+          segment: index,
+          ms: readyAt - spawnedAt,
+          bytes: finalSize,
+          ...openBreakdown(this.ctx, spawnedAt, readyAt),
+        },
+        'HLS cold segment timing'
+      );
+    }
     return this.makeResult(index, target, finalSize);
   }
 }
@@ -2903,6 +2991,8 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     backgroundSeconds: clampBackgroundSeconds(options.backgroundSeconds),
     backgroundReadRate: clampBackgroundReadRate(options.backgroundReadRate),
     deferBackground: options.deferBackground ?? false,
+    warmAudioHead: options.warmAudioHead ?? false,
+    recentOpens: [],
     firstSegment,
     releaseFirstSegment,
     lifetime,
@@ -2939,12 +3029,12 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
         ...videoHeaders,
       };
     }
-    const video = cachedRangeReader(videoBase, 'video');
-    const audio = cachedRangeReader(audioBase, 'audio');
+    const video = traceReader(cachedRangeReader(videoBase, 'video'), 'video', ctx);
+    const audio = traceReader(cachedRangeReader(audioBase, 'audio'), 'audio', ctx);
     ctx.lifecycle = lifecyclePromise;
-    // Warm audio head only when playback is deferred (?warm=1) so first-click
-    // playback does not open a competing second connection to the audio origin.
-    const warmHeadPromise = ctx.deferBackground && readTimeoutMs >= 1000 && !audio.hlsUrl
+    // Warm audio head only for explicit ?warm=1 preloads so first-click playback
+    // does not open a competing second connection to the audio origin.
+    const warmHeadPromise = ctx.warmAudioHead && ctx.deferBackground && readTimeoutMs >= 1000 && !audio.hlsUrl
       ? warmHead(audio, lifetime.signal).catch(() => undefined)
       : Promise.resolve();
     const openSessionInLoopbacks = async (
