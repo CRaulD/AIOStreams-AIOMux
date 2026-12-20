@@ -519,8 +519,10 @@ const HLS_FOLLOW_WINDOW_SECONDS = 180;
  * starved foreground segment delivery from ~280 Mbps down to ~15-25 Mbps.
  */
 const HLS_FOLLOW_BACKGROUND_READRATE = 1.5;
-const HLS_SWEEP_MS = 15_000;
-const HLS_FOLLOW_IDLE_CLOSE_MS = 90_000;
+const HLS_SWEEP_MS = 5_000;
+// An abandoned player (zapping to another title) must release its worker fast
+// so the next cold start does not compete with a dead session's ffmpeg.
+const HLS_FOLLOW_IDLE_CLOSE_MS = 20_000;
 const HLS_SEGMENT_TRANSIENT_RETRIES = 3;
 const HOLD_POLL_MS = 500;
 const HOLD_DEFAULT_MIN_SECONDS = 190;

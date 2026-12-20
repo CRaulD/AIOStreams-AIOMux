@@ -1092,6 +1092,88 @@ describe('HLS VOD controller (fase 8B)', () => {
     }
   });
 
+  it('serves a reload probe behind the worker with a cold job and keeps the worker', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    origin.delayVideoRange(15);
+    const options = longOptionsFor(newCacheRoot(), {
+      background: true,
+      backgroundSeconds: 11,
+      deferBackground: true,
+    });
+    const session = await createHlsSession(options);
+    try {
+      // Resume deep in the movie: the first real request opens the window there.
+      const first = await session.getSegment(4);
+      assert.ok(first.size > 0);
+      const initial = session.stats();
+      assert.equal(initial.backgroundStarts, 1);
+      // Nuvio HlsParameterSetInit probes segment 1 right after a playlist reload.
+      const probe = await session.getSegment(1);
+      assert.ok(probe.size > 0);
+      let stats = session.stats();
+      assert.equal(stats.backgroundStarts, 1, 'probe must not spawn a second worker');
+      assert.equal(
+        stats.backgroundRestarts,
+        initial.backgroundRestarts,
+        'probe must not restart the worker'
+      );
+      assert.equal(stats.jobs[1], 1, 'probe is a single cold job');
+      // The original worker is still alive and publishes the next segment.
+      const next = await session.getSegment(5);
+      assert.ok(next.size > 0);
+      stats = session.stats();
+      assert.equal(stats.backgroundStarts, 1);
+      assert.equal(stats.backgroundRestarts, initial.backgroundRestarts);
+      assert.equal(stats.jobs[5], undefined, 'next segment belongs to the same worker');
+    } finally {
+      origin.delayVideoRange(0);
+      await session.close();
+    }
+  });
+
+  it('waits on forward skips inside the window and restarts only on sustained rewind', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    origin.delayVideoRange(15);
+    const options = longOptionsFor(newCacheRoot(), {
+      background: true,
+      backgroundSeconds: 30,
+      deferBackground: true,
+    });
+    const session = await createHlsSession(options);
+    try {
+      const start = await session.getSegment(2);
+      assert.ok(start.size > 0);
+      const initial = session.stats();
+      assert.equal(initial.backgroundStarts, 1);
+      // A skip ahead that stays inside the worker window waits for the same worker.
+      const skipped = await session.getSegment(4);
+      assert.ok(skipped.size > 0);
+      assert.equal(session.stats().backgroundRestarts, initial.backgroundRestarts);
+      assert.equal(session.stats().backgroundStarts, 1);
+      assert.equal(session.stats().jobs[4], undefined, 'worker-owned, not cold');
+      // One isolated read behind the window stays cold and leaves the worker alone.
+      const lone = await session.getSegment(0);
+      assert.ok(lone.size > 0);
+      assert.equal(session.stats().backgroundRestarts, initial.backgroundRestarts);
+      assert.equal(session.stats().backgroundStarts, 1);
+      assert.equal(session.stats().jobs[0], 1, 'isolated rewind read is cold');
+      // A sequential backward read is real backward playback: the window moves.
+      const rewind = await session.getSegment(1);
+      assert.ok(rewind.size > 0);
+      let stats = session.stats();
+      assert.equal(stats.backgroundRestarts, initial.backgroundRestarts + 1);
+      assert.equal(stats.backgroundStarts, 2);
+      const after = await session.getSegment(2);
+      assert.ok(after.size > 0);
+      stats = session.stats();
+      assert.equal(stats.backgroundRestarts, initial.backgroundRestarts + 1);
+      assert.equal(stats.jobs[2], 1, 'segment 2 came from the first worker only');
+    } finally {
+      origin.delayVideoRange(0);
+      await session.close();
+    }
+  });
+
   it('falls back cold only after a real worker failure, then allows a fresh worker', async (t) => {
     if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
     origin.delayVideoRange(25);

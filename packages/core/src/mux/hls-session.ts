@@ -64,6 +64,8 @@ const BACKGROUND_READRATE_INITIAL_BURST_SECONDS = 12;
 const BACKGROUND_MAX_READ_RATE = 10;
 /** Background remux workers yield CPU to foreground segment delivery. */
 const BACKGROUND_WORKER_NICE = 19;
+/** Two cold reads behind the worker cursor this close together mean a rewind, not a probe. */
+const BACKWARD_RUN_WINDOW_MS = 15_000;
 const KEY_DIR = /^[0-9a-f]{64}$/;
 const MAX_PREFETCH_AHEAD = 4;
 const MAX_RUNNING_PREFETCHES = 2;
@@ -248,6 +250,9 @@ interface SessionContext {
   autoSyncTimeoutMs: number;
   /** Background auto-sync still running after the first open; awaited on close. */
   deferredSync?: Promise<void>;
+  /** Resolves when the first segment is served; gates the deferred auto-sync. */
+  firstSegment: Promise<void>;
+  releaseFirstSegment: () => void;
   prefetch: boolean;
   prefetchAhead: number;
   readTimeoutMs: number;
@@ -861,6 +866,20 @@ function withLock<T>(state: RootState, fn: () => Promise<T>): Promise<T> {
   const run = state.queue.then(fn, fn);
   state.queue = run.then(() => undefined, () => undefined);
   return run;
+}
+
+/** Aborts when any source signal aborts (portable stand-in for AbortSignal.any). */
+function combineAbortSignals(...signals: AbortSignal[]): AbortSignal {
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  for (const signal of signals) {
+    if (signal.aborted) {
+      controller.abort();
+      break;
+    }
+    signal.addEventListener('abort', abort, { once: true });
+  }
+  return controller.signal;
 }
 
 async function scanRoot(state: RootState): Promise<void> {
@@ -1518,6 +1537,8 @@ class HlsSessionImpl implements HlsSession {
   private readonly activeJobs = new Set<ChildProcess>();
   private readonly jobCounts = new Map<number, number>();
   private background: BackgroundState | undefined;
+  /** Last cold read behind the worker cursor, to tell reload probes from rewinds. */
+  private backwardRun: { index: number; at: number } | undefined;
   private backgroundDone: Promise<void> | undefined;
   private backgroundGeneration = 0;
   private backgroundQueue: Promise<void> = Promise.resolve();
@@ -1559,6 +1580,9 @@ class HlsSessionImpl implements HlsSession {
     const promise = trackHlsCritical(() => this.fetchOnce(index, false));
     promise.then(
       (segment) => {
+        // Playback actually started: let the deferred auto-sync run now instead
+        // of competing with the cold worker startup.
+        this.ctx.releaseFirstSegment();
         const ms = Date.now() - startedAt;
         if (!this.closed) this.scheduleNext(index);
         // Passive latency probe: slow waits and periodic samples go to info;
@@ -1603,6 +1627,7 @@ class HlsSessionImpl implements HlsSession {
     this.closed = true;
     this.closePromise = (async () => {
       this.ctx.lifetime.abort();
+      this.ctx.releaseFirstSegment();
       for (const child of this.activeJobs) child.kill('SIGKILL');
       this.failBackground(this.background, new Error('HLS session closed'));
       await Promise.allSettled([...this.pending.values()]);
@@ -1682,21 +1707,54 @@ class HlsSessionImpl implements HlsSession {
         await touchSegment(this.ctx, index);
         const result = this.makeResult(index, file, size);
         this.done.set(index, result);
+        this.backwardRun = undefined;
         return result;
       }
       this.counters.cacheMisses++;
       const state = this.background;
       const failedWindow = !!state?.error && index >= state.startIndex && index <= state.lastIndex;
-      if (state && !state.error && this.isBackgroundCurrent(state) && !this.backgroundNeedsRestart(state, index)) {
-        // A worker-owned segment has no cold job: wait for its atomic commit.
-        await this.waitForBackground(index, state);
-        const ready = await this.publishedSegment(index);
-        if (ready) {
-          this.counters.bytesServed += ready.size;
-          return ready;
+      if (state && !state.error && this.isBackgroundCurrent(state)) {
+        if (index >= state.nextIndex && index <= state.lastIndex) {
+          // A worker-owned segment (in order or slightly ahead) has no cold job:
+          // wait for its atomic commit instead of restarting the worker.
+          this.backwardRun = undefined;
+          await this.waitForBackground(index, state);
+          const ready = await this.publishedSegment(index);
+          if (ready) {
+            this.counters.bytesServed += ready.size;
+            return ready;
+          }
+        } else if (index < state.nextIndex) {
+          // Behind the worker cursor: an isolated probe (e.g. segment 1 on a
+          // playlist reload) is served cold and leaves the worker alone. Two
+          // sequential backward reads mean real backward playback, which moves
+          // the window to the seek target.
+          if (this.noteBackwardRead(index)) {
+            const fresh = await this.restartBackground(index, true);
+            if (this.closed) throw new Error('HLS session is closed');
+            const ready = await this.publishedSegment(index);
+            if (ready) {
+              this.counters.bytesServed += ready.size;
+              return ready;
+            }
+            if (fresh) {
+              if (!this.isBackgroundCurrent(fresh)) {
+                throw this.backgroundError('background HLS worker superseded by seek');
+              }
+              if (index >= fresh.nextIndex && index <= fresh.lastIndex) {
+                await this.waitForBackground(index, fresh);
+                const fromWorker = await this.publishedSegment(index);
+                if (fromWorker) {
+                  this.counters.bytesServed += fromWorker.size;
+                  return fromWorker;
+                }
+              }
+            }
+          }
         }
       }
       if (this.backgroundNeedsRestart(state, index)) {
+        this.backwardRun = undefined;
         const fresh = await this.restartBackground(index);
         if (this.closed) throw new Error('HLS session is closed');
         const ready = await this.publishedSegment(index);
@@ -1708,7 +1766,7 @@ class HlsSessionImpl implements HlsSession {
           if (!this.isBackgroundCurrent(fresh)) {
             throw this.backgroundError('background HLS worker superseded by seek');
           }
-          if (!this.backgroundNeedsRestart(fresh, index)) {
+          if (index >= fresh.nextIndex && index <= fresh.lastIndex) {
             await this.waitForBackground(index, fresh);
             const fromWorker = await this.publishedSegment(index);
             if (fromWorker) {
@@ -1771,13 +1829,28 @@ class HlsSessionImpl implements HlsSession {
       state.generation === this.backgroundGeneration;
   }
 
-  /** Waiting covers only the next segment and its immediate neighbour. */
+  /** Records a cold read behind the worker cursor; true for sustained backward playback. */
+  private noteBackwardRead(index: number): boolean {
+    const now = Date.now();
+    const previous = this.backwardRun;
+    this.backwardRun = { index, at: now };
+    return (
+      previous !== undefined &&
+      index === previous.index + 1 &&
+      now - previous.at <= BACKWARD_RUN_WINDOW_MS
+    );
+  }
+
+  /**
+   * Only a request past the worker's window moves it. A probe or a rewind
+   * behind the cursor never kills a healthy worker; it is served cold instead.
+   */
   private backgroundNeedsRestart(state: BackgroundState | undefined, index: number): boolean {
     if (!this.ctx.background || this.closed) return false;
     if (!state) return true;
     if (state.error) return index < state.startIndex || index > state.lastIndex;
     if (!this.isBackgroundCurrent(state)) return true;
-    return index < state.nextIndex || index > state.nextIndex + 1 || index > state.lastIndex;
+    return index > state.lastIndex;
   }
 
   private withBackgroundLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -1847,14 +1920,25 @@ class HlsSessionImpl implements HlsSession {
   }
 
   /** Serialized: kill and drain the old worker before spawning the next one. */
-  private restartBackground(index: number): Promise<BackgroundState | undefined> {
+  private restartBackground(index: number, force = false): Promise<BackgroundState | undefined> {
     return this.withBackgroundLock(async () => {
       if (this.closed) return undefined;
       const previous = this.background;
-      if (previous && !this.backgroundNeedsRestart(previous, index)) {
+      if (!force && previous && !this.backgroundNeedsRestart(previous, index)) {
         return previous;
       }
       if (previous) {
+        logger.info(
+          {
+            segment: index,
+            force,
+            previousStart: previous.startIndex,
+            previousNext: previous.nextIndex,
+            previousLast: previous.lastIndex,
+            failed: !!previous.error,
+          },
+          'background HLS worker restarted'
+        );
         this.retireBackground(previous, 'background HLS worker superseded by seek');
         await this.waitChildExit(previous.child);
         await this.backgroundDone?.catch(() => undefined);
@@ -2017,6 +2101,16 @@ class HlsSessionImpl implements HlsSession {
       this.background = state;
       this.counters.backgroundStarts++;
       if (restart) this.counters.backgroundRestarts++;
+      logger.info(
+        {
+          startIndex,
+          lastIndex,
+          segments: lastIndex - startIndex + 1,
+          restart,
+          windowSeconds: this.ctx.backgroundSeconds,
+        },
+        'background HLS worker started'
+      );
       this.jobCounts.set(startIndex, (this.jobCounts.get(startIndex) ?? 0) + 1);
       this.activeJobs.add(child);
       if (this.closed) child.kill('SIGKILL');
@@ -2184,6 +2278,17 @@ class HlsSessionImpl implements HlsSession {
       this.activeJobs.delete(state.child as ChildProcess);
     }
     if (!this.isBackgroundCurrent(state)) return;
+    if (code === 0 && state.nextIndex > state.lastIndex) {
+      logger.info(
+        {
+          startIndex: state.startIndex,
+          lastIndex: state.lastIndex,
+          nextIndex: state.nextIndex,
+        },
+        'background HLS worker completed window'
+      );
+      return;
+    }
     if (code !== 0 || state.nextIndex <= state.lastIndex) {
       const detail = state.stderr.replace(/[\r\n]+/g, ' ').slice(-1000);
       this.failBackground(
@@ -2552,25 +2657,34 @@ async function prepareContent(
     ) {
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
-      const detectedPromise = detectAvOffsetSec({
-        video:
-          ctx.hlsVideoSegments && ctx.hlsVideoProxy
-            ? {
-                type: 'hls',
-                segments: ctx.hlsVideoSegments,
-                proxy: ctx.hlsVideoProxy,
-                durationSec: meta.duration,
-              }
-            : {
-                type: 'url',
-                url: videoLoopback,
-                durationSec: meta.duration,
-              },
-        audioUrl: ctx.audioUrl,
-        audioDurationSec: ctx.audioDurationSec,
-        timeoutMs: Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs),
-        signal: ctx.lifetime.signal,
-      }).catch(() => null);
+      const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
+      const runDetection = (signal: AbortSignal) =>
+        detectAvOffsetSec({
+          video:
+            ctx.hlsVideoSegments && ctx.hlsVideoProxy
+              ? {
+                  type: 'hls',
+                  segments: ctx.hlsVideoSegments,
+                  proxy: ctx.hlsVideoProxy,
+                  durationSec: meta!.duration,
+                }
+              : {
+                  type: 'url',
+                  url: videoLoopback,
+                  durationSec: meta!.duration,
+                },
+          audioUrl: ctx.audioUrl,
+          audioDurationSec,
+          timeoutMs: detectionLimitMs,
+          signal,
+        }).catch(() => null);
+      // The short critical wait may probe right away; when it does not settle in
+      // time the probe is cancelled and re-run only after the first segment is
+      // served, so two cold ffmpegs never fight over the VM during first play.
+      const criticalSync = new AbortController();
+      const detectedPromise = runDetection(
+        combineAbortSignals(ctx.lifetime.signal, criticalSync.signal)
+      );
       let waitTimer: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([
         detectedPromise.then((detected) => ({
@@ -2636,8 +2750,15 @@ async function prepareContent(
           },
           'HLS auto-sync deferred to background'
         );
-        ctx.deferredSync = detectedPromise
-          .then(async (detected) => {
+        // With a background worker the startup probe is cancelled so the first
+        // cold segment gets the CPUs; the probe re-runs once playback starts.
+        if (ctx.background) criticalSync.abort();
+        ctx.deferredSync = (ctx.background ? ctx.firstSegment : Promise.resolve())
+          .then(async () => {
+            if (ctx.lifetime.signal.aborted) return;
+            const detected = ctx.background
+              ? await runDetection(ctx.lifetime.signal)
+              : await detectedPromise;
             if (ctx.lifetime.signal.aborted) return;
             logOutcome(detected, true);
             await writeSyncOutcomeForFutureOpens(ctx, detected);
@@ -2749,6 +2870,10 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     options.autoSyncTimeoutMs > 0
       ? options.autoSyncTimeoutMs
       : AUTO_SYNC_TIMEOUT_MS;
+  let releaseFirstSegment!: () => void;
+  const firstSegment = new Promise<void>((resolve) => {
+    releaseFirstSegment = resolve;
+  });
   const ctx: SessionContext = {
     root,
     key,
@@ -2778,6 +2903,8 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     backgroundSeconds: clampBackgroundSeconds(options.backgroundSeconds),
     backgroundReadRate: clampBackgroundReadRate(options.backgroundReadRate),
     deferBackground: options.deferBackground ?? false,
+    firstSegment,
+    releaseFirstSegment,
     lifetime,
     releaseLoopbacks,
     lifecycle: Promise.resolve(),
