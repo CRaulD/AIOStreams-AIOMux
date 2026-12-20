@@ -3,6 +3,7 @@ import type { Addon, ParsedStream, UserData } from '../db/schemas.js';
 import { createLogger } from '../utils/index.js';
 import {
   bestMuxVideo,
+  isMergeVideoCandidate,
   muxRegistry,
   selectMuxPairAsync,
   videoHasTargetLanguage,
@@ -430,28 +431,53 @@ export async function injectStreamMergeStreams(
     ...poolOptions,
   };
   const candidates = streams.filter(isDonor);
+  const label = language ?? preferred[0] ?? 'Portuguese';
   const video = bestMuxVideo(
     candidates,
     poolOptions,
     options.preserveVideoOrder
   );
   if (!video) {
+    const eligibleVideos = candidates.filter((stream) =>
+      isMergeVideoCandidate(stream, poolOptions)
+    ).length;
+    const fields = {
+      mode,
+      language: label,
+      reason: 'no_eligible_video',
+      candidates: candidates.length,
+      eligibleVideos,
+      onlyMerged: options.onlyMerged === true,
+    };
     if (options.onlyMerged) {
       logger.warn(
-        { mode },
+        fields,
         'onlyMerged is on but no eligible video donor was found; returning the full stream list'
       );
+    } else {
+      logger.info(fields, 'Stream Merge skipped: no eligible video donor');
     }
     return streams;
   }
-  const label = language ?? preferred[0] ?? 'Portuguese';
 
   // The winning video already carries the target audio: muxing would only add
   // a ghost card, so keep the native stream.
   if (videoHasTargetLanguage(video, preferred, language)) {
-    logger.debug(
-      { language: label, videoFilename: video.filename },
-      'winning video already has target language, skipping Stream Merge'
+    logger.info(
+      {
+        mode,
+        language: label,
+        languages: preferred,
+        reason: 'winner_already_target_language',
+        videoFilename: video.filename,
+        videoLanguages: video.parsedFile?.languages ?? [],
+        videoAudioTrackLanguages: (video.parsedFile?.audioTracks ?? [])
+          .map((track) => track.lang)
+          .filter((lang): lang is string => Boolean(lang)),
+        videoAddon: video.addon?.name,
+        pinToTop,
+      },
+      'Stream Merge skipped: winning video already has target language'
     );
     return streams;
   }

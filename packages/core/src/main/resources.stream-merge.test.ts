@@ -21,6 +21,8 @@ import {
 } from '../mux/inject.js';
 import { muxProbe, muxRegistry } from '../mux/index.js';
 import { evaluateProxyStream } from '../streams/proxifier.js';
+import { logRingBuffer } from '../logging/ring-buffer.js';
+import { setLogLevel } from '../logging/logger.js';
 
 function makeStream(overrides: Partial<ParsedStream> = {}): ParsedStream {
   return {
@@ -77,6 +79,31 @@ function hasBinary(name: string): boolean {
   } catch {
     return false;
   }
+}
+
+function captureLogs(predicate: (line: string) => boolean): {
+  lines: Record<string, unknown>[];
+  stop: () => void;
+} {
+  const previous = process.env.LOG_LEVEL;
+  setLogLevel('info');
+  const lines: Record<string, unknown>[] = [];
+  const onLine = (record: { line: string }) => {
+    if (!predicate(record.line)) return;
+    try {
+      lines.push(JSON.parse(record.line) as Record<string, unknown>);
+    } catch {
+      // keep only structured events
+    }
+  };
+  logRingBuffer.bus.on('line', onLine);
+  return {
+    lines,
+    stop: () => {
+      logRingBuffer.bus.removeListener('line', onLine);
+      setLogLevel(previous ?? 'error');
+    },
+  };
 }
 
 function setServerGate(t: TestContext, enabled: boolean): void {
@@ -1187,14 +1214,62 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
       opened.push(url);
       return hlsFile(url);
     });
+    const capture = captureLogs((line) =>
+      line.includes('Stream Merge skipped: winning video already has target language')
+    );
 
-    const { sortedStreams } = await runPipeline([native, audio], {
-      enabled: true,
-    });
+    let sortedStreams: ParsedStream[];
+    try {
+      ({ sortedStreams } = await runPipeline([native, audio], {
+        enabled: true,
+      }));
+    } finally {
+      capture.stop();
+    }
 
     assert.equal(sortedStreams.length, 2);
     assert.equal(findMerge(sortedStreams), undefined);
     assert.deepEqual(opened, [], 'a native PT video needs no probe');
+    const skip = capture.lines.at(-1);
+    assert.ok(skip, 'skip reason should be logged at info');
+    assert.equal(skip.reason, 'winner_already_target_language');
+    assert.equal(skip.videoFilename, native.filename);
+    assert.deepEqual(skip.videoLanguages, ['Portuguese']);
+  });
+
+  it('logs the skip reason when no eligible video donor exists', async () => {
+    const audio = makeStream({
+      url: 'https://audio-only.test/audio.mpd',
+      filename: 'Movie.Portuguese.mpd',
+      parsedFile: parsedFile({ languages: ['Portuguese'] }),
+    });
+    const capture = captureLogs((line) =>
+      line.includes('Stream Merge skipped: no eligible video donor')
+    );
+
+    let result: ParsedStream[];
+    try {
+      result = await injectStreamMergeStreams(
+        [audio],
+        'http://localhost:3000',
+        'Portuguese',
+        undefined,
+        false,
+        undefined,
+        undefined,
+        'hls'
+      );
+    } finally {
+      capture.stop();
+    }
+
+    assert.deepEqual(result, [audio]);
+    const skip = capture.lines.at(-1);
+    assert.ok(skip, 'skip reason should be logged at info');
+    assert.equal(skip.reason, 'no_eligible_video');
+    assert.equal(skip.candidates, 1);
+    assert.equal(skip.eligibleVideos, 0);
+    assert.equal(skip.onlyMerged, false);
   });
 
   it('pre-sorts with the Sorter before injecting and sorts the final list after', async (t) => {
