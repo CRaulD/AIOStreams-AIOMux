@@ -13,10 +13,10 @@ import {
   normaliseLanguage,
 } from '../utils/index.js';
 import {
+  finalHeaders,
   httpReader,
   httpSequentialReader,
   NoRangedReadsError,
-  sequentialSource,
 } from '../media-info/readers.js';
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { withBlockCache } from '../media-info/block-cache.js';
@@ -1013,13 +1013,13 @@ export async function openProbedInput(
       sequential: false,
     };
   } catch (err) {
-    if (!String(err).includes('no ranged reads')) throw err;
-    const target = err instanceof NoRangedReadsError ? err.resolvedUrl : url;
-    const response = err instanceof NoRangedReadsError ? err.response : undefined;
+    // Only range-capability failures fall back to a sequential GET. Auth,
+    // 404/410, 429/5xx, timeouts, DNS/TLS and other origin errors stay visible.
+    if (!(err instanceof NoRangedReadsError) || !err.capabilityFailure) throw err;
+    const target = err.resolvedUrl || url;
+    const safeHeaders = finalHeaders(url, target, headers ?? {});
     return {
-      file: response
-        ? await sequentialSource(response, target, signal, headers ?? {}, url)
-        : await httpSequentialReader(target, signal, headers),
+      file: await httpSequentialReader(target, signal, safeHeaders),
       sequential: true,
     };
   }
@@ -1275,9 +1275,11 @@ class MuxDiagnostics {
         ? snapshot.openFailed
         : snapshot.videoTracks === 0
           ? 'no_video_track'
-          : snapshot.probeMs === null
-            ? (snapshot.probeFailed ?? 'probe_failed')
-            : 'confirmed';
+          : snapshot.videoTracks !== null && snapshot.videoTracks > 0
+            ? 'confirmed'
+            : snapshot.probeMs === null
+              ? (snapshot.probeFailed ?? 'probe_failed')
+              : 'confirmed';
     this.set(stream, 'video', {
       urlType: urlType(stream.url),
       openMs: snapshot.openMs,

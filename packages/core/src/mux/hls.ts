@@ -297,6 +297,7 @@ export class HlsSegmentCache {
   private entries = new Map<string, CacheEntry>();
   private pending = new Map<string, Promise<Buffer>>();
   private retainedBytes = 0;
+  private counters = { hits: 0, misses: 0 };
 
   constructor(directory: string, maxBytes = HLS_DEFAULT_CACHE_BYTES) {
     this.directory = directory;
@@ -305,6 +306,11 @@ export class HlsSegmentCache {
 
   get bytes(): number {
     return this.retainedBytes;
+  }
+
+  /** Passive counters for segment timing instrumentation (log-only). */
+  stats(): { hits: number; misses: number } {
+    return { ...this.counters };
   }
 
   async get(
@@ -320,6 +326,7 @@ export class HlsSegmentCache {
         const buffer = await readFile(cached.path);
         this.entries.delete(key);
         this.entries.set(key, cached);
+        this.counters.hits++;
         return buffer;
       } catch {
         this.retainedBytes -= cached.bytes;
@@ -327,8 +334,12 @@ export class HlsSegmentCache {
       }
     }
     const pending = this.pending.get(key);
-    if (pending) return pending;
+    if (pending) {
+      this.counters.hits++;
+      return pending;
+    }
 
+    this.counters.misses++;
     const promise = this.generate(safeSession, key, index, generate);
     this.pending.set(key, promise);
     try {

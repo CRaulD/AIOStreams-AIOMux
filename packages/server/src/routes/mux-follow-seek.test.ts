@@ -29,11 +29,13 @@ let baseUrl: string;
 let muxRegistry: typeof import('@aiostreams/core').muxRegistry;
 let muxRouter: typeof import('./mux.js').default;
 let closeAllHlsSessions: typeof import('./mux.js').closeAllHlsSessions;
-let rangedOrigin: { url: (path: string) => string; close: () => Promise<void> };
-let plainOrigin: { url: (path: string) => string; close: () => Promise<void> };
+let tryPromoteBackup: typeof import('./mux.js').tryPromoteBackup;
+let rangedOrigin: Origin;
+let plainOrigin: Origin;
 
 interface Origin {
   url: (path: string) => string;
+  requests: { pathname: string; range: string | undefined }[];
   close: () => Promise<void>;
 }
 
@@ -45,8 +47,13 @@ function startOrigin(
   bodies: Map<string, Buffer>,
   allowRange: boolean
 ): Promise<Origin> {
+  const requests: Origin['requests'] = [];
   const httpServer = createServer((req, res) => {
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    requests.push({
+      pathname,
+      range: req.headers.range as string | undefined,
+    });
     const body = bodies.get(pathname);
     if (!body) {
       res.writeHead(404).end();
@@ -86,6 +93,7 @@ function startOrigin(
       const { port } = httpServer.address() as AddressInfo;
       resolve({
         url: (path) => `http://127.0.0.1:${port}${path}`,
+        requests,
         close: async () => {
           httpServer.closeAllConnections();
           await new Promise<void>((done) => httpServer.close(() => done()));
@@ -119,7 +127,7 @@ before(async () => {
   muxRegistry = core.muxRegistry;
   await core.initDb(`sqlite://${join(root, 'db.sqlite')}`);
   await core.initialiseConfig();
-  ({ default: muxRouter, closeAllHlsSessions } = await import('./mux.js'));
+  ({ default: muxRouter, closeAllHlsSessions, tryPromoteBackup } = await import('./mux.js'));
 
   const videoFile = join(root, 'video.mp4');
   const audioFile = join(root, 'audio.m4a');
@@ -363,3 +371,236 @@ it(
     }
   }
 );
+
+function createVideoOnlySession(videoUrl: string): string {
+  return muxRegistry.create(
+    videoUrl,
+    undefined as unknown as string,
+    undefined,
+    undefined,
+    0
+  );
+}
+
+function countRequests(origin: Origin, pathname: string): number {
+  return origin.requests.filter((entry) => entry.pathname === pathname).length;
+}
+
+async function waitUntil(predicate: () => boolean, ms = 5_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('condition not met in time');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+it('promotes at most one backup per role per session and never touches the other role', () => {
+  const id = createSession(
+    'https://video.example/primary.mkv',
+    'https://audio.example/primary.m4a'
+  );
+  const session = muxRegistry.get(id)!;
+  session.backupVideos = [
+    { url: 'https://cdn.example/video-2.mkv' },
+    { url: 'https://cdn.example/video-3.mkv' },
+  ];
+  session.backupAudios = [
+    { url: 'https://cdn.example/audio-2.m4a', trackIndex: 0 },
+  ];
+  const audioError = Object.assign(new Error('audio 404'), { role: 'audio' });
+  assert.equal(tryPromoteBackup(session, audioError, id, 1), true);
+  assert.equal(session.audioUrl, 'https://cdn.example/audio-2.m4a');
+  assert.equal(session.videoUrl, 'https://video.example/primary.mkv');
+  assert.equal(session.backupVideos.length, 2);
+  assert.equal(
+    tryPromoteBackup(
+      session,
+      Object.assign(new Error('audio 503 again'), { role: 'audio' }),
+      id,
+      1
+    ),
+    false
+  );
+  assert.equal(session.audioUrl, 'https://cdn.example/audio-2.m4a');
+
+  const videoError = Object.assign(new Error('video 404'), { role: 'video' });
+  assert.equal(tryPromoteBackup(session, videoError, id, 2), true);
+  assert.equal(session.videoUrl, 'https://cdn.example/video-2.mkv');
+  assert.equal(session.backupVideos.length, 1);
+  assert.equal(
+    tryPromoteBackup(
+      session,
+      Object.assign(new Error('video 503 again'), { role: 'video' }),
+      id,
+      2
+    ),
+    false
+  );
+  assert.equal(session.videoUrl, 'https://cdn.example/video-2.mkv');
+  assert.equal(session.backupVideos.length, 1);
+});
+
+it('never promotes or consumes backups on abort/disconnect errors', () => {
+  const id = createSession(
+    'https://video.example/primary.mkv',
+    'https://audio.example/primary.m4a'
+  );
+  const session = muxRegistry.get(id)!;
+  session.backupVideos = [{ url: 'https://cdn.example/video-2.mkv' }];
+  session.backupAudios = [
+    { url: 'https://cdn.example/audio-2.m4a', trackIndex: 0 },
+  ];
+  const aborts = [
+    Object.assign(new Error('The operation was aborted'), {
+      name: 'AbortError',
+      role: 'video',
+    }),
+    Object.assign(new Error('The operation was aborted'), {
+      name: 'AbortError',
+      role: 'audio',
+    }),
+    new DOMException('The operation was aborted', 'AbortError'),
+  ];
+  for (const error of aborts) {
+    assert.equal(tryPromoteBackup(session, error, id, 0), false);
+  }
+  assert.equal(session.videoUrl, 'https://video.example/primary.mkv');
+  assert.equal(session.audioUrl, 'https://audio.example/primary.m4a');
+  assert.equal(session.backupVideos.length, 1);
+  assert.equal(session.backupAudios.length, 1);
+});
+
+it('uses only an explicit final URL host for legacy role-less promotion', () => {
+  const id = createSession(
+    'https://cdn.example/final-video.mkv',
+    'https://audio.example/audio.m4a'
+  );
+  const session = muxRegistry.get(id)!;
+  session.backupVideos = [{ url: 'https://cdn.example/backup-video.mkv' }];
+  session.backupAudios = [
+    { url: 'https://audio.example/backup-audio.m4a', trackIndex: 0 },
+  ];
+  // Message mentions the session video host, but without an explicit final URL
+  // property the legacy heuristic must not promote anything.
+  const noFinal = new Error(
+    'no ranged reads from video.example (206): invalid Content-Range'
+  );
+  assert.equal(tryPromoteBackup(session, noFinal, id, 0), false);
+  assert.equal(session.videoUrl, 'https://cdn.example/final-video.mkv');
+  assert.equal(session.backupVideos.length, 1);
+
+  const withFinal = Object.assign(
+    new Error('no ranged reads from video.example (404)'),
+    { resolvedUrl: 'https://cdn.example/redirected-video.mkv' }
+  );
+  assert.equal(tryPromoteBackup(session, withFinal, id, 0), true);
+  assert.equal(session.videoUrl, 'https://cdn.example/backup-video.mkv');
+  assert.equal(session.audioUrl, 'https://audio.example/audio.m4a');
+  assert.equal(session.backupAudios.length, 1);
+});
+
+it('reuses the stateless index by content identity across signed URLs and expires it by TTL', async () => {
+  const previousTtl = process.env.MUX_STATELESS_INDEX_TTL_MS;
+  process.env.MUX_STATELESS_INDEX_TTL_MS = '400';
+  try {
+    const path = '/video.mp4';
+    const firstId = createVideoOnlySession(
+      rangedOrigin.url(`${path}?token=one&sig=aaa`)
+    );
+    const before = countRequests(rangedOrigin, path);
+    const first = await fetch(`${baseUrl}/${firstId}/index.m3u8`);
+    assert.equal(first.status, 200);
+    assert.match(await first.text(), /#EXT-X-ENDLIST/);
+    const afterFirst = countRequests(rangedOrigin, path);
+    assert.ok(afterFirst > before, 'first playlist must index the origin');
+
+    const secondId = createVideoOnlySession(
+      rangedOrigin.url(`${path}?token=two&sig=bbb`)
+    );
+    const second = await fetch(`${baseUrl}/${secondId}/index.m3u8`);
+    assert.equal(second.status, 200);
+    assert.match(await second.text(), /#EXT-X-ENDLIST/);
+    assert.equal(
+      countRequests(rangedOrigin, path),
+      afterFirst,
+      'a session with the same content identity must reuse the index'
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const thirdId = createVideoOnlySession(
+      rangedOrigin.url(`${path}?token=three&sig=ccc`)
+    );
+    const third = await fetch(`${baseUrl}/${thirdId}/index.m3u8`);
+    assert.equal(third.status, 200);
+    assert.match(await third.text(), /#EXT-X-ENDLIST/);
+    assert.ok(
+      countRequests(rangedOrigin, path) > afterFirst,
+      'an expired index must be rebuilt'
+    );
+  } finally {
+    if (previousTtl === undefined) delete process.env.MUX_STATELESS_INDEX_TTL_MS;
+    else process.env.MUX_STATELESS_INDEX_TTL_MS = previousTtl;
+  }
+});
+
+it('keeps stateless indexing single-flight when the first client aborts', async () => {
+  const pad = Buffer.alloc(17 * 1024 * 1024);
+  const body = Buffer.concat([readFileSync(join(root, 'video.mp4')), pad]);
+  let probes = 0;
+  let requests = 0;
+  const slow = createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    if (pathname !== '/slow.mp4') {
+      res.writeHead(404).end();
+      return;
+    }
+    requests++;
+    const range = String(req.headers.range ?? '');
+    if (range === 'bytes=0-0') probes++;
+    const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+    const start = match ? Number(match[1]) : 0;
+    const end = match?.[2] ? Math.min(body.length - 1, Number(match[2])) : body.length - 1;
+    setTimeout(() => {
+      if (res.destroyed) return;
+      if (!match) {
+        res
+          .writeHead(200, {
+            'content-type': 'video/x-matroska',
+            'content-length': String(body.length),
+            'accept-ranges': 'bytes',
+          })
+          .end(body);
+        return;
+      }
+      res
+        .writeHead(206, {
+          'content-type': 'video/x-matroska',
+          'content-length': String(end - start + 1),
+          'content-range': `bytes ${start}-${end}/${body.length}`,
+          'accept-ranges': 'bytes',
+        })
+        .end(body.subarray(start, end + 1));
+    }, 60);
+  });
+  await new Promise<void>((resolve) => slow.listen(0, '127.0.0.1', resolve));
+  const slowBase = `http://127.0.0.1:${(slow.address() as AddressInfo).port}`;
+  const controller = new AbortController();
+  try {
+    const firstId = createVideoOnlySession(`${slowBase}/slow.mp4?token=one`);
+    const first = fetch(`${baseUrl}/${firstId}/index.m3u8`, {
+      signal: controller.signal,
+    }).catch(() => null);
+    await waitUntil(() => requests > 0);
+    controller.abort();
+    await first;
+
+    const secondId = createVideoOnlySession(`${slowBase}/slow.mp4?token=two`);
+    const second = await fetch(`${baseUrl}/${secondId}/index.m3u8`);
+    assert.equal(second.status, 200);
+    assert.match(await second.text(), /#EXT-X-ENDLIST/);
+    assert.equal(probes, 1, 'aborting the first client must not restart indexing');
+  } finally {
+    slow.closeAllConnections();
+    await new Promise<void>((resolve) => slow.close(() => resolve()));
+  }
+});

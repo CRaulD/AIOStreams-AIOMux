@@ -368,6 +368,11 @@ function buildServerOrHlsMergeStream(
 
 const warmedHlsSessions = new Set<string>();
 
+/** Warm URL for the follow-seek session (server route is `/mux/:sessionId/index.m3u8`). */
+export function warmHlsSessionUrl(baseUrl: string, sessionId: string): string {
+  return `${baseUrl.replace(/\/+$/, '')}/mux/${encodeURIComponent(sessionId)}/index.m3u8?warm=1`;
+}
+
 function warmConfirmedHlsSession(baseUrl: string, sessionId: string): void {
   if (
     process.env.MUX_HLS_PREFETCH !== '1' ||
@@ -381,7 +386,7 @@ function warmConfirmedHlsSession(baseUrl: string, sessionId: string): void {
     if (oldest) warmedHlsSessions.delete(oldest);
   }
   warmedHlsSessions.add(sessionId);
-  const url = `${baseUrl.replace(/\/+$/, '')}/mux/hls/${encodeURIComponent(sessionId)}/index.m3u8?warm=1`;
+  const url = warmHlsSessionUrl(baseUrl, sessionId);
   const fire = () =>
     fetch(url, { signal: AbortSignal.timeout(20_000) }).catch(() => {});
   if (isHlsPlaybackActive()) {

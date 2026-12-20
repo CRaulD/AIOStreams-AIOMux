@@ -45,8 +45,21 @@ let warned = false;
 function warnCache(error: unknown): void {
   if (warned) return;
   warned = true;
+  const cause =
+    error instanceof Error
+      ? (error as Error & { cause?: unknown }).cause
+      : undefined;
+  const causeMessage =
+    cause instanceof Error
+      ? cause.message
+      : cause !== undefined
+        ? String(cause)
+        : undefined;
   logger.warn(
-    { err: error instanceof Error ? error.message : String(error) },
+    {
+      err: error instanceof Error ? error.message : String(error),
+      ...(causeMessage ? { cause: causeMessage.slice(0, 200) } : {}),
+    },
     'mux cache I/O failed; serving from origin'
   );
 }

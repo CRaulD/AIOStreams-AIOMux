@@ -39,6 +39,14 @@ export function pendingDownloadReason(stream: ParsedStream): string | null {
 export function unplayableVideoReason(stream: ParsedStream): string | null {
   const file = stream.parsedFile;
   const label = text(stream);
+  // Addon error text (e.g. ElfHosted Comet placeholder) is not a media URL.
+  if (
+    /non[- ]?debrid searches disabled|use a debrid provider|no debrid (?:provider|account|key)/i.test(
+      label
+    )
+  ) {
+    return 'invalid_candidate';
+  }
   const is4k =
     /2160|4k|uhd/i.test(file?.resolution ?? '') ||
     /\b(?:2160p?|4k|uhd)\b/i.test(label);

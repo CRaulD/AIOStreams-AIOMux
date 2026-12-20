@@ -4,6 +4,7 @@ import type { Response } from 'undici';
 import { openUsenetFile } from '../usenet/integration/stream-session.js';
 import {
   CROSS_ORIGIN_SENSITIVE_HEADERS,
+  createLogger,
   makeRequest,
   rewriteRequestUrl,
   RateLimitedError,
@@ -70,13 +71,105 @@ function pathName(url: string): string | undefined {
   }
 }
 
-function contentRange(value: string | null) {
-  const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/.exec(value ?? '');
-  if (!match) return undefined;
-  return { start: Number(match[1]), end: Number(match[2]), size: Number(match[3]) };
+const logger = createLogger('media-info');
+
+const RANGE_CAPABILITY_TTL_MS = 60_000;
+const RANGE_CAPABILITY_MAX = 128;
+
+interface RangeCapabilityEntry {
+  expiresAt: number;
 }
 
-function finalHeaders(
+/** Host+path that recently answered a Range probe without usable ranges. */
+const rangeIncapable = new Map<string, RangeCapabilityEntry>();
+
+function safeHost(url: string): string {
+  try {
+    return new URL(url).host || '<invalid>';
+  } catch {
+    return '<invalid>';
+  }
+}
+
+function capabilityCacheKey(url: string): string | undefined {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.host.toLowerCase()}${parsed.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function cachedRangeIncapable(url: string): RangeCapabilityEntry | undefined {
+  const key = capabilityCacheKey(url);
+  if (!key) return undefined;
+  const entry = rangeIncapable.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    rangeIncapable.delete(key);
+    return undefined;
+  }
+  return entry;
+}
+
+function rememberRangeIncapable(originalUrl: string, target: string): void {
+  const expiresAt = Date.now() + RANGE_CAPABILITY_TTL_MS;
+  for (const key of new Set([
+    capabilityCacheKey(target),
+    capabilityCacheKey(originalUrl),
+  ])) {
+    if (!key) continue;
+    rangeIncapable.delete(key);
+    rangeIncapable.set(key, { expiresAt });
+  }
+  while (rangeIncapable.size > RANGE_CAPABILITY_MAX) {
+    const oldest = rangeIncapable.keys().next().value;
+    if (oldest === undefined) break;
+    rangeIncapable.delete(oldest);
+  }
+}
+
+/** One header value for logs: URL/token-safe, newline-free, bounded. */
+function headerValueForLog(value: string | null): string | undefined {
+  if (!value) return undefined;
+  return value
+    .replace(/https?:\/\/\S+/gi, '[redacted URL]')
+    .replace(
+      /((?:token|key|sig|signature|auth|authorization|password|secret|psig|hdnts)\s*[=:])\s*[^\s&;,]+/gi,
+      '$1[redacted]'
+    )
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
+/**
+ * Parses a response Content-Range with tri-state size semantics:
+ * - known: numeric total > 0 with end < total → `size = total`
+ * - unknown: `total=*` → `size = null` (ranged is supported, size is not guessed)
+ * - invalid: multipart, malformed, end < start, total = 0 or end >= total
+ *
+ * A wrong size poisons block-cache keys, segment counts and content keys, so
+ * invalid ranges are rejected instead of guessing.
+ */
+export function contentRange(value: string | null): {
+  start: number;
+  end: number;
+  size: number | null;
+  total: 'known' | 'unknown';
+} | undefined {
+  if (!value) return undefined;
+  const match = /^\s*bytes\s+(\d+)\s*-\s*(\d+)\s*\/\s*(\d+|\*)\s*$/i.exec(value);
+  if (!match) return undefined;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const size = match[3] === '*' ? null : Number(match[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return undefined;
+  if (size !== null && (!Number.isSafeInteger(size) || size <= 0 || end >= size)) return undefined;
+  return { start, end, size, total: size === null ? 'unknown' : 'known' };
+}
+
+export function finalHeaders(
   originalUrl: string,
   finalUrl: string,
   headers: Record<string, string>
@@ -196,13 +289,40 @@ async function readWithRetry(
   return doRead();
 }
 
+export type NoRangedReadsReason =
+  | 'not_ranged'
+  | 'invalid_content_range'
+  | 'unknown_size'
+  | 'http_error'
+  | 'cached_capability';
+
+export interface NoRangedReadsInfo {
+  statusCode?: number;
+  /** True only for range-capability failures eligible for sequential fallback. */
+  capabilityFailure?: boolean;
+  reason?: NoRangedReadsReason;
+  /** Size from a 200 Content-Length when that is the only reliable source. */
+  size?: number;
+}
+
 export class NoRangedReadsError extends Error {
+  readonly statusCode?: number;
+  readonly capabilityFailure: boolean;
+  readonly reason: NoRangedReadsReason;
+  readonly size?: number;
+
   constructor(
     message: string,
     readonly resolvedUrl: string,
-    readonly response?: Response
+    readonly response?: Response,
+    info: NoRangedReadsInfo = {}
   ) {
     super(message);
+    this.name = 'NoRangedReadsError';
+    this.statusCode = info.statusCode;
+    this.capabilityFailure = info.capabilityFailure ?? false;
+    this.reason = info.reason ?? 'http_error';
+    this.size = info.size;
   }
 }
 
@@ -227,6 +347,23 @@ export async function httpReader(
     });
   const retryTransient = opts.retryTransient ?? false;
   const retryMaxWaitMs = opts.retryMaxWaitMs ?? DEFAULT_RETRY_MAX_WAIT_MS;
+
+  const cachedCapability = cachedRangeIncapable(url);
+  if (cachedCapability) {
+    logger.debug(
+      { probe: 'http-probe', host: safeHost(url), reason: 'cached_capability' },
+      'range probe skipped (recent range-incapable host/path)'
+    );
+    // Reuse the caller's URL, not a stale signed redirect target: the fresh
+    // sequential GET resolves redirects again with current signatures.
+    throw new NoRangedReadsError(
+      `no ranged reads from ${safeHost(url)} (cached range-incapable; reason=cached_capability)`,
+      url,
+      undefined,
+      { capabilityFailure: true, reason: 'cached_capability' }
+    );
+  }
+
   const head = await readWithRetry(
     () => read(url, 'bytes=0-0', signal),
     signal,
@@ -235,22 +372,39 @@ export async function httpReader(
   );
   const target = head.url || url;
   const targetHeaders = finalHeaders(url, target, headers);
-  const headRange =
-    head.status === 206
-      ? contentRange(head.headers.get('content-range'))
-      : undefined;
+  const rawRange = head.headers.get('content-range');
+  const rawLength = head.headers.get('content-length');
+  const headRange = head.status === 206 ? contentRange(rawRange) : undefined;
+  // A 206 header's Content-Length is the length of this partial response, not
+  // the file. Only a numeric Content-Range total is a trustworthy file size.
   const size =
-    headRange?.start === 0 && headRange.end === 0
+    head.status === 206 &&
+    headRange?.start === 0 &&
+    headRange.total === 'known' &&
+    headRange.size !== null
       ? headRange.size
       : undefined;
+  // A 200 ignores Range; a numeric Content-Length is the only reliable size.
+  // Use it to decide whether this could still be a small HLS playlist before
+  // aborting the body, so a large full-file 200 never waits on body sniffing.
+  const rawCl = rawLength?.trim() ?? '';
+  const contentLengthSize = /^\d+$/.test(rawCl) ? Number(rawCl) : undefined;
+  const status200Size =
+    head.status === 200 &&
+    contentLengthSize !== undefined &&
+    Number.isSafeInteger(contentLengthSize) &&
+    contentLengthSize > 0
+      ? contentLengthSize
+      : undefined;
   const contentType = head.headers.get('content-type') ?? '';
+  const isSuccess = head.status >= 200 && head.status < 300;
   const maybeHls =
-    head.status >= 200 &&
-    head.status < 300 &&
-    (size === undefined ||
-      size < HLS_SKIP_MIN_SIZE_BYTES ||
-      HLS_CONTENT_TYPE_RE.test(contentType) ||
-      HLS_URL_RE.test(target));
+    isSuccess &&
+    (HLS_CONTENT_TYPE_RE.test(contentType) ||
+      HLS_URL_RE.test(target) ||
+      (status200Size === undefined
+        ? size === undefined
+        : status200Size < HLS_SKIP_MIN_SIZE_BYTES));
   const hls = maybeHls
     ? await detectHlsSource(target, signal, targetHeaders)
     : null;
@@ -265,13 +419,63 @@ export async function httpReader(
     };
   }
   if (!size) {
-    if (head.status !== 200) {
-      await head.body?.cancel().catch(() => undefined);
+    let capabilityFailure = false;
+    let reason: NoRangedReadsReason = 'http_error';
+    let knownSize: number | undefined;
+    if (head.status === 200) {
+      // The origin ignored Range and sent the whole file. Remember the
+      // Content-Length as size, but abort the body immediately: callers fall
+      // back to a fresh sequential GET only when this is a probe.
+      capabilityFailure = true;
+      reason = 'not_ranged';
+      knownSize = status200Size;
+    } else if (head.status === 206) {
+      capabilityFailure = true;
+      reason =
+        headRange?.total === 'unknown'
+          ? 'unknown_size'
+          : 'invalid_content_range';
+    } else if (head.status === 416 || head.status === 400) {
+      capabilityFailure = true;
+      reason = 'not_ranged';
+    }
+    await head.body?.cancel().catch(() => undefined);
+    if (capabilityFailure) rememberRangeIncapable(url, target);
+    const detail = [
+      rawRange
+        ? `content-range=${JSON.stringify(headerValueForLog(rawRange) ?? '')}`
+        : 'content-range=<missing>',
+      rawLength
+        ? `content-length=${JSON.stringify(headerValueForLog(rawLength) ?? '')}`
+        : '',
+      knownSize !== undefined ? `content-length-size=${knownSize}` : '',
+      `reason=${reason}`,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const logFields = {
+      probe: 'http-probe',
+      host: safeHost(url),
+      status: head.status,
+      contentRange: headerValueForLog(rawRange) ?? '<missing>',
+      contentLength: headerValueForLog(rawLength) ?? '<missing>',
+      reason,
+    };
+    if (capabilityFailure) {
+      logger.warn(logFields, 'range probe rejected; sequential fallback eligible');
+    } else {
+      logger.debug(logFields, 'range probe rejected');
     }
     throw new NoRangedReadsError(
-      `no ranged reads from ${new URL(url).host} (${head.status})`,
+      `no ranged reads from ${safeHost(url)} (${head.status}; ${detail})`,
       target,
-      head.status === 200 ? head : undefined
+      undefined,
+      {
+        statusCode: head.status,
+        capabilityFailure,
+        reason,
+        size: knownSize,
+      }
     );
   }
   await head.body?.cancel().catch(() => undefined);
@@ -317,9 +521,23 @@ export async function httpReader(
           range.end < maxEnd &&
           range.size === size;
         if (response.status !== 206 || !response.body || !validRange) {
+          const rawRange = response.headers.get('content-range');
+          const rawLength = response.headers.get('content-length');
+          const safeRange = headerValueForLog(rawRange) ?? '<missing>';
+          const safeLength = headerValueForLog(rawLength);
+          logger.warn(
+            {
+              probe: 'http-range-read',
+              status: response.status,
+              contentRange: safeRange,
+              contentLength: safeLength ?? '<missing>',
+              wanted: `${s}-${maxEnd - 1}/${size}`,
+            },
+            'range read rejected'
+          );
           const err: any = new Error(
             response.status === 206
-              ? 'range read failed (invalid Content-Range)'
+              ? `range read failed (invalid Content-Range: ${JSON.stringify(safeRange)}; wanted ${s}-${maxEnd - 1}/${size}${safeLength ? `; content-length=${JSON.stringify(safeLength)}` : ''})`
               : `range read failed (${response.status})`
           );
           err.status = response.status;
@@ -331,7 +549,10 @@ export async function httpReader(
 
       // Reuse previously negotiated mode; fall back closed -> open -> chunked on 403/416.
       let mode: 'closed' | 'open' | 'chunked' = negotiatedMode;
-      let first: { response: any; range: { start: number; end: number; size: number } };
+      let first: {
+        response: any;
+        range: { start: number; end: number; size: number | null };
+      };
       try {
         first = await fetchRange(mode, start, end);
       } catch (err: any) {

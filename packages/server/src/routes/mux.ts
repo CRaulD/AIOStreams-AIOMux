@@ -63,6 +63,23 @@ async function openMuxInput(
 }
 
 type MuxSession = NonNullable<ReturnType<typeof muxRegistry.get>>;
+type InputRole = 'video' | 'audio';
+
+/** At most one backup promotion per role per session (never ping-pong donors). */
+const promotedRoles = new WeakMap<object, Set<InputRole>>();
+
+function promotionUsed(session: MuxSession, role: InputRole): boolean {
+  return promotedRoles.get(session)?.has(role) === true;
+}
+
+function markPromotion(session: MuxSession, role: InputRole): void {
+  let roles = promotedRoles.get(session);
+  if (!roles) {
+    roles = new Set<InputRole>();
+    promotedRoles.set(session, roles);
+  }
+  roles.add(role);
+}
 
 function promoteBackupAudio(
   session: MuxSession,
@@ -76,8 +93,9 @@ function promoteBackupAudio(
   session.audioHeaders = next.headers;
   session.audioTrackIndex = next.trackIndex ?? session.audioTrackIndex;
   session.audioDurationSec = next.durationSec;
+  markPromotion(session, 'audio');
   logger.warn(
-    { sessionId, reason, filename: String(filename) },
+    { sessionId, reason, filename: String(filename), role: 'audio' },
     'Stream Merge switching to backup audio donor'
   );
   return true;
@@ -93,20 +111,33 @@ function promoteBackupVideo(
   if (!next) return false;
   session.videoUrl = next.url;
   session.videoHeaders = next.headers;
+  markPromotion(session, 'video');
   logger.warn(
-    { sessionId, reason, filename: String(filename) },
+    { sessionId, reason, filename: String(filename), role: 'video' },
     'Stream Merge switching to backup video URL'
   );
   return true;
 }
 
-function errorMentionsUrlHost(error: unknown, url: string): boolean {
+function hostOf(url: string | undefined): string | undefined {
+  if (!url) return undefined;
   try {
-    const host = new URL(url).host.toLowerCase();
-    return Boolean(host) && safeError(error).toLowerCase().includes(host);
+    return new URL(url).host.toLowerCase();
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/** Only an explicit final/resolved URL counts for the legacy host fallback. */
+function explicitFinalHost(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const record = error as { finalUrl?: unknown; resolvedUrl?: unknown };
+  for (const value of [record.finalUrl, record.resolvedUrl]) {
+    if (typeof value !== 'string') continue;
+    const host = hostOf(value);
+    if (host) return host;
+  }
+  return undefined;
 }
 
 function isAudioPromotionError(error: unknown): boolean {
@@ -124,31 +155,95 @@ function isAudioPromotionError(error: unknown): boolean {
   );
 }
 
-function tryPromoteBackup(
+function errorInputRole(error: unknown): 'video' | 'audio' | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const role = (error as { role?: unknown }).role;
+  return role === 'video' || role === 'audio' ? role : undefined;
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  const name =
+    error && typeof error === 'object'
+      ? (error as { name?: unknown }).name
+      : undefined;
+  if (name === 'TimeoutError') return false;
+  if (name === 'AbortError') return true;
+  return /operation was aborted|aborterror|\baborted\b|client (?:closed|disconnected)/i.test(
+    safeError(error)
+  );
+}
+
+export function tryPromoteBackup(
   session: MuxSession,
   error: unknown,
   sessionId: string,
   filename: number | string
 ): boolean {
+  const role = errorInputRole(error);
+  if (isAbortLikeError(error)) {
+    logger.info(
+      { sessionId, role: role ?? null, reason: safeError(error) },
+      'Stream Merge backup promotion skipped on abort'
+    );
+    return false;
+  }
+  if (role) {
+    const reason = safeError(error);
+    if (promotionUsed(session, role)) {
+      logger.info(
+        { sessionId, role, reason },
+        'Stream Merge backup promotion skipped; already used for role'
+      );
+      return false;
+    }
+    if (role === 'video') {
+      if (
+        session.backupVideos?.length &&
+        promoteBackupVideo(session, reason, sessionId, filename)
+      ) {
+        return true;
+      }
+      logger.warn(
+        { sessionId, role, reason },
+        'Stream Merge video input failed with no backup video'
+      );
+      return false;
+    }
+    if (
+      session.backupAudios?.length &&
+      promoteBackupAudio(session, reason, sessionId, filename)
+    ) {
+      return true;
+    }
+    logger.warn(
+      { sessionId, role, reason },
+      'Stream Merge audio input failed with no backup audio'
+    );
+    return false;
+  }
+  // Legacy errors without a role: only an explicit final/resolved URL host can
+  // identify one side, and never more than once per role. No blind default.
   if (!isAudioPromotionError(error)) return false;
+  const finalHost = explicitFinalHost(error);
+  if (!finalHost) return false;
+  const videoMatch = hostOf(session.videoUrl) === finalHost;
+  const audioMatch = hostOf(session.audioUrl) === finalHost;
   const reason = safeError(error);
-  const videoFailed = errorMentionsUrlHost(error, session.videoUrl);
   if (
-    videoFailed &&
+    videoMatch &&
+    !audioMatch &&
+    !promotionUsed(session, 'video') &&
     session.backupVideos?.length &&
     promoteBackupVideo(session, reason, sessionId, filename)
   ) {
     return true;
   }
   if (
+    audioMatch &&
+    !videoMatch &&
+    !promotionUsed(session, 'audio') &&
     session.backupAudios?.length &&
     promoteBackupAudio(session, reason, sessionId, filename)
-  ) {
-    return true;
-  }
-  if (
-    session.backupVideos?.length &&
-    promoteBackupVideo(session, reason, sessionId, filename)
   ) {
     return true;
   }
@@ -208,7 +303,20 @@ async function resolveRouteSession(
 }
 
 const hlsCache = createHlsCacheFromEnv();
-const hlsIndexes = new WeakMap<MuxSession, Promise<HlsIndex>>();
+interface StatelessIndexEntry {
+  promise: Promise<HlsIndex>;
+  expiresAt: number;
+  controller: AbortController;
+}
+const HLS_STATELESS_INDEX_TTL_MS = 10 * 60 * 1000;
+const HLS_STATELESS_INDEX_TIMEOUT_MS = 180_000;
+const hlsIndexes = new Map<string, StatelessIndexEntry>();
+const hlsIndexCounters = { hits: 0, misses: 0 };
+
+function statelessIndexTtlMs(): number {
+  const raw = Number(process.env.MUX_STATELESS_INDEX_TTL_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : HLS_STATELESS_INDEX_TTL_MS;
+}
 
 async function withHlsInput<T>(
   url: string,
@@ -246,24 +354,94 @@ async function withHlsInputs<T>(
   );
 }
 
+/** URL identity without signed query/hash, safe for content-keyed caches. */
+function urlContentIdentity(url: string | undefined): string {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url);
+    return `${parsed.host.toLowerCase()}${parsed.pathname}`;
+  } catch {
+    return url.split(/[?#]/, 1)[0] ?? url;
+  }
+}
+
+/**
+ * Stateless index key by content identity (host+path + metadata), never by
+ * signed query tokens. The registry entry keeps only the hash, not the URLs.
+ */
+function statelessIndexKey(session: MuxSession): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        urlContentIdentity(session.videoUrl),
+        urlContentIdentity(session.audioUrl),
+        session.audioTrackIndex ?? '',
+        Math.round((session.videoDurationSec ?? 0) * 10),
+        Math.round((session.audioDurationSec ?? 0) * 10),
+        session.videoFilename ?? '',
+        session.audioFilename ?? '',
+      ])
+    )
+    .digest('hex');
+}
+
 function getHlsIndex(
   session: MuxSession,
-  signal: AbortSignal
+  _signal: AbortSignal
 ): Promise<HlsIndex> {
-  const cached = hlsIndexes.get(session);
-  if (cached) return cached;
-  const pending = withHlsInputs(session, signal, (video, audio) =>
+  const key = statelessIndexKey(session);
+  const now = Date.now();
+  const cached = hlsIndexes.get(key);
+  if (cached && cached.expiresAt > now) {
+    hlsIndexCounters.hits++;
+    return cached.promise;
+  }
+  if (cached) {
+    cached.controller.abort();
+    hlsIndexes.delete(key);
+  }
+  hlsIndexCounters.misses++;
+  // The index has its own lifetime: a player abort must not discard progress
+  // and force three clients to re-index the same container from scratch.
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(new Error('stateless HLS index timeout')),
+    HLS_STATELESS_INDEX_TIMEOUT_MS
+  );
+  timeout.unref?.();
+  let pending!: Promise<HlsIndex>;
+  pending = withHlsInputs(session, controller.signal, (video, audio) =>
     createHlsIndex({
       video,
       audio,
       audioTrackIndex: session.audioTrackIndex,
-      signal,
+      signal: controller.signal,
     })
-  ).catch((error) => {
-    hlsIndexes.delete(session);
-    throw error;
+  )
+    .finally(() => clearTimeout(timeout))
+    .catch((error) => {
+      if (hlsIndexes.get(key)?.promise === pending) hlsIndexes.delete(key);
+      throw error;
+    });
+  hlsIndexes.set(key, {
+    promise: pending,
+    expiresAt: now + statelessIndexTtlMs(),
+    controller,
   });
-  hlsIndexes.set(session, pending);
+  if (hlsIndexes.size > 64) {
+    for (const [entryKey, entry] of hlsIndexes) {
+      if (hlsIndexes.size <= 64) break;
+      if (entry.expiresAt <= now) {
+        entry.controller.abort();
+        hlsIndexes.delete(entryKey);
+      }
+    }
+    for (const [entryKey, entry] of hlsIndexes) {
+      if (hlsIndexes.size <= 64) break;
+      entry.controller.abort();
+      hlsIndexes.delete(entryKey);
+    }
+  }
   return pending;
 }
 
@@ -443,6 +621,8 @@ async function closeHlsSession(sessionId: string): Promise<void> {
 
 /** Shutdown/test hook: close every live session, including in-flight openings. */
 export async function closeAllHlsSessions(): Promise<void> {
+  for (const entry of hlsIndexes.values()) entry.controller.abort();
+  hlsIndexes.clear();
   const sessions = [...hlsFollowSessions.values()];
   hlsFollowSessions.clear();
   await Promise.allSettled(sessions.map((hls) => hls.close()));
@@ -619,6 +799,7 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
     res.status(404).json({ error: 'HLS segment not found' });
     return;
   }
+  const requestStartedAt = Date.now();
 
   // A playlist request opens the follow-seek session; its segments are served
   // from that session. Without one, the stateless path below is unchanged.
@@ -637,10 +818,17 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
         // Only start the seg-0 background worker when the player requests segment 0;
         // segment 1 alone (e.g. Nuvio HlsParameterSetInit on resume) or any seek
         // lets getSegment() open directly at the requested segment without wasting seg 0.
+        const statsBefore = follow.stats();
         if (segmentIndex === 0) {
           await follow.ensureBackground();
         }
         const segment = await follow.getSegment(segmentIndex);
+        const segmentReadyAt = Date.now();
+        const waitMs = segmentReadyAt - requestStartedAt;
+        const statsAfter = follow.stats();
+        const cacheHit = statsAfter.cacheHits > statsBefore.cacheHits;
+        const workerRestarts =
+          statsAfter.backgroundRestarts - statsBefore.backgroundRestarts;
         if (res.destroyed) return;
         if (segmentIndex === 0) {
           logger.info(
@@ -657,13 +845,41 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
           .set('cache-control', 'public, max-age=31536000, immutable')
           .type('video/mp2t');
         const body = createReadStream(segment.file);
+        let firstByteAt: number | null = null;
         res.on('close', () => body.destroy());
         body.on('error', (error) =>
           failSegment(res, sessionId, rawIndex, error)
         );
+        // Passive per-segment timing instrumentation; never changes delivery.
+        res.once('finish', () => {
+          const totalMs = Date.now() - requestStartedAt;
+          logger.info(
+            {
+              sessionId,
+              segment: segmentIndex,
+              path: 'follow',
+              waitMs,
+              firstByteMs:
+                firstByteAt !== null ? firstByteAt - requestStartedAt : waitMs,
+              totalMs,
+              bytes: segment.size,
+              hit: cacheHit,
+              cacheHits: statsAfter.cacheHits - statsBefore.cacheHits,
+              cacheMisses: statsAfter.cacheMisses - statsBefore.cacheMisses,
+              workerRestarts,
+              videoHost: hostOf(session.videoUrl) ?? null,
+              audioHost: hostOf(session.audioUrl) ?? null,
+            },
+            'HLS segment timing'
+          );
+        });
         body.pipe(res);
+        body.once('data', () => {
+          if (firstByteAt === null) firstByteAt = Date.now();
+        });
         return;
       } catch (error) {
+        if (res.destroyed) return;
         if (/wait timed out/i.test(safeError(error)) && session.videoUrl) {
           deferSlowVideoOrigin(session.videoUrl);
         }
@@ -706,12 +922,15 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
   const onClientClose = () => abort.abort();
   res.on('close', onClientClose);
   try {
+    const indexHitsBefore = hlsIndexCounters.hits;
     const index = await getHlsIndex(session, abort.signal);
+    const indexCacheHit = hlsIndexCounters.hits > indexHitsBefore;
     const segment = index.segments[segmentIndex];
     if (!segment) {
       res.status(404).json({ error: 'HLS segment not found' });
       return;
     }
+    const cacheBefore = hlsCache.stats();
     const body = await hlsCache.get(sessionId, segmentIndex, (outputPath) =>
       withHlsInputs(session, abort.signal, (video, audio) =>
         generateHlsSegment({
@@ -724,9 +943,33 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
         })
       )
     );
+    const waitMs = Date.now() - requestStartedAt;
+    const cacheAfter = hlsCache.stats();
     if (res.destroyed) return;
+    res.once('finish', () => {
+      const totalMs = Date.now() - requestStartedAt;
+      logger.info(
+        {
+          sessionId,
+          segment: segmentIndex,
+          path: 'stateless',
+          waitMs,
+          firstByteMs: waitMs,
+          totalMs,
+          bytes: body.length,
+          hit: cacheAfter.hits > cacheBefore.hits,
+          cacheHits: cacheAfter.hits - cacheBefore.hits,
+          cacheMisses: cacheAfter.misses - cacheBefore.misses,
+          indexCacheHit,
+          videoHost: hostOf(session.videoUrl) ?? null,
+          audioHost: hostOf(session.audioUrl) ?? null,
+        },
+        'HLS segment timing'
+      );
+    });
     res.status(200).type('video/mp2t').send(body);
   } catch (error) {
+    if (res.destroyed) return;
     hlsError(res, sessionId, error, `segment ${rawIndex} generation`);
   } finally {
     res.removeListener('close', onClientClose);

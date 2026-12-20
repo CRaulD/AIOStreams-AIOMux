@@ -1175,6 +1175,57 @@ describe('HLS VOD controller (fase 8B)', () => {
       else process.env.MUX_HLS_MIN_FREE_BYTES = savedMinFree;
     }
   });
+
+  it('writes index.json atomically with .bak and recovers a corrupt primary', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const options = optionsFor(newCacheRoot());
+    const dir = join(options.cacheRoot, keyOf(options));
+    const indexPath = join(dir, 'index.json');
+    await withSession(options, async () => undefined);
+    assert.ok(existsSync(indexPath));
+    await withSession(options, async () => undefined);
+    const backupPath = `${indexPath}.bak`;
+    assert.ok(existsSync(backupPath), 'rewrite must preserve the previous JSON as .bak');
+    const good = readFileSync(backupPath, 'utf8');
+    assert.doesNotThrow(() => JSON.parse(good));
+
+    writeFileSync(indexPath, '{corrupt', 'utf8');
+    await withSession(options, async (session) => {
+      assert.ok(session.segments.length > 0);
+    });
+    assert.equal(readFileSync(indexPath, 'utf8'), good);
+    assert.equal(readFileSync(backupPath, 'utf8'), good);
+    assert.equal(statSync(indexPath).mode & 0o777, 0o600);
+    assert.ok(
+      !readdirSync(dir).some((name) => name.startsWith('.tmp-')),
+      'no leftover temporary files after recovery'
+    );
+  });
+
+  it('recovers a corrupt sync-offsets.json from .bak without clobbering it', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const cacheRoot = newCacheRoot();
+    const options = optionsFor(cacheRoot, {
+      syncCacheKey: 'release-key-recover',
+      audioDurationSec: fixtureDuration + 3,
+    });
+    const primary = join(cacheRoot, 'sync-offsets.json');
+    const backup = `${primary}.bak`;
+    const good = JSON.stringify([
+      ['release-key-recover', { offsetSec: 1.25, updatedAt: Date.now() }],
+    ]);
+    writeFileSync(primary, '{corrupt', 'utf8');
+    writeFileSync(backup, good, 'utf8');
+    await withSession(options, async (session) => {
+      assert.ok(session.segments.length > 0);
+    });
+    assert.equal(readFileSync(primary, 'utf8'), good);
+    assert.equal(readFileSync(backup, 'utf8'), good);
+    assert.ok(
+      !readdirSync(cacheRoot).some((name) => name.startsWith('.tmp-')),
+      'no leftover temporary files after recovery'
+    );
+  });
 });
 
 describe('MUX_HLS_BACKGROUND', () => {

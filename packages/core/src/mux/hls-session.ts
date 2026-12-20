@@ -238,6 +238,7 @@ interface BackgroundState {
   child: ChildProcess | null;
   error: Error | null;
   stderr: string;
+  videoMarkers: string[];
   waiters: Map<number, BackgroundWaiter[]>;
 }
 
@@ -317,33 +318,52 @@ interface SyncOffsetCacheEntry {
 const SYNC_OFFSET_CACHE_MAX = 500;
 const SYNC_OFFSET_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+function parseSyncOffsetRows(
+  raw: string,
+  now: number
+): Map<string, SyncOffsetCacheEntry> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const map = new Map<string, SyncOffsetCacheEntry>();
+  for (const row of parsed.slice(-SYNC_OFFSET_CACHE_MAX)) {
+    if (
+      Array.isArray(row) &&
+      typeof row[0] === 'string' &&
+      row[1] &&
+      typeof row[1] === 'object' &&
+      typeof (row[1] as SyncOffsetCacheEntry).offsetSec === 'number' &&
+      Number.isFinite((row[1] as SyncOffsetCacheEntry).offsetSec) &&
+      typeof (row[1] as SyncOffsetCacheEntry).updatedAt === 'number' &&
+      now - (row[1] as SyncOffsetCacheEntry).updatedAt <= SYNC_OFFSET_CACHE_TTL_MS
+    ) {
+      map.set(row[0], row[1] as SyncOffsetCacheEntry);
+    }
+  }
+  return map;
+}
+
 async function readSyncOffsetMap(
   cacheRoot: string
 ): Promise<Map<string, SyncOffsetCacheEntry>> {
   const file = path.join(cacheRoot, 'sync-offsets.json');
-  try {
-    const raw = JSON.parse(await readFile(file, 'utf8')) as unknown;
-    if (!Array.isArray(raw)) return new Map();
-    const now = Date.now();
-    const map = new Map<string, SyncOffsetCacheEntry>();
-    for (const row of raw.slice(-SYNC_OFFSET_CACHE_MAX)) {
-      if (
-        Array.isArray(row) &&
-        typeof row[0] === 'string' &&
-        row[1] &&
-        typeof row[1] === 'object' &&
-        typeof (row[1] as SyncOffsetCacheEntry).offsetSec === 'number' &&
-        Number.isFinite((row[1] as SyncOffsetCacheEntry).offsetSec) &&
-        typeof (row[1] as SyncOffsetCacheEntry).updatedAt === 'number' &&
-        now - (row[1] as SyncOffsetCacheEntry).updatedAt <= SYNC_OFFSET_CACHE_TTL_MS
-      ) {
-        map.set(row[0], row[1] as SyncOffsetCacheEntry);
-      }
+  const now = Date.now();
+  for (const candidate of [file, `${file}.bak`]) {
+    const raw = await readFile(candidate, 'utf8').catch(() => null);
+    if (raw === null) continue;
+    const map = parseSyncOffsetRows(raw, now);
+    if (!map) continue;
+    if (candidate !== file) {
+      // Restore the primary from the last good backup without clobbering it.
+      await atomicWrite(file, raw, false).catch(() => undefined);
     }
     return map;
-  } catch {
-    return new Map();
   }
+  return new Map();
 }
 
 async function readSyncOffsetCache(
@@ -370,12 +390,10 @@ async function writeSyncOffsetCache(
     map.delete(oldest);
   }
   const file = path.join(cacheRoot, 'sync-offsets.json');
-  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tmp, JSON.stringify([...map]), { mode: 0o600 });
-    await rename(tmp, file);
+    await atomicWrite(file, JSON.stringify([...map]));
   } catch {
-    await rm(tmp, { force: true }).catch(() => undefined);
+    // Cache persistence is best effort; playback still has the in-memory offset.
   }
 }
 
@@ -392,6 +410,72 @@ function cacheKey(
     canonicalHeaders(audioHeaders),
   ];
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');
+}
+
+export type InputRole = 'video' | 'audio';
+
+function tagInputError<T extends object>(error: T, role: InputRole): T {
+  const tagged = error as T & { role?: InputRole };
+  if (!tagged.role) tagged.role = role;
+  return tagged;
+}
+
+function tagInputRole(role: InputRole) {
+  return (error: unknown): never => {
+    if (error && typeof error === 'object') {
+      tagInputError(error, role);
+    }
+    throw error;
+  };
+}
+
+async function withInputRole<T>(role: InputRole, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error && typeof error === 'object') {
+      tagInputError(error, role);
+    }
+    throw error;
+  }
+}
+
+function playlistUrlMarkers(playlist: string): string[] {
+  const markers = new Set<string>();
+  for (const match of playlist.matchAll(/https?:\/\/[^\s"']+/g)) {
+    markers.add(match[0]);
+  }
+  return [...markers];
+}
+
+function errorInputRole(error: unknown): InputRole | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const role = (error as { role?: unknown }).role;
+  return role === 'video' || role === 'audio' ? role : undefined;
+}
+
+/** Carry role and explicit final URLs across a sanitized error wrapper. */
+function copyInputErrorMeta(target: Error, source: unknown): Error {
+  if (!source || typeof source !== 'object') return target;
+  const record = source as {
+    role?: unknown;
+    resolvedUrl?: unknown;
+    finalUrl?: unknown;
+  };
+  const tagged = target as Error & {
+    role?: InputRole;
+    resolvedUrl?: string;
+    finalUrl?: string;
+  };
+  const role = errorInputRole(source);
+  if (role) tagged.role = role;
+  if (typeof record.resolvedUrl === 'string') {
+    tagged.resolvedUrl = record.resolvedUrl;
+  }
+  if (typeof record.finalUrl === 'string') {
+    tagged.finalUrl = record.finalUrl;
+  }
+  return target;
 }
 
 function safeMessage(error: unknown, options?: Pick<HlsSessionOptions, 'videoUrl' | 'audioUrl' | 'headers' | 'videoHeaders' | 'audioHeaders'>): string {
@@ -411,14 +495,46 @@ function safeMessage(error: unknown, options?: Pick<HlsSessionOptions, 'videoUrl
   return message.replace(/https?:\/\/\S+/gi, '[redacted URL]').replace(/[\r\n]+/g, ' ').slice(0, 1000);
 }
 
-async function atomicWrite(file: string, data: string): Promise<void> {
+async function atomicWrite(
+  file: string,
+  data: string,
+  preserveBackup = true
+): Promise<void> {
   const dir = path.dirname(file);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  await chmod(dir, 0o700);
-  const tmp = path.join(dir, `.tmp-${randomBytes(8).toString('hex')}`);
-  await writeFile(tmp, data, { mode: 0o600 });
-  await chmod(tmp, 0o600);
-  await rename(tmp, file);
+  await chmod(dir, 0o700).catch(() => undefined);
+  const tmp = path.join(dir, `.tmp-${process.pid}-${randomBytes(8).toString('hex')}`);
+  try {
+    const handle = await open(tmp, 'w', 0o600);
+    try {
+      await handle.writeFile(data, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await chmod(tmp, 0o600);
+    const backup = `${file}.bak`;
+    if (preserveBackup) {
+      // Keep the last good generation as .bak before swapping the primary in.
+      try {
+        await rename(file, backup);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          await rm(backup, { force: true }).catch(() => undefined);
+          await rename(file, backup).catch(() => undefined);
+        }
+      }
+    }
+    await rename(tmp, file);
+    const dirHandle = await open(dir, 'r').catch(() => null);
+    if (dirHandle) {
+      await dirHandle.sync().catch(() => undefined);
+      await dirHandle.close().catch(() => undefined);
+    }
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 function parseMetadata(raw: string): CacheMetadata | null {
@@ -462,8 +578,19 @@ function parseMetadata(raw: string): CacheMetadata | null {
 }
 
 async function readMetadata(dir: string): Promise<CacheMetadata | null> {
-  const raw = await readFile(path.join(dir, 'index.json'), 'utf8').catch(() => null);
-  return raw === null ? null : parseMetadata(raw);
+  const file = path.join(dir, 'index.json');
+  for (const candidate of [file, `${file}.bak`]) {
+    const raw = await readFile(candidate, 'utf8').catch(() => null);
+    if (raw === null) continue;
+    const meta = parseMetadata(raw);
+    if (!meta) continue;
+    if (candidate !== file) {
+      // Recover the primary from the last good backup without clobbering it.
+      await atomicWrite(file, raw, false).catch(() => undefined);
+    }
+    return meta;
+  }
+  return null;
 }
 
 function writeMetadata(dir: string, meta: CacheMetadata): Promise<void> {
@@ -1115,10 +1242,27 @@ class HlsSessionImpl implements HlsSession {
     } catch (error) {
       return Promise.reject(error);
     }
+    const startedAt = Date.now();
+    const hitsBefore = this.counters.cacheHits;
     const promise = trackHlsCritical(() => this.fetchOnce(index, false));
     promise.then(
-      () => {
+      (segment) => {
+        const ms = Date.now() - startedAt;
         if (!this.closed) this.scheduleNext(index);
+        // Passive latency probe: slow waits and periodic samples go to info;
+        // the rest stays out of the steady-state log volume.
+        if (ms >= 1500 || (index > 0 && index % 60 === 0)) {
+          logger.info(
+            {
+              segment: index,
+              ms,
+              bytes: segment.size,
+              cacheHit: this.counters.cacheHits > hitsBefore,
+              background: !!this.background,
+            },
+            'HLS segment fetch timing'
+          );
+        }
       },
       () => undefined
     );
@@ -1284,8 +1428,21 @@ class HlsSessionImpl implements HlsSession {
     return ready;
   }
 
-  private backgroundError(message: string): Error {
-    return new Error(safeMessage(new Error(message), this.ctx));
+  private backgroundError(message: string, role?: InputRole): Error {
+    const error = new Error(safeMessage(new Error(message), this.ctx));
+    if (role) tagInputError(error, role);
+    return error;
+  }
+
+  /** Attribute a failed ffmpeg run to one input only on positive stderr evidence. */
+  private failureRole(stderr: string, videoMarkers: string[]): InputRole | undefined {
+    if (!stderr) return undefined;
+    const mentions = (value: string) => value.length > 0 && stderr.includes(value);
+    const audio = mentions(this.ctx.audioUrl);
+    const video = videoMarkers.some(mentions) || mentions(this.ctx.videoUrl);
+    if (audio && !video) return 'audio';
+    if (video && !audio) return 'video';
+    return undefined;
   }
 
   private isBackgroundCurrent(state: BackgroundState): boolean {
@@ -1420,12 +1577,17 @@ class HlsSessionImpl implements HlsSession {
         .map((segment) => (segment.end - start).toFixed(6));
       const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
       let args: string[];
+      let videoMarkers: string[] = [this.ctx.videoUrl];
       const offset = this.ctx.audioOffsetSec;
       if (this.ctx.hlsVideoSegments) {
         const videoWindowPath = path.join(dir, 'video-window.m3u8');
         const windowPlaylist = this.ctx.hlsVideoProxy
           ? this.ctx.hlsVideoProxy.buildWindowPlaylist(startIndex, lastIndex)
           : buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, startIndex, lastIndex);
+        videoMarkers = [
+          videoWindowPath,
+          ...playlistUrlMarkers(windowPlaylist),
+        ];
         await writeFile(videoWindowPath, windowPlaylist, { mode: 0o600 });
         const rawAudioStart = start + offset;
         const audioSeek = Math.max(0, rawAudioStart);
@@ -1491,7 +1653,7 @@ class HlsSessionImpl implements HlsSession {
       const state: BackgroundState = {
         generation: ++this.backgroundGeneration,
         startIndex, lastIndex, nextIndex: startIndex, dir, child,
-        error: null, stderr: '', waiters: new Map(),
+        error: null, stderr: '', videoMarkers, waiters: new Map(),
       };
       this.background = state;
       this.counters.backgroundStarts++;
@@ -1544,7 +1706,9 @@ class HlsSessionImpl implements HlsSession {
 
   private failBackground(state: BackgroundState | undefined, error: unknown): void {
     if (!state || this.background !== state || state.error) return;
-    const safe = this.backgroundError(safeMessage(error, this.ctx));
+    const role =
+      errorInputRole(error) ?? this.failureRole(state.stderr, state.videoMarkers);
+    const safe = this.backgroundError(safeMessage(error, this.ctx), role);
     if (!this.closed) logger.warn({ error: safe.message }, 'background HLS worker failed');
     state.error = safe;
     state.child?.kill('SIGKILL');
@@ -1577,7 +1741,10 @@ class HlsSessionImpl implements HlsSession {
         index < this.segments.length - 1 &&
         !(await tsHasAudioPackets(produced))
       ) {
-        throw new Error(`background seg${index} missing audio packets`);
+        throw tagInputError(
+          new Error(`background seg${index} missing audio packets`),
+          'audio'
+        );
       }
       const target = segmentFile(this.ctx.dir, index);
       await chmod(produced, 0o600);
@@ -1649,12 +1816,14 @@ class HlsSessionImpl implements HlsSession {
     const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
     const relative = (segment.end - segment.start).toFixed(6);
     let args: string[];
+    let videoMarkers: string[] = [this.ctx.videoUrl];
     const offset = this.ctx.audioOffsetSec;
     if (this.ctx.hlsVideoSegments) {
       const videoWindowPath = path.join(jobDir, 'video-window.m3u8');
       const windowPlaylist = this.ctx.hlsVideoProxy
         ? this.ctx.hlsVideoProxy.buildWindowPlaylist(index, index)
         : buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, index, index);
+      videoMarkers = [videoWindowPath, ...playlistUrlMarkers(windowPlaylist)];
       await writeFile(videoWindowPath, windowPlaylist, { mode: 0o600 });
       const rawAudioStart = segment.start + offset;
       const audioSeek = Math.max(0, rawAudioStart);
@@ -1740,7 +1909,12 @@ class HlsSessionImpl implements HlsSession {
         .replace(/https?:\/\/\S+/gi, '[redacted URL]')
         .replace(/[\r\n]+/g, ' ')
         .slice(-1000);
-      throw new Error(`ffmpeg seg${index} ${reason}${detail ? `: ${detail}` : ''}`);
+      const failure = new Error(
+        `ffmpeg seg${index} ${reason}${detail ? `: ${detail}` : ''}`
+      );
+      const role = this.failureRole(stderr, videoMarkers);
+      if (role) tagInputError(failure, role);
+      throw failure;
     }
     const produced = path.join(jobDir, `seg${index}.ts`);
     const size = await sizeOf(produced);
@@ -1754,7 +1928,10 @@ class HlsSessionImpl implements HlsSession {
       !(await tsHasAudioPackets(produced))
     ) {
       await rm(jobDir, { recursive: true, force: true });
-      throw new Error(`ffmpeg seg${index} missing audio packets`);
+      throw tagInputError(
+        new Error(`ffmpeg seg${index} missing audio packets`),
+        'audio'
+      );
     }
     await chmod(produced, 0o600);
     await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
@@ -1785,11 +1962,13 @@ async function prepareContent(
       // any already-cached TS segments on disk when the timeline matches.
       const hlsIndex =
         preloadedHlsIndex ??
-        (await extractHlsVideoIndex(ctx.hlsVideoUrl, {
-          headers: ctx.hlsVideoHeaders,
-          timeoutMs: ctx.readTimeoutMs,
-          signal: ctx.lifetime.signal,
-        }));
+        (await withInputRole('video', () =>
+          extractHlsVideoIndex(ctx.hlsVideoUrl!, {
+            headers: ctx.hlsVideoHeaders,
+            timeoutMs: ctx.readTimeoutMs,
+            signal: ctx.lifetime.signal,
+          })
+        ));
       ctx.hlsVideoSegments = hlsIndex.segments;
       const cuts = [
         ...hlsIndex.segments.map((seg) => seg.start),
@@ -1834,16 +2013,22 @@ async function prepareContent(
         });
       }
     } else if (!meta) {
-      const probe = await detectContainer(videoLoopback, ctx.readTimeoutMs);
-      const index =
+      const probe = await withInputRole('video', () =>
+        detectContainer(videoLoopback, ctx.readTimeoutMs)
+      );
+      const index = await withInputRole<{
+        keyframes: number[];
+        duration: number;
+      }>('video', () =>
         probe.container === 'mkv'
-          ? await extractMkvIndex(videoLoopback, {
+          ? extractMkvIndex(videoLoopback, {
               timeoutMs: ctx.readTimeoutMs,
               initialHead: probe.headChunk,
               fileSize: probe.fileSize,
               readAheadBytes: 1024 * 1024,
             })
-          : await extractMp4Index(videoLoopback, { timeoutMs: ctx.readTimeoutMs });
+          : extractMp4Index(videoLoopback, { timeoutMs: ctx.readTimeoutMs })
+      );
       const plan = makeSegments(index.keyframes, index.duration, TARGET_SECONDS);
       const now = Date.now();
       meta = {
@@ -1987,7 +2172,7 @@ async function prepareContent(
     const count = root.activeKeys.get(key) ?? 0;
     if (count <= 1) root.activeKeys.delete(key);
     else root.activeKeys.set(key, count - 1);
-    throw new Error(safeMessage(error, ctx));
+    throw copyInputErrorMeta(new Error(safeMessage(error, ctx)), error);
   }
 }
 
@@ -2070,16 +2255,19 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
         readCap: Infinity,
         retryTransient: true,
         retryMaxWaitMs: 5_500,
-      }),
+      }).catch(tagInputRole('video')),
       httpReader(options.audioUrl, lifetime.signal, audioHeaders, {
         readCap: Infinity,
         retryTransient: true,
         retryMaxWaitMs: audioRetryMaxWaitMs,
-      }),
+      }).catch(tagInputRole('audio')),
     ]);
     const openMs = Date.now() - openStarted;
     if (!videoBase.hlsUrl && videoBase.size <= 0) {
-      throw new Error('video input has unknown size; follow-seek requires a ranged container or VOD HLS playlist');
+      throw tagInputError(
+        new Error('video input has unknown size; follow-seek requires a ranged container or VOD HLS playlist'),
+        'video'
+      );
     }
     if (videoBase.hlsUrl) {
       ctx.hlsVideoUrl = videoBase.hlsUrl;
@@ -2122,11 +2310,13 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     };
 
     if (ctx.hlsVideoUrl) {
-      const hlsIndex = await extractHlsVideoIndex(ctx.hlsVideoUrl, {
-        headers: ctx.hlsVideoHeaders,
-        timeoutMs: readTimeoutMs,
-        signal: lifetime.signal,
-      });
+      const hlsIndex = await withInputRole('video', () =>
+        extractHlsVideoIndex(ctx.hlsVideoUrl!, {
+          headers: ctx.hlsVideoHeaders,
+          timeoutMs: readTimeoutMs,
+          signal: lifetime.signal,
+        })
+      );
       await withHlsVideoProxy(
         hlsIndex.segments,
         ctx.hlsVideoHeaders,
@@ -2147,7 +2337,9 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     }
   })();
   lifecyclePromise.catch((error) => {
-    if (!accepted) reject(new Error(safeMessage(error, options)));
+    if (!accepted) {
+      reject(copyInputErrorMeta(new Error(safeMessage(error, options)), error));
+    }
   });
 
   try {

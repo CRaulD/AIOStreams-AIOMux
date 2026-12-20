@@ -43,6 +43,23 @@ describe('unplayableVideoReason', () => {
     assert.equal(unplayableVideoReason(s({ parsedFile: pf({ resolution: '2160p', encode: 'HEVC', visualTags: ['DV'] }) })), null);
     assert.equal(unplayableVideoReason(s({ parsedFile: pf({ resolution: '1080p', encode: 'AVC' }) })), null);
   });
+  it('rejects Comet/ElfHosted non-debrid placeholder text as invalid_candidate', () => {
+    const placeholder = s({
+      filename:
+        'Non-debrid searches disabled on ElfHosted, use a debrid provider or another instance',
+    });
+    assert.equal(unplayableVideoReason(placeholder), 'invalid_candidate');
+    assert.equal(isMergeVideoCandidate(placeholder), false);
+    assert.equal(
+      unplayableVideoReason(
+        s({
+          originalDescription:
+            'No debrid account configured for this addon; use a debrid provider',
+        })
+      ),
+      'invalid_candidate'
+    );
+  });
 });
 
 describe('pairingConflictReason', () => {
