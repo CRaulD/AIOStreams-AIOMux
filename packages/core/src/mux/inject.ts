@@ -662,7 +662,13 @@ export async function injectStreamMergeStreams(
           },
           'Stream Merge winning video already has target audio, skipping injection'
         );
-        return streams;
+        if (!pinToTop) return streams;
+        // No AIOMux card; pin the native winner without mutating its addon.
+        return streams.map((stream) =>
+          stream.id === resolvedPair.video.id
+            ? { ...stream, addon: { ...stream.addon, pinPosition: 'top' as const } }
+            : stream
+        );
       }
       logger.info(
         {

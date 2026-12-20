@@ -556,10 +556,14 @@ async function atomicWrite(
   await chmod(dir, 0o700).catch(() => undefined);
   const tmp = path.join(dir, `.tmp-${process.pid}-${randomBytes(8).toString('hex')}`);
   try {
+    // Cache metadata is disposable and validated by parseMetadata (bad files
+    // fall back to .bak). Do NOT fsync here: on this host a journal commit can
+    // block for seconds while a background worker writes 60 MB segments, and
+    // every index update (segment publish, cache hit touch, playlist prepare)
+    // holds the shared root lock. Atomic rename keeps readers consistent.
     const handle = await open(tmp, 'w', 0o600);
     try {
       await handle.writeFile(data, 'utf8');
-      await handle.sync();
     } finally {
       await handle.close();
     }
@@ -577,11 +581,6 @@ async function atomicWrite(
       }
     }
     await rename(tmp, file);
-    const dirHandle = await open(dir, 'r').catch(() => null);
-    if (dirHandle) {
-      await dirHandle.sync().catch(() => undefined);
-      await dirHandle.close().catch(() => undefined);
-    }
   } catch (error) {
     await rm(tmp, { force: true }).catch(() => undefined);
     throw error;
