@@ -45,15 +45,17 @@ import {
 } from './hls-video-index.js';
 import { detectAvOffsetSec } from './av-sync.js';
 
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const TARGET_SECONDS = 5;
+/** First segment is cut at the first keyframe >= this so playback starts on fewer bytes. */
+const FIRST_SEGMENT_SECONDS = 2;
 const DEFAULT_READ_TIMEOUT_MS = 30_000;
 const DEFAULT_JOB_TIMEOUT_MS = 180_000;
 const FIRST_SEGMENT_TIMEOUT_MS = 25_000;
 // Dexter 4K+1080p matched in 8.0s on a good run and timed out on the next; 8s left no margin.
 const AUTO_SYNC_TIMEOUT_MS = 14_000;
 /** Playlist open waits at most this long for auto-sync, then plays with the last known offset. */
-const AUTO_SYNC_CRITICAL_WAIT_MS = 6_000;
+const AUTO_SYNC_CRITICAL_WAIT_MS = 2_000;
 const DEFAULT_BACKGROUND_SECONDS = 120;
 const BACKGROUND_POLL_MS = 100;
 const KEY_DIR = /^[0-9a-f]{64}$/;
@@ -93,6 +95,12 @@ export interface HlsSessionOptions {
   audioOffsetSec?: number;
   /** Stable release key (independent of expiring URL tokens) to reuse confirmed sync offsets across restarts. */
   syncCacheKey?: string;
+  /**
+   * Stable content key (64 hex chars) for the on-disk index/segment directory.
+   * Use it so rotating signed URLs do not rebuild the index or discard every
+   * generated segment on the next playback. Invalid values fall back to URLs.
+   */
+  cacheDirKey?: string;
   /** Max time playlist open waits for auto-sync before deferring it to background. Defaults to 6s. */
   autoSyncWaitMs?: number;
   /** Wall-clock cap for auto-sync detection (including the background run). Defaults to 14s. */
@@ -1770,19 +1778,51 @@ class HlsSessionImpl implements HlsSession {
     }
     const waiters = list;
     return new Promise<void>((resolve, reject) => {
-      // Fail faster when the worker has not even produced the first segment of
-      // its window so a stalled origin cannot hold a zombie ffmpeg for 180s.
-      const timeoutMs =
-        state.nextIndex === state.startIndex
-          ? Math.min(this.ctx.jobTimeoutMs, FIRST_SEGMENT_TIMEOUT_MS)
-          : this.ctx.jobTimeoutMs;
-      const timer = setTimeout(
-        () => this.failBackground(state, this.backgroundError(`background seg${index} wait timed out`)),
-        timeoutMs
-      );
+      // Kill a stalled worker, not a slow one: the timer restarts while the
+      // segment ffmpeg is writing keeps growing (or the window advances).
+      // The first segment keeps the shorter no-progress threshold; jobTimeoutMs
+      // stays the hard ceiling for any wait.
+      const firstSegment = state.nextIndex === state.startIndex;
+      const stallTimeoutMs = firstSegment
+        ? Math.min(this.ctx.jobTimeoutMs, FIRST_SEGMENT_TIMEOUT_MS)
+        : this.ctx.jobTimeoutMs;
+      const hardDeadline = Date.now() + this.ctx.jobTimeoutMs;
+      let lastProgressAt = Date.now();
+      let seenNext = state.nextIndex;
+      let lastSize = 0;
+      let checking = false;
+      const timer = setInterval(() => {
+        if (!this.isBackgroundCurrent(state) || checking) return;
+        const now = Date.now();
+        if (state.nextIndex !== seenNext) {
+          seenNext = state.nextIndex;
+          lastSize = 0;
+          lastProgressAt = now;
+        } else if (!checking) {
+          checking = true;
+          void sizeOf(path.join(state.dir, `seg${state.nextIndex}.ts`))
+            .then((size) => {
+              if (size > lastSize) {
+                lastSize = size;
+                lastProgressAt = Math.max(lastProgressAt, Date.now());
+              }
+            })
+            .catch(() => undefined)
+            .finally(() => {
+              checking = false;
+            });
+        }
+        if (now >= hardDeadline || now - lastProgressAt >= stallTimeoutMs) {
+          this.failBackground(
+            state,
+            this.backgroundError(`background seg${index} wait timed out`)
+          );
+        }
+      }, BACKGROUND_POLL_MS);
+      timer.unref?.();
       waiters.push({
-        resolve: () => { clearTimeout(timer); resolve(); },
-        reject: (error) => { clearTimeout(timer); reject(error); },
+        resolve: () => { clearInterval(timer); resolve(); },
+        reject: (error) => { clearInterval(timer); reject(error); },
       });
     });
   }
@@ -2174,7 +2214,12 @@ async function prepareContent(
             })
           : extractMp4Index(videoLoopback, { timeoutMs: ctx.readTimeoutMs })
       );
-      const plan = makeSegments(index.keyframes, index.duration, TARGET_SECONDS);
+      const plan = makeSegments(
+        index.keyframes,
+        index.duration,
+        TARGET_SECONDS,
+        FIRST_SEGMENT_SECONDS
+      );
       const now = Date.now();
       meta = {
         version: CACHE_VERSION,
@@ -2415,7 +2460,11 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
   const videoHeaders = headersFor(options.headers, options.videoHeaders);
   const audioHeaders = headersFor(options.headers, options.audioHeaders);
   const root = await getRoot(options.cacheRoot, options.cacheMaxBytes);
-  const key = cacheKey(options, videoHeaders, audioHeaders);
+  const stableKey =
+    typeof options.cacheDirKey === 'string' && KEY_DIR.test(options.cacheDirKey)
+      ? options.cacheDirKey
+      : undefined;
+  const key = stableKey ?? cacheKey(options, videoHeaders, audioHeaders);
   const dir = path.join(root.dir, key);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await chmod(dir, 0o700);

@@ -1222,6 +1222,7 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     try {
       ({ sortedStreams } = await runPipeline([native, audio], {
         enabled: true,
+        pinToTop: true,
       }));
     } finally {
       capture.stop();
@@ -1230,11 +1231,45 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     assert.equal(sortedStreams.length, 2);
     assert.equal(findMerge(sortedStreams), undefined);
     assert.deepEqual(opened, [], 'a native PT video needs no probe');
+    const pinned = sortedStreams.find((stream) => stream.id === native.id);
+    assert.equal(
+      pinned?.addon.pinPosition,
+      'top',
+      'the native winner carries a top-pinned addon view'
+    );
+    assert.equal(
+      native.addon.pinPosition,
+      undefined,
+      'the shared addon object is never mutated'
+    );
     const skip = capture.lines.at(-1);
     assert.ok(skip, 'skip reason should be logged at info');
     assert.equal(skip.reason, 'winner_already_target_language');
     assert.equal(skip.videoFilename, native.filename);
     assert.deepEqual(skip.videoLanguages, ['Portuguese']);
+  });
+
+  it('does not pin the native winner when pinToTop is off', async (t) => {
+    setServerGate(t, true);
+    const native = makeStream({
+      url: 'https://native-pt.test/video.mkv',
+      filename: 'Movie.2160p.PT-BR.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        languages: ['Portuguese'],
+      }),
+    });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://native-pt.test/audio.mkv';
+    t.mock.method(muxProbe, 'open', async (url: string) => hlsFile(url));
+
+    const { sortedStreams } = await runPipeline([native, audio], {
+      enabled: true,
+    });
+
+    assert.equal(findMerge(sortedStreams), undefined);
+    const kept = sortedStreams.find((stream) => stream.id === native.id);
+    assert.equal(kept?.addon.pinPosition, undefined);
   });
 
   it('logs the skip reason when no eligible video donor exists', async () => {

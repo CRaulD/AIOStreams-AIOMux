@@ -479,7 +479,15 @@ export async function injectStreamMergeStreams(
       },
       'Stream Merge skipped: winning video already has target language'
     );
-    return streams;
+    if (!pinToTop) return streams;
+    // No AIOMux card (avoids a duplicate), but honor pinToTop: a cloned addon
+    // view for this one stream lets the final Sorter place the native winner
+    // first without mutating the shared addon or any other stream.
+    return streams.map((stream) =>
+      stream === video
+        ? { ...stream, addon: { ...stream.addon, pinPosition: 'top' as const } }
+        : stream
+    );
   }
 
   if (mode === 'client') {

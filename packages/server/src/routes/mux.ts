@@ -502,6 +502,25 @@ function buildSyncCacheKey(session: MuxSession): string | undefined {
     .digest('hex');
 }
 
+/**
+ * Content key for the on-disk follow-seek index and generated segments, so a
+ * rotated signed URL (FenixFlix audio token, Comet playback token) reuses the
+ * previous index and warm segments instead of rebuilding everything cold.
+ */
+function buildFollowHlsCacheKey(session: MuxSession): string | undefined {
+  const syncKey = buildSyncCacheKey(session);
+  if (!syncKey) return undefined;
+  let videoHost = '';
+  try {
+    videoHost = new URL(session.videoUrl).host.toLowerCase();
+  } catch {
+    // keep empty host
+  }
+  return createHash('sha256')
+    .update(`follow-hls:${syncKey}:${videoHost}`)
+    .digest('hex');
+}
+
 function followContentKey(session: MuxSession): string {
   return `${session.videoUrl}\0${session.audioUrl ?? ''}\0${session.audioTrackIndex ?? ''}`;
 }
@@ -556,6 +575,7 @@ function getOrOpenFollowSeekSession(
             audioTrackIndex: session.audioTrackIndex,
             audioDurationSec: session.audioDurationSec,
             syncCacheKey: buildSyncCacheKey(session),
+            cacheDirKey: buildFollowHlsCacheKey(session),
             cacheRoot: hlsFollowCacheDir,
             cacheMaxBytes: muxHlsCacheMaxBytes(),
             prefetch: muxHlsPrefetch(),

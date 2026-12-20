@@ -421,6 +421,48 @@ describe('HLS VOD controller (fase 8B)', () => {
     });
   });
 
+  it('cuts a shorter first segment (2 s target) while later segments keep 5 s', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    await withSession(optionsFor(newCacheRoot()), async (session) => {
+      const first = session.segments[0];
+      const firstDuration = first.end - first.start;
+      assert.ok(firstDuration >= 1.9 && firstDuration <= 2.1, `first segment was ${firstDuration}s`);
+      const rest = session.segments.slice(1, -1).map((segment) => segment.end - segment.start);
+      assert.ok(rest.length > 0);
+      assert.ok(rest.every((duration) => duration >= 4.9), `later segments: ${rest.join(',')}`);
+    });
+  });
+
+  it('reuses the index and segments through a stable cacheDirKey when URLs rotate', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const cacheRoot = newCacheRoot();
+    const stableKey = 'a'.repeat(64);
+    await withSession(
+      optionsFor(cacheRoot, {
+        cacheDirKey: stableKey,
+        videoUrl: `${origin.url('/video.mp4')}?token=first`,
+        audioUrl: `${origin.url('/audio.mp4')}?token=first`,
+      }),
+      async (session) => {
+        assert.ok(existsSync(join(cacheRoot, stableKey)), 'cache dir uses the stable key');
+        await session.getSegment(0);
+      }
+    );
+    await withSession(
+      optionsFor(cacheRoot, {
+        cacheDirKey: stableKey,
+        videoUrl: `${origin.url('/video.mp4')}?token=rotated`,
+        audioUrl: `${origin.url('/audio.mp4')}?token=rotated`,
+      }),
+      async (session) => {
+        const cached = await session.getSegment(0);
+        assert.ok(cached.size > 0);
+        assert.ok(session.stats().cacheHits > 0, 'segment came from the shared cache dir');
+        assert.equal(session.stats().jobs[0], undefined, 'the cached segment is not regenerated');
+      }
+    );
+  });
+
   it('single-flights a double fetch with identical bytes', async (t) => {
     if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
     await withSession(optionsFor(newCacheRoot()), async (session) => {

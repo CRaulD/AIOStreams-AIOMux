@@ -535,11 +535,16 @@ function assertMoovSize(moov: Mp4Box): void {
   }
 }
 
-/** Build contiguous cut points and segments from ascending keyframe times. */
+/**
+ * Build contiguous cut points and segments from ascending keyframe times.
+ * `firstTarget` lets the opening segment be shorter (e.g. 2s) so playback
+ * starts after fewer bytes while later segments keep the `target` cadence.
+ */
 export function makeSegments(
   keyframes: number[],
   duration: number,
-  target = 5
+  target = 5,
+  firstTarget = target
 ): Mp4SegmentPlan {
   if (!Number.isFinite(duration) || duration <= 0) {
     throw new Error('duration must be positive');
@@ -547,11 +552,15 @@ export function makeSegments(
   if (!Number.isFinite(target) || target <= 0) {
     throw new Error('target must be positive');
   }
+  if (!Number.isFinite(firstTarget) || firstTarget <= 0) {
+    throw new Error('firstTarget must be positive');
+  }
   const cuts = [0];
   while (cuts[cuts.length - 1] < duration) {
     const last = cuts[cuts.length - 1];
+    const step = cuts.length === 1 ? firstTarget : target;
     const next = keyframes.find(
-      (time) => time >= last + target - 1e-6 && time < duration
+      (time) => time >= last + step - 1e-6 && time < duration
     );
     if (next === undefined) break;
     cuts.push(next);

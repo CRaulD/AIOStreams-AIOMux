@@ -581,4 +581,21 @@ describe('makeSegments', () => {
       [0, 1, 2]
     );
   });
+
+  it('cuts a shorter first segment at the first keyframe >= firstTarget', () => {
+    const plan = makeSegments([0, 1, 2.002, 3.003, 7.007, 12.012, 17.017], 17.017, 5, 2);
+    assert.deepEqual(
+      plan.segments.map((segment) => [segment.start, segment.end]),
+      [
+        [0, 2.002],
+        [2.002, 7.007],
+        [7.007, 12.012],
+        [12.012, 17.017],
+      ]
+    );
+    // Without a first-target override the opening segment keeps the 5 s cadence.
+    const legacy = makeSegments([0, 1, 2.002, 3.003, 7.007, 12.012, 17.017], 17.017, 5);
+    assert.deepEqual(legacy.segments[0], { index: 0, start: 0, end: 7.007 });
+    assert.throws(() => makeSegments([0, 1], 1, 5, 0), /firstTarget must be positive/);
+  });
 });
