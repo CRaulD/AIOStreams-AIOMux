@@ -169,8 +169,13 @@ export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   selectionTimeoutMs?: number;
 }
 
-/** How long a pending selection keeps probing in the background. */
-export const STREAM_MERGE_SELECTION_TIMEOUT_MS = 10_000;
+/** How long a playback request waits for a pending selection before a retryable 504. */
+export const STREAM_MERGE_SELECTION_TIMEOUT_MS = 14_000;
+/**
+ * Probe work keeps running briefly after the request wait expires so the next
+ * click/reconnect joins a nearly finished selection instead of restarting cold.
+ */
+const SELECTION_WORK_GRACE_MS = 1_000;
 /** Total listing budget the wait below is carved out of. */
 export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 20_000;
 export const STREAM_MERGE_LIST_MIN_WAIT_MS = 6_000;
@@ -242,7 +247,7 @@ function getReusableSelection(key: string): SelectionReuseEntry | undefined {
   if (!entry) return undefined;
   if (
     Date.now() - entry.createdAt > SELECTION_REUSE_TTL_MS ||
-    !muxRegistry.get(entry.sessionId)
+    !muxRegistry.peek(entry.sessionId)
   ) {
     selectionReuseCache.delete(key);
     return undefined;
@@ -571,11 +576,16 @@ export async function injectStreamMergeStreams(
             ? await refreshStreams()
             : streams;
         const refreshedCandidates = refreshed.filter(isDonor);
+        const selectionTimeoutMs =
+          options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs();
+        const workTimeoutMs =
+          options.selectionTimeoutMs === undefined
+            ? selectionTimeoutMs + SELECTION_WORK_GRACE_MS
+            : selectionTimeoutMs;
         const selectFrom = (candidates: ParsedStream[]) =>
           selectMuxPairAsync(candidates, {
             ...selectionOptions,
-            timeoutMs:
-              options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs(),
+            timeoutMs: workTimeoutMs,
             waitBudgetMs: options.waitBudgetMs,
             parallelAudioPrewarm: true,
           });
@@ -616,6 +626,15 @@ export async function injectStreamMergeStreams(
     entry.sessionId = sessionId;
     reuseEntry = entry;
     if (reuseKey) rememberSelection(reuseKey, entry);
+    if (
+      mode === 'hls' &&
+      !(options.waitBudgetMs !== undefined && options.waitBudgetMs > 0)
+    ) {
+      // Prewarm: start probes as soon as the pending card exists so the first
+      // click/playlist joins an in-flight or ready selection instead of cold
+      // probing. The wait-budget path below starts the same single-flight work.
+      void muxRegistry.resolve(sessionId).catch(() => undefined);
+    }
   }
 
   if (

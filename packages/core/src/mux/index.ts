@@ -44,13 +44,13 @@ function envPositiveMs(name: string, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-// Player startup watchdog is ~20s: slow origins must fail inside the 10s
-// global selection deadline so the next batch/candidate can still confirm.
+// Player startup watchdog is ~20s: slow origins must fail inside the ~15s
+// global selection work deadline so the next batch/candidate can still confirm.
 // Defaults keep measured legitimate successes (open ~3.5s, probe ~3.5s).
 const AUDIO_PROBE_TIMEOUT_MS = envPositiveMs('MUX_AUDIO_PROBE_TIMEOUT_MS', 5_000);
 /** Opening only learns size/range; it must not eat the probe's budget. */
 const OPEN_TIMEOUT_MS = envPositiveMs('MUX_OPEN_TIMEOUT_MS', 4_000);
-/** First video batch must finish well inside the 10s selection deadline so Batch 2 can still confirm. */
+/** First video batch must finish well inside the ~15s selection deadline so Batch 2 can still confirm. */
 const FIRST_VIDEO_OPEN_TIMEOUT_MS = envPositiveMs('MUX_OPEN_TIMEOUT_MS', 4_000);
 const PROBE_CANDIDATES = 3;
 const MAX_PROBE_CANDIDATES = 9;
@@ -3264,6 +3264,8 @@ interface MuxSession {
   /** Fallback video URLs (e.g. original addon redirect URL if resolvedUrl expires). */
   backupVideos?: MuxVideoSource[];
   createdAt: number;
+  /** When the lazy selection factory last started probing (route wait budget). */
+  selectionStartedAt?: number;
   pending?: Promise<PendingMuxSelection>;
   factory?: () => Promise<MuxPair | null>;
   hls?: boolean;
@@ -3308,6 +3310,7 @@ export class MuxRegistry {
       session.factory = selection;
     } else {
       // Legacy promises already started; normalize them before anyone clicks.
+      session.selectionStartedAt = Date.now();
       session.pending = selection.then(
         (value) => ({ selection: value }),
         (error) => ({
@@ -3353,10 +3356,23 @@ export class MuxRegistry {
     return session;
   }
 
+  /** Read-only lookup for sweepers/checks: never slides an HLS session TTL. */
+  peek(sessionId: string): MuxSession | null {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    const ttlMs = session.hls ? HLS_MUX_TTL_MS : MUX_TTL_MS;
+    if (Date.now() - session.createdAt > ttlMs) {
+      this.sessions.delete(sessionId);
+      return null;
+    }
+    return session;
+  }
+
   async resolve(sessionId: string): Promise<MuxSession | null> {
     const session = this.get(sessionId);
     if (!session) return null;
     if (!session.pending && session.factory) {
+      session.selectionStartedAt = Date.now();
       session.pending = Promise.resolve()
         .then(session.factory)
         .then(

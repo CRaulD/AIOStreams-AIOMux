@@ -498,17 +498,6 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     try {
       const seg0 = await first.getSegment(0);
       assert.ok(seg0.size > 0);
-      const indexAfterFirst = JSON.parse(
-        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
-      ) as {
-        audioOffsetSec?: number;
-        bytes: number;
-        segments: { bytes: number; offsetSec?: number }[];
-      };
-      assert.equal(indexAfterFirst.audioOffsetSec, undefined);
-      assert.equal(indexAfterFirst.segments[0].offsetSec, 0);
-      assert.ok(indexAfterFirst.segments[0].bytes > 0);
-
       const cached = await waitForSyncCacheEntry(
         cacheRoot,
         'release-deferred',
@@ -519,50 +508,61 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     } finally {
       await first.close();
     }
+    const indexAfterFirst = JSON.parse(
+      readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+    ) as {
+      audioOffsetSec?: number;
+      bytes: number;
+      segments: { bytes: number; offsetSec?: number }[];
+    };
+    assert.equal(indexAfterFirst.audioOffsetSec, undefined);
+    assert.equal(indexAfterFirst.segments[0].offsetSec, 0);
+    assert.ok(indexAfterFirst.segments[0].bytes > 0);
 
     const second = await createHlsSession(options);
-    try {
-      const indexOnReopen = JSON.parse(
-        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
-      ) as {
-        audioOffsetSec?: number;
-        bytes: number;
-        segments: { bytes: number; offsetSec?: number }[];
-      };
-      assert.ok(
-        typeof indexOnReopen.audioOffsetSec === 'number' &&
-          Math.abs(indexOnReopen.audioOffsetSec - -4.0) <= 0.2,
-        `expected cached ~ -4.0s offset, got ${indexOnReopen.audioOffsetSec}`
-      );
-      assert.equal(indexOnReopen.bytes, 0, 'stale offset-0 segments must be dropped');
-      assert.equal(indexOnReopen.segments[0].bytes, 0);
+    const indexOnReopen = JSON.parse(
+      readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+    ) as {
+      audioOffsetSec?: number;
+      bytes: number;
+      segments: { bytes: number; offsetSec?: number }[];
+    };
+    assert.ok(
+      typeof indexOnReopen.audioOffsetSec === 'number' &&
+        Math.abs(indexOnReopen.audioOffsetSec - -4.0) <= 0.2,
+      `expected cached ~ -4.0s offset, got ${indexOnReopen.audioOffsetSec}`
+    );
+    assert.equal(indexOnReopen.bytes, 0, 'stale offset-0 segments must be dropped');
+    assert.equal(indexOnReopen.segments[0].bytes, 0);
 
-      const seg2 = await second.getSegment(2);
+    let seg2: { file: string; size: number };
+    try {
+      seg2 = await second.getSegment(2);
       assert.ok(seg2.size > 0);
-      const indexAfterSeg = JSON.parse(
-        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
-      ) as { segments: { offsetSec?: number }[] };
-      assert.equal(
-        indexAfterSeg.segments[2].offsetSec,
-        indexOnReopen.audioOffsetSec
-      );
-      const probe = JSON.parse(
-        execFileSync(
-          'ffprobe',
-          ['-v', 'error', '-print_format', 'json', '-show_entries', 'stream=codec_type,start_time', seg2.file],
-          { encoding: 'utf8' }
-        )
-      ) as { streams: { codec_type: string; start_time: string }[] };
-      const vStart = Number(probe.streams.find((s) => s.codec_type === 'video')?.start_time);
-      const aStart = Number(probe.streams.find((s) => s.codec_type === 'audio')?.start_time);
-      assert.ok(Number.isFinite(vStart) && Number.isFinite(aStart));
-      assert.ok(
-        Math.abs(vStart - aStart) <= 0.3,
-        `expected aligned PTS after cached reopen, got video=${vStart} audio=${aStart}`
-      );
     } finally {
       await second.close();
     }
+    const indexAfterSeg = JSON.parse(
+      readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+    ) as { segments: { offsetSec?: number }[] };
+    assert.equal(
+      indexAfterSeg.segments[2].offsetSec,
+      indexOnReopen.audioOffsetSec
+    );
+    const probe = JSON.parse(
+      execFileSync(
+        'ffprobe',
+        ['-v', 'error', '-print_format', 'json', '-show_entries', 'stream=codec_type,start_time', seg2.file],
+        { encoding: 'utf8' }
+      )
+    ) as { streams: { codec_type: string; start_time: string }[] };
+    const vStart = Number(probe.streams.find((s) => s.codec_type === 'video')?.start_time);
+    const aStart = Number(probe.streams.find((s) => s.codec_type === 'audio')?.start_time);
+    assert.ok(Number.isFinite(vStart) && Number.isFinite(aStart));
+    assert.ok(
+      Math.abs(vStart - aStart) <= 0.3,
+      `expected aligned PTS after cached reopen, got video=${vStart} audio=${aStart}`
+    );
   });
 
   it('skips auto-sync during the 10 minute cached timeout', async (t) => {

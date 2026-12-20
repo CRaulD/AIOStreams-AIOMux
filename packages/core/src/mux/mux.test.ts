@@ -3268,9 +3268,9 @@ describe('Stream Merge selection restore (Fase B)', () => {
     });
   }
 
-  it('defaults the background selection deadline to 10s with an env override', () => {
-    assert.equal(STREAM_MERGE_SELECTION_TIMEOUT_MS, 10_000);
-    assert.equal(streamMergeSelectionTimeoutMs({}), 10_000);
+  it('defaults the background selection deadline to 14s with an env override', () => {
+    assert.equal(STREAM_MERGE_SELECTION_TIMEOUT_MS, 14_000);
+    assert.equal(streamMergeSelectionTimeoutMs({}), 14_000);
     assert.equal(
       streamMergeSelectionTimeoutMs({
         STREAM_MERGE_SELECTION_TIMEOUT_MS: '2500',
@@ -3282,7 +3282,7 @@ describe('Stream Merge selection restore (Fase B)', () => {
         streamMergeSelectionTimeoutMs({
           STREAM_MERGE_SELECTION_TIMEOUT_MS: value,
         }),
-        10_000
+        14_000
       );
     }
   });

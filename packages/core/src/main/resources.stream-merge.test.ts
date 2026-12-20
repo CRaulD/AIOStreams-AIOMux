@@ -370,7 +370,7 @@ describe('Stream Merge pipeline', () => {
     }
   });
 
-  it('refreshes candidates on click and filters synthetic Stream Merge donors', async (t) => {
+  it('prewarms candidates during listing and joins the same selection on click', async (t) => {
     setServerGate(t, true);
     const opened: string[] = [];
     t.mock.method(muxProbe, 'open', async (url: string) => {
@@ -437,10 +437,22 @@ describe('Stream Merge pipeline', () => {
       (stream) => stream.addon.name === 'AIOMux'
     );
     assert.ok(merged);
-    assert.equal(refreshes, 0);
-    assert.deepEqual(opened, [], 'listing must not refresh or probe');
+    // Prewarm starts the single-flight selection as soon as the pending card
+    // exists instead of waiting for the first click.
+    const deadline = Date.now() + 2_000;
+    while (opened.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(refreshes, 1);
+    assert.deepEqual(opened, [
+      `${base}/fresh.mkv`,
+      `${base}/fresh-audio.mkv`,
+    ]);
 
-    await resolveMerge(merged);
+    // Clicking joins the already finished/in-flight prewarm: no second refresh
+    // or probe batch, and synthetic Stream Merge donors stay filtered out.
+    const resolved = await resolveMerge(merged);
+    assert.ok(resolved);
     assert.equal(refreshes, 1);
     assert.deepEqual(opened, [
       `${base}/fresh.mkv`,

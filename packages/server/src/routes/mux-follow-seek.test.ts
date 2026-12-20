@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
+import type { MuxPair } from '@aiostreams/core';
 
 process.env.NODE_ENV ??= 'test';
 process.env.SECRET_KEY ??= '0'.repeat(64);
@@ -30,6 +31,9 @@ let muxRegistry: typeof import('@aiostreams/core').muxRegistry;
 let muxRouter: typeof import('./mux.js').default;
 let closeAllHlsSessions: typeof import('./mux.js').closeAllHlsSessions;
 let tryPromoteBackup: typeof import('./mux.js').tryPromoteBackup;
+let sweepIdleHlsSessions: typeof import('./mux.js').sweepIdleHlsSessions;
+let activeHlsFollowSessionCount: typeof import('./mux.js').activeHlsFollowSessionCount;
+let activeHlsFollowOpeningCount: typeof import('./mux.js').activeHlsFollowOpeningCount;
 let rangedOrigin: Origin;
 let plainOrigin: Origin;
 
@@ -107,6 +111,17 @@ function createSession(videoUrl: string, audioUrl: string): string {
   return muxRegistry.create(videoUrl, audioUrl, undefined, undefined, 0);
 }
 
+function createHlsPendingSession(videoUrl: string, audioUrl: string): string {
+  const pair = {
+    video: { url: videoUrl, filename: 'video.mp4' },
+    audio: { url: audioUrl, filename: 'audio.m4a' },
+    audioTrackIndex: 0,
+  } as MuxPair;
+  return muxRegistry.createPending(Promise.resolve(pair), true);
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
  * A follow-seek cache key only gets index.json once the session engine has
  * indexed the container, so failed openings (which still mkdir) are ignored.
@@ -127,7 +142,14 @@ before(async () => {
   muxRegistry = core.muxRegistry;
   await core.initDb(`sqlite://${join(root, 'db.sqlite')}`);
   await core.initialiseConfig();
-  ({ default: muxRouter, closeAllHlsSessions, tryPromoteBackup } = await import('./mux.js'));
+  ({
+    default: muxRouter,
+    closeAllHlsSessions,
+    tryPromoteBackup,
+    sweepIdleHlsSessions,
+    activeHlsFollowSessionCount,
+    activeHlsFollowOpeningCount,
+  } = await import('./mux.js'));
 
   const videoFile = join(root, 'video.mp4');
   const audioFile = join(root, 'audio.m4a');
@@ -604,3 +626,173 @@ it('keeps stateless indexing single-flight when the first client aborts', async 
     await new Promise<void>((resolve) => slow.close(() => resolve()));
   }
 });
+
+it(
+  'idle-closes follow-seek sessions and reopens deferred on a direct segment',
+  { timeout: 120_000 },
+  async () => {
+    await closeAllHlsSessions();
+    const id = createSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    await playlist.text();
+    assert.equal(activeHlsFollowSessionCount(), 1);
+    await sleep(30);
+
+    // A fresh activity timestamp survives a short idle sweep.
+    await sweepIdleHlsSessions(Date.now() + 10_000);
+    assert.equal(activeHlsFollowSessionCount(), 1);
+
+    // Past the idle window the worker/session is closed and released.
+    await sweepIdleHlsSessions(Date.now() + 120_000);
+    assert.equal(activeHlsFollowSessionCount(), 0);
+
+    // A follow-seek session known for this mux id reopens on a direct segment
+    // request with deferred background so it starts at the requested index.
+    const segment = await fetch(`${baseUrl}/${id}/segment/1.ts`);
+    assert.equal(segment.status, 200);
+    assert.ok((await segment.arrayBuffer()).byteLength > 0);
+    assert.equal(
+      activeHlsFollowSessionCount(),
+      1,
+      'known mux session must reopen follow-seek on segment request'
+    );
+    const playlistAgain = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlistAgain.status, 200);
+    await playlistAgain.text();
+    await closeAllHlsSessions();
+  }
+);
+
+it(
+  'returns retryable 504 when the selection wait expires and keeps work for retry',
+  { timeout: 120_000 },
+  async (t) => {
+    const previous = process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
+    process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS = '150';
+    t.after(() => {
+      if (previous === undefined) delete process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
+      else process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS = previous;
+    });
+    let release!: (pair: MuxPair | null) => void;
+    const pending = new Promise<MuxPair | null>((resolve) => {
+      release = resolve;
+    });
+    const id = muxRegistry.createPending(pending, true);
+    const first = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(first.status, 504);
+    assert.equal(first.headers.get('retry-after'), '1');
+    assert.match(first.headers.get('cache-control') ?? '', /no-store/);
+    const body = (await first.json()) as {
+      retryable?: boolean;
+      error?: string;
+    };
+    assert.equal(body.retryable, true);
+    assert.match(body.error ?? '', /still running|retry/i);
+
+    // The request wait expired, not the selection: releasing the pair now
+    // fills the same pending session for the next click.
+    release({
+      video: { url: rangedOrigin.url('/video.mp4'), filename: 'video.mp4' },
+      audio: { url: rangedOrigin.url('/audio.m4a'), filename: 'audio.m4a' },
+      audioTrackIndex: 0,
+    } as MuxPair);
+    await waitUntil(() => !!muxRegistry.peek(id)?.videoUrl);
+    const second = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(second.status, 200);
+    await second.text();
+    await closeAllHlsSessions();
+  }
+);
+
+it(
+  'reports the configured selection deadline in seconds on deadline_exceeded',
+  { timeout: 120_000 },
+  async (t) => {
+    const previous = process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
+    process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS = '2000';
+    t.after(() => {
+      if (previous === undefined) delete process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
+      else process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS = previous;
+    });
+    const id = muxRegistry.createPending(async () => {
+      throw new Error('deadline_exceeded');
+    }, true);
+    const response = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(response.status, 504);
+    const body = (await response.json()) as {
+      retryable?: boolean;
+      error?: string;
+    };
+    assert.equal(body.retryable, true);
+    assert.match(body.error ?? '', /2 second deadline/);
+    assert.doesNotMatch(body.error ?? '', /45 second/);
+  }
+);
+
+it(
+  'cancels an in-flight follow-seek open when all HLS sessions close',
+  { timeout: 120_000 },
+  async () => {
+    await closeAllHlsSessions();
+    const id = createSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    const responsePromise = fetch(`${baseUrl}/${id}/index.m3u8`);
+    await waitUntil(() => activeHlsFollowOpeningCount() > 0);
+    await closeAllHlsSessions();
+    assert.equal(activeHlsFollowOpeningCount(), 0);
+    const response = await responsePromise;
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.equal(
+      activeHlsFollowSessionCount(),
+      0,
+      'a closed in-flight open must not leave a live follow session'
+    );
+    await closeAllHlsSessions();
+  }
+);
+
+it(
+  'idle sweeper never renews the HLS registry TTL',
+  { timeout: 120_000 },
+  async (t) => {
+    const baseNow = Date.now();
+    t.mock.timers.enable({ apis: ['Date'], now: baseNow });
+    t.after(() => t.mock.timers.reset());
+    await closeAllHlsSessions();
+    const id = createHlsPendingSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    await playlist.text();
+    assert.equal(activeHlsFollowSessionCount(), 1);
+
+    for (let step = 0; step < 2; step++) {
+      t.mock.timers.tick(2 * 60 * 60 * 1000);
+      // Activity clock stays near the start, so only registry TTL could close it.
+      await sweepIdleHlsSessions(baseNow);
+      assert.equal(
+        activeHlsFollowSessionCount(),
+        1,
+        'sweeper must not close or renew before the 6h TTL'
+      );
+    }
+    t.mock.timers.tick(2 * 60 * 60 * 1000 + 1000);
+    await sweepIdleHlsSessions(baseNow + 1000);
+    assert.equal(
+      activeHlsFollowSessionCount(),
+      0,
+      'sweeper must observe the fixed TTL instead of renewing it'
+    );
+    const expired = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(expired.status, 404);
+  }
+);

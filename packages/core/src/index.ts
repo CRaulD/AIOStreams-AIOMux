@@ -34,7 +34,11 @@ export {
   type HlsSegment,
   type HlsStats,
 } from './mux/hls-session.js';
-export { injectMuxStreams, shouldInjectLegacyMux } from './mux/inject.js';
+export {
+  injectMuxStreams,
+  shouldInjectLegacyMux,
+  streamMergeSelectionTimeoutMs,
+} from './mux/inject.js';
 export { requestTitleMetadata } from './media-info/lookup.js';
 export {
   httpReader,

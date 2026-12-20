@@ -14,6 +14,7 @@ import {
   muxHlsCacheMaxBytes,
   muxHlsPrefetch,
   muxHlsPrefetchAhead,
+  streamMergeSelectionTimeoutMs,
   HlsCopyError,
   type HlsIndex,
   type HlsInput,
@@ -275,22 +276,67 @@ async function resolveRouteSession(
   }
 
   if (session.pending || session.factory) {
-    try {
-      session = await muxRegistry.resolve(sessionId);
-    } catch (error) {
+    const selectionTimeoutMs = streamMergeSelectionTimeoutMs();
+    // Do not cancel the selection when the request's wait expires: keep it
+    // pending so a retry/next click joins the same work instead of cold probing.
+    const resolved = muxRegistry.resolve(sessionId);
+    resolved.catch(() => undefined);
+    const current = muxRegistry.peek(sessionId) ?? session;
+    const startedAt = current.selectionStartedAt ?? current.createdAt;
+    const waitMs = Math.max(
+      0,
+      selectionTimeoutMs - (Date.now() - startedAt)
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Even with zero remaining wait, race on a real tick so an already
+    // settled selection (e.g. resolved before the first click) returns now.
+    const outcome = await Promise.race([
+      resolved.then(
+        (value) => ({ status: 'settled' as const, value }),
+        (error) => ({ status: 'error' as const, error })
+      ),
+      new Promise<{ status: 'timeout' }>((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'timeout' }), waitMs);
+        timer.unref();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+    if (outcome.status === 'timeout') {
+      logger.warn(
+        { sessionId, waitMs, selectionTimeoutMs },
+        'Stream Merge selection still running after request wait; returning retryable 504'
+      );
+      res
+        .status(504)
+        .set('cache-control', 'no-store')
+        .set('retry-after', '1')
+        .json({
+          error: 'Stream Merge selection is still running; retry playback',
+          retryable: true,
+        });
+      return null;
+    }
+    if (outcome.status === 'error') {
       const deadline =
-        error instanceof Error && error.message === 'deadline_exceeded';
+        outcome.error instanceof Error &&
+        outcome.error.message === 'deadline_exceeded';
       logger.warn(
         { sessionId, outcome: deadline ? 'deadline_exceeded' : 'failed' },
         'Stream Merge pending selection failed'
       );
-      res.status(deadline ? 504 : 502).json({
-        error: deadline
-          ? 'Stream Merge selection exceeded the 45 second deadline'
-          : 'Stream Merge could not confirm a playable video and audio pair',
-      });
+      res
+        .status(deadline ? 504 : 502)
+        .set('cache-control', 'no-store')
+        .json({
+          error: deadline
+            ? `Stream Merge selection exceeded the ${Math.round(selectionTimeoutMs / 1000)} second deadline`
+            : 'Stream Merge could not confirm a playable video and audio pair',
+          ...(deadline ? { retryable: true } : {}),
+        });
       return null;
     }
+    session = outcome.value;
     if (!session) {
       res.status(502).json({
         error: 'Stream Merge could not confirm a playable video and audio pair',
@@ -467,11 +513,23 @@ function hlsError(
  * of how far the background worker has got; segments follow seeks on demand.
  */
 const HLS_FOLLOW_WINDOW_SECONDS = 600;
-const HLS_SWEEP_MS = 60_000;
+const HLS_SWEEP_MS = 15_000;
+const HLS_FOLLOW_IDLE_CLOSE_MS = 90_000;
 const HLS_SEGMENT_TRANSIENT_RETRIES = 3;
 const HOLD_POLL_MS = 500;
 const HOLD_DEFAULT_MIN_SECONDS = 190;
 const HOLD_DEFAULT_MAX_MS = 150_000;
+
+function routeEnvPositiveMs(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function hlsIdleCloseMs(): number {
+  return routeEnvPositiveMs('MUX_HLS_IDLE_CLOSE_MS', HLS_FOLLOW_IDLE_CLOSE_MS);
+}
 
 // muxHlsCacheDir() is read once, like hlsCache: tests set the env before import.
 const hlsFollowCacheRoot = muxHlsCacheDir();
@@ -479,6 +537,36 @@ const hlsFollowCacheDir = join(hlsFollowCacheRoot, 'follow-seek');
 const hlsFollowSessions = new Map<string, HlsSession>();
 const hlsFollowOpening = new Map<string, Promise<HlsSession | null>>();
 const hlsFollowOpeningByContent = new Map<string, Promise<unknown>>();
+const hlsFollowActivity = new Map<
+  string,
+  { lastActivity: number; inFlight: number }
+>();
+const hlsFollowClosures = new Map<string, Promise<void>>();
+const hlsFollowEpochs = new Map<string, number>();
+/** Mux sessions that previously opened a follow-seek worker (idle reopen marker). */
+const hlsFollowKnown = new Set<string>();
+
+/** Track an in-flight playback request; streaming responses only close on res close. */
+function beginHlsFollowActivity(sessionId: string, res: Response): void {
+  const now = Date.now();
+  const activity = hlsFollowActivity.get(sessionId) ?? {
+    lastActivity: now,
+    inFlight: 0,
+  };
+  activity.inFlight += 1;
+  activity.lastActivity = now;
+  hlsFollowActivity.set(sessionId, activity);
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    const current = hlsFollowActivity.get(sessionId);
+    if (current !== activity) return;
+    activity.inFlight = Math.max(0, activity.inFlight - 1);
+    activity.lastActivity = Date.now();
+  };
+  res.once('close', release);
+}
 
 function buildSyncCacheKey(session: MuxSession): string | undefined {
   if (!session.videoFilename) return undefined;
@@ -544,23 +632,33 @@ function canFollowSeek(session: MuxSession): boolean {
  * opening. Returns null when the engine cannot be built, so the caller falls
  * back to the stateless index without failing the request.
  */
-function getOrOpenFollowSeekSession(
+async function getOrOpenFollowSeekSession(
   sessionId: string,
   session: MuxSession,
   deferBackground = false
 ): Promise<HlsSession | null> {
   if (!canFollowSeek(session)) return Promise.resolve(null);
+  const closing = hlsFollowClosures.get(sessionId);
+  if (closing) await closing.catch(() => undefined);
   const existing = hlsFollowSessions.get(sessionId);
   if (existing) return Promise.resolve(existing);
   const inFlight = hlsFollowOpening.get(sessionId);
   if (inFlight) return inFlight;
 
+  const epoch = hlsFollowEpochs.get(sessionId) ?? 0;
   const contentKey = followContentKey(session);
   const peerOpening = hlsFollowOpeningByContent.get(contentKey);
   let opening!: Promise<HlsSession | null>;
   opening = (async (): Promise<HlsSession | null> => {
     // Serialize concurrent opens for the same media so the second reuses the on-disk index cache.
     if (peerOpening) await peerOpening.catch(() => undefined);
+    // A close/expiry that raced the peer wait makes this open obsolete.
+    if (
+      (hlsFollowEpochs.get(sessionId) ?? 0) !== epoch ||
+      !muxRegistry.peek(sessionId)
+    ) {
+      return null;
+    }
     const startedAt = Date.now();
     try {
       for (;;) {
@@ -584,12 +682,23 @@ function getOrOpenFollowSeekSession(
             backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
             deferBackground,
           });
-          // The mux session may have expired while the index was being built.
-          if (!muxRegistry.get(sessionId)) {
+          // The mux session may have expired or been closed while the index was
+          // being built. peek() is read-only: opening must not renew the TTL.
+          if (
+            (hlsFollowEpochs.get(sessionId) ?? 0) !== epoch ||
+            !muxRegistry.peek(sessionId)
+          ) {
             await hls.close().catch(() => undefined);
             return null;
           }
           hlsFollowSessions.set(sessionId, hls);
+          hlsFollowKnown.add(sessionId);
+          if (!hlsFollowActivity.has(sessionId)) {
+            hlsFollowActivity.set(sessionId, {
+              lastActivity: Date.now(),
+              inFlight: 0,
+            });
+          }
           logger.info(
             {
               sessionId,
@@ -627,27 +736,109 @@ function getOrOpenFollowSeekSession(
   return opening;
 }
 
-async function closeHlsSession(sessionId: string): Promise<void> {
-  const hls = hlsFollowSessions.get(sessionId);
-  if (!hls) return;
-  hlsFollowSessions.delete(sessionId);
-  await hls.close().catch((error) =>
-    logger.warn(
-      { sessionId, err: safeError(error) },
-      'HLS follow-seek session close failed'
-    )
-  );
+function closeHlsSession(sessionId: string): Promise<void> {
+  const existing = hlsFollowClosures.get(sessionId);
+  if (existing) return existing;
+  hlsFollowEpochs.set(sessionId, (hlsFollowEpochs.get(sessionId) ?? 0) + 1);
+  const closing = (async () => {
+    const hls = hlsFollowSessions.get(sessionId);
+    if (hls) {
+      hlsFollowSessions.delete(sessionId);
+      await hls.close().catch((error) =>
+        logger.warn(
+          { sessionId, err: safeError(error) },
+          'HLS follow-seek session close failed'
+        )
+      );
+    }
+    // An open already in flight sees the epoch change and closes its result.
+    const opening = hlsFollowOpening.get(sessionId);
+    if (opening) await opening.catch(() => undefined);
+  })().finally(() => {
+    if (hlsFollowClosures.get(sessionId) === closing) {
+      hlsFollowClosures.delete(sessionId);
+    }
+    const activity = hlsFollowActivity.get(sessionId);
+    if (!activity || activity.inFlight === 0) {
+      hlsFollowActivity.delete(sessionId);
+    }
+  });
+  hlsFollowClosures.set(sessionId, closing);
+  return closing;
+}
+
+/** Sweeps sessions by read-only mux TTL and closes truly idle follow-seek workers. */
+export async function sweepIdleHlsSessions(now = Date.now()): Promise<void> {
+  const idleMs = hlsIdleCloseMs();
+  const toClose: string[] = [];
+  for (const sessionId of [...hlsFollowSessions.keys()]) {
+    if (!muxRegistry.peek(sessionId)) {
+      toClose.push(sessionId);
+      hlsFollowKnown.delete(sessionId);
+      continue;
+    }
+    const activity = hlsFollowActivity.get(sessionId);
+    if (
+      activity &&
+      activity.inFlight === 0 &&
+      now - activity.lastActivity >= idleMs
+    ) {
+      toClose.push(sessionId);
+    }
+  }
+  await Promise.all(toClose.map((sessionId) => closeHlsSession(sessionId)));
+  for (const sessionId of [...hlsFollowKnown]) {
+    if (
+      !hlsFollowSessions.has(sessionId) &&
+      !hlsFollowOpening.has(sessionId) &&
+      !hlsFollowClosures.has(sessionId) &&
+      !muxRegistry.peek(sessionId)
+    ) {
+      hlsFollowKnown.delete(sessionId);
+    }
+  }
+  for (const [sessionId, activity] of [...hlsFollowActivity]) {
+    if (
+      activity.inFlight === 0 &&
+      !hlsFollowSessions.has(sessionId) &&
+      !hlsFollowOpening.has(sessionId) &&
+      !hlsFollowClosures.has(sessionId)
+    ) {
+      hlsFollowActivity.delete(sessionId);
+    }
+  }
+}
+
+/** Test/diagnostic hook: number of live follow-seek sessions. */
+export function activeHlsFollowSessionCount(): number {
+  return hlsFollowSessions.size;
+}
+
+/** Test/diagnostic hook: number of follow-seek opens currently in flight. */
+export function activeHlsFollowOpeningCount(): number {
+  return hlsFollowOpening.size;
 }
 
 /** Shutdown/test hook: close every live session, including in-flight openings. */
 export async function closeAllHlsSessions(): Promise<void> {
   for (const entry of hlsIndexes.values()) entry.controller.abort();
   hlsIndexes.clear();
+  for (const sessionId of new Set([
+    ...hlsFollowSessions.keys(),
+    ...hlsFollowOpening.keys(),
+  ])) {
+    hlsFollowEpochs.set(sessionId, (hlsFollowEpochs.get(sessionId) ?? 0) + 1);
+  }
   const sessions = [...hlsFollowSessions.values()];
   hlsFollowSessions.clear();
   await Promise.allSettled(sessions.map((hls) => hls.close()));
   const pending = [...hlsFollowOpening.values()];
-  if (pending.length === 0) return;
+  if (pending.length === 0) {
+    await Promise.allSettled([...hlsFollowClosures.values()]);
+    hlsFollowActivity.clear();
+    hlsFollowKnown.clear();
+    return;
+  }
   const opened = await Promise.allSettled(pending);
   await Promise.allSettled(
     opened.map((entry) =>
@@ -656,17 +847,20 @@ export async function closeAllHlsSessions(): Promise<void> {
         : Promise.resolve()
     )
   );
+  await Promise.allSettled([...hlsFollowClosures.values()]);
+  hlsFollowActivity.clear();
+  hlsFollowKnown.clear();
 }
 
-// The registry has no expiry hook; a sweeper mirrors its TTL by checking that
-// the mux session still resolves. get() also refreshes live HLS sessions.
-const hlsSweeper = setInterval(() => {
-  for (const sessionId of [...hlsFollowSessions.keys()]) {
-    if (muxRegistry.get(sessionId)) continue;
-    void closeHlsSession(sessionId);
-  }
-}, HLS_SWEEP_MS);
-hlsSweeper.unref();
+// peek() does not slide the HLS TTL; close only when the registry expired the
+// session or the follow-seek worker has been idle with no in-flight request.
+let hlsSweeper: ReturnType<typeof setInterval> | undefined;
+if (process.env.NODE_ENV !== 'test' || process.env.MUX_HLS_SWEEPER !== '0') {
+  hlsSweeper = setInterval(() => {
+    void sweepIdleHlsSessions().catch(() => undefined);
+  }, HLS_SWEEP_MS);
+  hlsSweeper.unref?.();
+}
 
 function playlistMediaSeconds(text: string): number {
   let total = 0;
@@ -754,7 +948,9 @@ function failSegment(
 router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
   const routeSession = await resolveRouteSession(req, res);
   if (!routeSession) return;
+  if (res.destroyed) return;
   const { sessionId, session } = routeSession;
+  beginHlsFollowActivity(sessionId, res);
   const warmOnly = req.query.warm === '1';
   const abort = new AbortController();
   const onClientClose = () => abort.abort();
@@ -808,7 +1004,9 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
 router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
   const routeSession = await resolveRouteSession(req, res);
   if (!routeSession) return;
+  if (res.destroyed) return;
   const { sessionId, session } = routeSession;
+  beginHlsFollowActivity(sessionId, res);
   const rawIndex = String(req.params.n);
   if (!/^\d+$/.test(rawIndex)) {
     res.status(404).json({ error: 'HLS segment not found' });
@@ -822,11 +1020,17 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
   const requestStartedAt = Date.now();
 
   // A playlist request opens the follow-seek session; its segments are served
-  // from that session. Without one, the stateless path below is unchanged.
-  let follow =
-    hlsFollowSessions.get(sessionId) ??
-    (await hlsFollowOpening.get(sessionId)) ??
-    null;
+  // from that session. After an idle close, a direct segment request reopens it
+  // deferred so the worker starts at the requested index instead of segment 0.
+  // Without a known follow session, the stateless path below is unchanged.
+  let follow = hlsFollowSessions.get(sessionId) ?? null;
+  if (!follow) {
+    const opening = hlsFollowOpening.get(sessionId);
+    if (opening) follow = await opening;
+    else if (hlsFollowKnown.has(sessionId)) {
+      follow = await getOrOpenFollowSeekSession(sessionId, session, true);
+    }
+  }
   if (follow) {
     let transientRetries = 0;
     for (;;) {

@@ -5,6 +5,7 @@ import {
   createHash,
 } from 'node:crypto';
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -20,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createHlsSession,
+  hlsMetadataWriteCount,
   muxHlsBackground,
   muxHlsBackgroundSeconds,
   muxHlsPrefetchAhead,
@@ -1225,23 +1227,165 @@ describe('HLS VOD controller (fase 8B)', () => {
     const indexPath = join(dir, 'index.json');
     await withSession(options, async () => undefined);
     assert.ok(existsSync(indexPath));
-    await withSession(options, async () => undefined);
+    // A real metadata mutation + close flush rotates the previous primary to .bak.
+    await withSession(options, async (session) => {
+      assert.ok((await session.getSegment(0)).size > 0);
+    });
     const backupPath = `${indexPath}.bak`;
     assert.ok(existsSync(backupPath), 'rewrite must preserve the previous JSON as .bak');
+    const primary = readFileSync(indexPath, 'utf8');
     const good = readFileSync(backupPath, 'utf8');
+    assert.doesNotThrow(() => JSON.parse(primary));
     assert.doesNotThrow(() => JSON.parse(good));
 
-    writeFileSync(indexPath, '{corrupt', 'utf8');
-    await withSession(options, async (session) => {
+    // Startup recovery reads disk on a fresh cache root.
+    const recoveryRoot = newCacheRoot();
+    const recoveryDir = join(recoveryRoot, keyOf(options));
+    cpSync(dir, recoveryDir, { recursive: true });
+    const recoveryIndex = join(recoveryDir, 'index.json');
+    const recoveryBackup = `${recoveryIndex}.bak`;
+    writeFileSync(recoveryIndex, '{corrupt', 'utf8');
+    await withSession(optionsFor(recoveryRoot), async (session) => {
       assert.ok(session.segments.length > 0);
     });
-    assert.equal(readFileSync(indexPath, 'utf8'), good);
-    assert.equal(readFileSync(backupPath, 'utf8'), good);
-    assert.equal(statSync(indexPath).mode & 0o777, 0o600);
+    const recovered = JSON.parse(readFileSync(recoveryIndex, 'utf8'));
+    assert.equal(recovered.version, 2);
+    assert.ok(Array.isArray(recovered.segments) && recovered.segments.length > 0);
+    assert.ok(existsSync(recoveryBackup));
+    assert.equal(statSync(recoveryIndex).mode & 0o777, 0o600);
     assert.ok(
-      !readdirSync(dir).some((name) => name.startsWith('.tmp-')),
+      !readdirSync(recoveryDir).some((name) => name.startsWith('.tmp-')),
       'no leftover temporary files after recovery'
     );
+  });
+
+  it('debounces index.json writes for cache hits and flushes on close', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const savedDebounce = process.env.MUX_HLS_PERSIST_DEBOUNCE_MS;
+    process.env.MUX_HLS_PERSIST_DEBOUNCE_MS = '60000';
+    try {
+      const options = optionsFor(newCacheRoot());
+      const dir = join(options.cacheRoot, keyOf(options));
+      const indexPath = join(dir, 'index.json');
+      const first = await createHlsSession(options);
+      try {
+        assert.ok((await first.getSegment(0)).size > 0);
+      } finally {
+        await first.close();
+      }
+      const closedRaw = readFileSync(indexPath, 'utf8');
+      const closedMeta = JSON.parse(closedRaw);
+      assert.ok(closedMeta.segments[0].bytes > 0);
+      await sleep(5);
+
+      const second = await createHlsSession(options);
+      try {
+        const hit = await second.getSegment(0);
+        assert.ok(hit.size > 0);
+        assert.equal(second.stats().cacheHits, 1);
+        assert.equal(
+          readFileSync(indexPath, 'utf8'),
+          closedRaw,
+          'a cache hit must not rewrite index.json synchronously'
+        );
+        await sleep(25);
+        assert.equal(
+          readFileSync(indexPath, 'utf8'),
+          closedRaw,
+          'debounced metadata writer must not fire before its interval'
+        );
+      } finally {
+        await second.close();
+      }
+      const flushed = JSON.parse(readFileSync(indexPath, 'utf8'));
+      assert.ok(flushed.segments[0].lastAccess >= closedMeta.segments[0].lastAccess);
+      assert.notEqual(readFileSync(indexPath, 'utf8'), closedRaw);
+    } finally {
+      if (savedDebounce === undefined) delete process.env.MUX_HLS_PERSIST_DEBOUNCE_MS;
+      else process.env.MUX_HLS_PERSIST_DEBOUNCE_MS = savedDebounce;
+    }
+  });
+
+  it('evicts several segments with one debounced metadata write for the key', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const savedDebounce = process.env.MUX_HLS_PERSIST_DEBOUNCE_MS;
+    process.env.MUX_HLS_PERSIST_DEBOUNCE_MS = '150';
+    try {
+      const cacheRoot = newCacheRoot();
+      const options = optionsFor(cacheRoot);
+      const sizes: number[] = [];
+      await withSession(options, async (session) => {
+        for (const index of [0, 1, 2]) {
+          sizes.push((await session.getSegment(index)).size);
+        }
+      });
+      const dir = join(cacheRoot, keyOf(options));
+      const indexPath = join(dir, 'index.json');
+      rmSync(join(dir, 'segments', '0.ts'));
+      const writesBefore = hlsMetadataWriteCount();
+      const limited = sizes[0] + 1;
+      await withSession(
+        optionsFor(cacheRoot, { cacheMaxBytes: limited }),
+        async (session) => {
+          const regenerated = await session.getSegment(0);
+          assert.ok(regenerated.size > 0);
+          assert.ok(session.stats().evictions >= 1);
+          assert.ok(session.stats().bytesEvicted >= sizes[1] + sizes[2]);
+          assert.equal(existsSync(join(dir, 'segments', '1.ts')), false);
+          assert.equal(existsSync(join(dir, 'segments', '2.ts')), false);
+          await sleep(400);
+          assert.equal(
+            hlsMetadataWriteCount() - writesBefore,
+            1,
+            'evicting multiple segments must coalesce into one metadata write'
+          );
+        }
+      );
+      assert.equal(
+        hlsMetadataWriteCount() - writesBefore,
+        1,
+        'close after a flushed debounce must not rewrite metadata'
+      );
+      const saved = JSON.parse(readFileSync(indexPath, 'utf8'));
+      assert.ok(saved.segments[0].bytes > 0);
+      assert.equal(saved.segments[1].bytes, 0);
+      assert.equal(saved.segments[2].bytes, 0);
+    } finally {
+      if (savedDebounce === undefined) delete process.env.MUX_HLS_PERSIST_DEBOUNCE_MS;
+      else process.env.MUX_HLS_PERSIST_DEBOUNCE_MS = savedDebounce;
+    }
+  });
+
+  it('preserves audioOffsetSec across a fresh scan and reuses cached segments', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const cacheRoot = newCacheRoot();
+    const overrides: Partial<HlsSessionOptions> = {
+      syncCacheKey: 'release-key-offset-persist',
+      audioDurationSec: fixtureDuration + 3,
+    };
+    writeFileSync(
+      join(cacheRoot, 'sync-offsets.json'),
+      JSON.stringify([
+        ['release-key-offset-persist', { offsetSec: 1.25, updatedAt: Date.now() }],
+      ])
+    );
+    await withSession(optionsFor(cacheRoot, overrides), async (session) => {
+      assert.ok((await session.getSegment(0)).size > 0);
+    });
+    const key = keyOf(optionsFor(cacheRoot, overrides));
+    const persisted = JSON.parse(
+      readFileSync(join(cacheRoot, key, 'index.json'), 'utf8')
+    );
+    assert.equal(persisted.audioOffsetSec, 1.25);
+
+    const copiedRoot = newCacheRoot();
+    cpSync(cacheRoot, copiedRoot, { recursive: true });
+    await withSession(optionsFor(copiedRoot, overrides), async (session) => {
+      const hit = await session.getSegment(0);
+      assert.ok(hit.size > 0);
+      assert.ok(session.stats().cacheHits >= 1, 'cached segment must match the preserved offset');
+      assert.equal(session.stats().jobs[0], undefined, 'preserved offset must avoid a cold job');
+    });
   });
 
   it('recovers a corrupt sync-offsets.json from .bak without clobbering it', async (t) => {

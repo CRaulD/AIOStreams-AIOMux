@@ -198,6 +198,14 @@ interface CacheMetadata {
   audioOffsetSec?: number;
 }
 
+interface PersistState {
+  rev: number;
+  writtenRev: number;
+  dirty: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+  running?: Promise<void>;
+}
+
 interface RootState {
   dir: string;
   maxBytes: number;
@@ -205,6 +213,8 @@ interface RootState {
   queue: Promise<void>;
   bytes: number;
   byKey: Map<string, number>;
+  metaByKey: Map<string, CacheMetadata>;
+  persistByKey: Map<string, PersistState>;
   activeKeys: Map<string, number>;
   pinned: Set<string>;
 }
@@ -602,6 +612,7 @@ function parseMetadata(raw: string): CacheMetadata | null {
   if (!Array.isArray(meta.cuts) || meta.cuts.length < 2 || !meta.cuts.every(isFiniteNumber)) return null;
   if (!Array.isArray(meta.keyframes) || !meta.keyframes.every(isFiniteNumber)) return null;
   if (!Array.isArray(meta.segments)) return null;
+  if (meta.audioOffsetSec !== undefined && !isFiniteNumber(meta.audioOffsetSec)) return null;
   if (Math.abs(meta.cuts[meta.cuts.length - 1] - meta.duration) > 1e-3) return null;
   const segments: SegmentMeta[] = [];
   for (let i = 0; i < meta.segments.length; i++) {
@@ -632,6 +643,9 @@ function parseMetadata(raw: string): CacheMetadata | null {
     segments,
     bytes: totalBytes,
     lastAccess: meta.lastAccess,
+    ...(isFiniteNumber(meta.audioOffsetSec)
+      ? { audioOffsetSec: meta.audioOffsetSec }
+      : {}),
   };
 }
 
@@ -651,8 +665,159 @@ async function readMetadata(dir: string): Promise<CacheMetadata | null> {
   return null;
 }
 
+let metadataWriteCount = 0;
+
+/** Diagnostic hook: number of main index.json writes in this process. */
+export function hlsMetadataWriteCount(): number {
+  return metadataWriteCount;
+}
+
 function writeMetadata(dir: string, meta: CacheMetadata): Promise<void> {
+  metadataWriteCount += 1;
   return atomicWrite(path.join(dir, 'index.json'), JSON.stringify(meta));
+}
+
+const DEFAULT_METADATA_PERSIST_DEBOUNCE_MS = 1_000;
+
+function metadataPersistDebounceMs(): number {
+  const raw = process.env.MUX_HLS_PERSIST_DEBOUNCE_MS?.trim();
+  if (!raw) return DEFAULT_METADATA_PERSIST_DEBOUNCE_MS;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0
+    ? value
+    : DEFAULT_METADATA_PERSIST_DEBOUNCE_MS;
+}
+
+function persistStateFor(state: RootState, key: string): PersistState {
+  let persist = state.persistByKey.get(key);
+  if (!persist) {
+    persist = { rev: 0, writtenRev: 0, dirty: false };
+    state.persistByKey.set(key, persist);
+  }
+  return persist;
+}
+
+function clearPersistTimer(persist: PersistState): void {
+  if (persist.timer) {
+    clearTimeout(persist.timer);
+    persist.timer = undefined;
+  }
+}
+
+/**
+ * Starts one metadata writer outside the root lock. It serializes metadata at
+ * write time (never under the root lock) and debounces further mutations so a
+ * busy key writes at most about once per debounce interval.
+ */
+function kickPersist(state: RootState, key: string, persist: PersistState): void {
+  if (persist.running) return;
+  clearPersistTimer(persist);
+  const run = (async () => {
+    while (persist.dirty) {
+      const rev = persist.rev;
+      persist.dirty = false;
+      const meta = state.metaByKey.get(key);
+      if (!meta) {
+        persist.writtenRev = Math.max(persist.writtenRev, rev);
+        break;
+      }
+      let snapshot: string;
+      try {
+        snapshot = JSON.stringify(meta);
+      } catch (error) {
+        persist.writtenRev = Math.max(persist.writtenRev, rev);
+        logger.debug(
+          { error: safeMessage(error) },
+          'HLS cache metadata serialization failed'
+        );
+        break;
+      }
+      try {
+        metadataWriteCount += 1;
+        await atomicWrite(path.join(state.dir, key, 'index.json'), snapshot);
+      } catch (error) {
+        // Cache metadata is disposable; a failed snapshot must not wedge the
+        // writer or a durability barrier forever.
+        logger.debug(
+          { error: safeMessage(error) },
+          'HLS cache metadata write failed'
+        );
+      }
+      persist.writtenRev = Math.max(persist.writtenRev, rev);
+      // Only one snapshot per turn; mutations that arrived during the write
+      // are debounced from the finally block instead of written immediately.
+      break;
+    }
+  })().finally(() => {
+    if (persist.running === run) persist.running = undefined;
+    if (persist.dirty && !persist.timer) {
+      persist.timer = setTimeout(() => {
+        persist.timer = undefined;
+        kickPersist(state, key, persist);
+      }, metadataPersistDebounceMs());
+      persist.timer.unref?.();
+    }
+  });
+  persist.running = run;
+}
+
+/** Marks metadata dirty under the root lock; no serialization or disk I/O here. */
+function schedulePersistLocked(state: RootState, key: string): number {
+  const persist = persistStateFor(state, key);
+  persist.rev += 1;
+  persist.dirty = true;
+  if (!persist.timer && !persist.running) {
+    persist.timer = setTimeout(() => {
+      persist.timer = undefined;
+      kickPersist(state, key, persist);
+    }, metadataPersistDebounceMs());
+    persist.timer.unref?.();
+  }
+  return persist.rev;
+}
+
+/** Durability barrier: waits until the snapshot at targetRev (or newer) is written. */
+async function flushPersist(
+  state: RootState,
+  key: string,
+  targetRev?: number
+): Promise<void> {
+  const initial = state.persistByKey.get(key);
+  if (!initial) return;
+  const target = targetRev ?? initial.rev;
+  for (let guard = 0; guard < 100; guard++) {
+    const persist = state.persistByKey.get(key);
+    if (!persist) return;
+    clearPersistTimer(persist);
+    if (persist.running) {
+      await persist.running;
+      continue;
+    }
+    if (!persist.dirty) {
+      if (persist.writtenRev >= target) return;
+      return;
+    }
+    kickPersist(state, key, persist);
+    await persist.running;
+  }
+}
+
+/** Invalidates queued snapshots and waits for an in-flight write (eviction). */
+async function stopPersist(state: RootState, key: string): Promise<void> {
+  const persist = state.persistByKey.get(key);
+  if (!persist) return;
+  clearPersistTimer(persist);
+  persist.rev += 1;
+  persist.dirty = false;
+  await persist.running?.catch(() => undefined);
+  state.persistByKey.delete(key);
+}
+
+function setKeyBytes(state: RootState, key: string, bytes: number): void {
+  const previous = state.byKey.get(key) ?? 0;
+  if (bytes <= 0) state.byKey.delete(key);
+  else state.byKey.set(key, bytes);
+  state.bytes = Math.max(0, state.bytes + bytes - previous);
 }
 
 /**
@@ -699,6 +864,7 @@ async function scanRoot(state: RootState): Promise<void> {
       await writeMetadata(dir, meta).catch(() => undefined);
     }
     state.byKey.set(key, bytes);
+    state.metaByKey.set(key, meta);
     state.bytes += bytes;
   }
 }
@@ -716,6 +882,8 @@ async function getRoot(cacheRoot: string, maxBytes: number): Promise<RootState> 
       queue: Promise.resolve(),
       bytes: 0,
       byKey: new Map(),
+      metaByKey: new Map(),
+      persistByKey: new Map(),
       activeKeys: new Map(),
       pinned: new Set(),
     };
@@ -733,48 +901,103 @@ async function unlinkInside(state: RootState, file: string): Promise<void> {
   await rm(resolved, { force: true });
 }
 
-/** Both eviction paths run under the root lock and only touch derived paths. */
-async function evictInactive(state: RootState): Promise<number> {
-  const names = (await readdir(state.dir).catch(() => [])).filter((name) => KEY_DIR.test(name));
-  let victim: { key: string; dir: string; meta: CacheMetadata } | null = null;
-  for (const key of names) {
-    if ((state.activeKeys.get(key) ?? 0) > 0) continue;
-    const dir = path.join(state.dir, key);
-    const meta = await readMetadata(dir);
-    if (!meta || meta.bytes <= 0) continue;
-    if (!victim || meta.lastAccess < victim.meta.lastAccess) victim = { key, dir, meta };
+/**
+ * Eviction paths run under the root lock, use in-memory metadata only and
+ * schedule one debounced metadata write per affected key.
+ */
+async function evictInactiveTo(state: RootState, need: number): Promise<number> {
+  let freed = 0;
+  while (freed < need) {
+    let victimKey: string | undefined;
+    let victimMeta: CacheMetadata | undefined;
+    for (const [key, meta] of state.metaByKey) {
+      if ((state.activeKeys.get(key) ?? 0) > 0 || meta.bytes <= 0) continue;
+      if (!victimMeta || meta.lastAccess < victimMeta.lastAccess) {
+        victimKey = key;
+        victimMeta = meta;
+      }
+    }
+    if (!victimKey || !victimMeta) break;
+    await stopPersist(state, victimKey);
+    const dir = path.join(state.dir, victimKey);
+    let removed = 0;
+    for (const seg of victimMeta.segments) {
+      if (seg.bytes <= 0) continue;
+      try {
+        await unlinkInside(state, segmentFile(dir, seg.index));
+        removed += seg.bytes;
+        seg.bytes = 0;
+      } catch {
+        // Keep unremoved bytes accounted; never subtract before rm succeeds.
+      }
+    }
+    if (removed > 0) {
+      victimMeta.bytes = victimMeta.segments.reduce(
+        (sum, seg) => sum + seg.bytes,
+        0
+      );
+      setKeyBytes(state, victimKey, victimMeta.bytes);
+      freed += removed;
+    }
+    if (victimMeta.bytes <= 0) {
+      await unlinkInside(state, path.join(dir, 'index.json')).catch(
+        () => undefined
+      );
+      await unlinkInside(state, path.join(dir, 'index.json.bak')).catch(
+        () => undefined
+      );
+      state.metaByKey.delete(victimKey);
+      setKeyBytes(state, victimKey, 0);
+    } else {
+      schedulePersistLocked(state, victimKey);
+    }
+    if (removed === 0) break;
   }
-  if (!victim) return 0;
-  for (const seg of victim.meta.segments) {
-    await unlinkInside(state, segmentFile(victim.dir, seg.index));
-  }
-  await unlinkInside(state, path.join(victim.dir, 'index.json'));
-  const freed = state.byKey.get(victim.key) ?? 0;
-  state.byKey.delete(victim.key);
-  state.bytes = Math.max(0, state.bytes - freed);
   return freed;
 }
 
-async function evictOldestSegment(state: RootState): Promise<{ key: string; index: number; bytes: number } | null> {
-  let victim: { key: string; dir: string; meta: CacheMetadata; seg: SegmentMeta } | null = null;
-  for (const key of state.byKey.keys()) {
-    const dir = path.join(state.dir, key);
-    const meta = await readMetadata(dir);
-    if (!meta) continue;
+async function evictOldestSegmentsTo(state: RootState, need: number): Promise<number> {
+  const candidates: Array<{ key: string; seg: SegmentMeta }> = [];
+  for (const [key, meta] of state.metaByKey) {
     for (const seg of meta.segments) {
       if (seg.bytes <= 0 || state.pinned.has(`${key}:${seg.index}`)) continue;
-      if (!victim || seg.lastAccess < victim.seg.lastAccess) victim = { key, dir, meta, seg };
+      candidates.push({ key, seg });
     }
   }
-  if (!victim) return null;
-  await unlinkInside(state, segmentFile(victim.dir, victim.seg.index));
-  const freed = victim.seg.bytes;
-  victim.seg.bytes = 0;
-  victim.meta.bytes = victim.meta.segments.reduce((sum, seg) => sum + seg.bytes, 0);
-  await writeMetadata(victim.dir, victim.meta);
-  state.byKey.set(victim.key, victim.meta.bytes);
-  state.bytes = Math.max(0, state.bytes - freed);
-  return { key: victim.key, index: victim.seg.index, bytes: freed };
+  candidates.sort((a, b) => a.seg.lastAccess - b.seg.lastAccess);
+  let freed = 0;
+  const dirtyKeys = new Set<string>();
+  for (const candidate of candidates) {
+    if (freed >= need) break;
+    const meta = state.metaByKey.get(candidate.key);
+    if (
+      !meta ||
+      meta.segments[candidate.seg.index] !== candidate.seg ||
+      candidate.seg.bytes <= 0 ||
+      state.pinned.has(`${candidate.key}:${candidate.seg.index}`)
+    ) {
+      continue;
+    }
+    try {
+      await unlinkInside(
+        state,
+        segmentFile(path.join(state.dir, candidate.key), candidate.seg.index)
+      );
+    } catch {
+      continue;
+    }
+    freed += candidate.seg.bytes;
+    candidate.seg.bytes = 0;
+    dirtyKeys.add(candidate.key);
+  }
+  for (const key of dirtyKeys) {
+    const meta = state.metaByKey.get(key);
+    if (!meta) continue;
+    meta.bytes = meta.segments.reduce((sum, seg) => sum + seg.bytes, 0);
+    setKeyBytes(state, key, meta.bytes);
+    schedulePersistLocked(state, key);
+  }
+  return freed;
 }
 
 const DEFAULT_MIN_FREE_DISK_BYTES = 1 * 1024 ** 3;
@@ -784,53 +1007,53 @@ function minFreeDiskBytes(): number {
   return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MIN_FREE_DISK_BYTES;
 }
 
-async function hasLowDiskSpace(
-  dir: string,
-  minBytes: number
-): Promise<boolean> {
-  if (minBytes <= 0) return false;
+async function freeDiskBytes(dir: string): Promise<number | null> {
   try {
     const info = await statfs(dir);
     const free = Number(info.bavail) * Number(info.bsize);
-    return Number.isFinite(free) && free < minBytes;
+    return Number.isFinite(free) ? free : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
 async function enforceLimit(state: RootState, onEvict: (bytes: number) => void): Promise<void> {
   const minFree = minFreeDiskBytes();
   let guard = 0;
-  while (
-    guard++ < 10_000 &&
-    (state.bytes > state.maxBytes ||
-      (state.bytes > 0 && (await hasLowDiskSpace(state.dir, minFree))))
-  ) {
-    const inactive = await evictInactive(state);
-    if (inactive > 0) {
-      onEvict(inactive);
-      continue;
+  while (guard++ < 100) {
+    let need = state.bytes - state.maxBytes;
+    if (need <= 0 && state.bytes > 0 && minFree > 0) {
+      const free = await freeDiskBytes(state.dir);
+      if (free !== null && free < minFree) {
+        const floor = Math.min(
+          state.bytes,
+          Math.max(64 * 1024 * 1024, Math.floor(state.maxBytes * 0.05))
+        );
+        need = Math.min(state.bytes, Math.max(minFree - free, floor));
+      }
     }
-    const victim = await evictOldestSegment(state);
-    if (!victim) break;
-    onEvict(victim.bytes);
+    if (need <= 0) break;
+    let freed = await evictInactiveTo(state, need);
+    if (freed <= 0) freed = await evictOldestSegmentsTo(state, need);
+    if (freed <= 0) break;
+    onEvict(freed);
   }
 }
 
 async function touchSegment(ctx: SessionContext, index: number): Promise<void> {
   await withLock(ctx.root, async () => {
-    const meta = await readMetadata(ctx.dir);
+    const meta = ctx.root.metaByKey.get(ctx.key);
     if (!meta?.segments[index]) return;
     const now = Date.now();
     meta.segments[index].lastAccess = now;
     meta.lastAccess = now;
-    await writeMetadata(ctx.dir, meta);
+    schedulePersistLocked(ctx.root, ctx.key);
   });
 }
 
 async function recordSegmentBytes(ctx: SessionContext, index: number, size: number, onEvict: (bytes: number) => void): Promise<void> {
   await withLock(ctx.root, async () => {
-    const meta = await readMetadata(ctx.dir);
+    const meta = ctx.root.metaByKey.get(ctx.key);
     if (!meta?.segments[index]) return;
     const now = Date.now();
     meta.segments[index].bytes = size;
@@ -838,10 +1061,8 @@ async function recordSegmentBytes(ctx: SessionContext, index: number, size: numb
     meta.segments[index].offsetSec = ctx.audioOffsetSec;
     meta.lastAccess = now;
     meta.bytes = meta.segments.reduce((sum, seg) => sum + seg.bytes, 0);
-    const previous = ctx.root.byKey.get(ctx.key) ?? 0;
-    ctx.root.byKey.set(ctx.key, meta.bytes);
-    ctx.root.bytes += meta.bytes - previous;
-    await writeMetadata(ctx.dir, meta);
+    setKeyBytes(ctx.root, ctx.key, meta.bytes);
+    schedulePersistLocked(ctx.root, ctx.key);
     await enforceLimit(ctx.root, onEvict);
   });
 }
@@ -1371,6 +1592,8 @@ class HlsSessionImpl implements HlsSession {
       await this.backgroundQueue.catch(() => undefined);
       await this.backgroundDone?.catch(() => undefined);
       await this.ctx.deferredSync?.catch(() => undefined);
+      // Durability barrier for any debounced cache metadata (e.g. lastAccess).
+      await flushPersist(this.ctx.root, this.ctx.key).catch(() => undefined);
       const jobsDir = path.join(this.ctx.dir, 'jobs');
       for (const name of await readdir(jobsDir).catch(() => [])) {
         await rm(path.join(jobsDir, name), { recursive: true, force: true });
@@ -1427,7 +1650,7 @@ class HlsSessionImpl implements HlsSession {
     this.ctx.root.pinned.add(pin);
     try {
       const file = segmentFile(this.ctx.dir, index);
-      const meta = await readMetadata(this.ctx.dir);
+      const meta = this.ctx.root.metaByKey.get(this.ctx.key);
       const seg = meta?.segments[index];
       const size = await sizeOf(file);
       if (
@@ -1557,7 +1780,7 @@ class HlsSessionImpl implements HlsSession {
         );
         const lastIndex = firstAfter === -1 ? this.segments.length - 1 : firstAfter - 1;
         if (lastIndex < 0) return;
-        const meta = await readMetadata(this.ctx.dir);
+        const meta = this.ctx.root.metaByKey.get(this.ctx.key);
         if (!meta) return;
         let startIndex = -1;
         for (let index = 0; index <= lastIndex; index++) {
@@ -1589,7 +1812,7 @@ class HlsSessionImpl implements HlsSession {
     for (let i = index; i < this.segments.length && this.segments[i].end <= horizon + 1e-6; i++) {
       lastIndex = i;
     }
-    const meta = await readMetadata(this.ctx.dir);
+    const meta = this.ctx.root.metaByKey.get(this.ctx.key);
     let startIndex = lastIndex + 1; // target became cached while the restart waited
     for (let i = index; i <= lastIndex; i++) {
       const size = await sizeOf(segmentFile(this.ctx.dir, i));
@@ -2107,8 +2330,9 @@ async function applyConfirmedOffsetBeforeSession(
   meta: CacheMetadata,
   offsetSec: number
 ): Promise<CacheMetadata> {
-  return withLock(ctx.root, async () => {
-    const fresh = (await readMetadata(ctx.dir)) ?? meta;
+  const applied = await withLock(ctx.root, async () => {
+    const fresh = ctx.root.metaByKey.get(ctx.key) ?? meta;
+    ctx.root.metaByKey.set(ctx.key, fresh);
     const previousOffset = isFiniteNumber(fresh.audioOffsetSec)
       ? fresh.audioOffsetSec
       : 0;
@@ -2119,14 +2343,27 @@ async function applyConfirmedOffsetBeforeSession(
         seg.bytes = 0;
         seg.offsetSec = undefined;
       }
-      const previousBytes = ctx.root.byKey.get(ctx.key) ?? 0;
       fresh.bytes = 0;
-      ctx.root.byKey.set(ctx.key, 0);
-      ctx.root.bytes = Math.max(0, ctx.root.bytes - previousBytes);
+      setKeyBytes(ctx.root, ctx.key, 0);
     }
-    await writeMetadata(ctx.dir, fresh);
-    return fresh;
+    const rev = schedulePersistLocked(ctx.root, ctx.key);
+    return { fresh, rev };
   });
+  // Durability barrier before the session is exposed.
+  await flushPersist(ctx.root, ctx.key, applied.rev);
+  return applied.fresh;
+}
+
+async function commitNewMetadata(
+  ctx: SessionContext,
+  meta: CacheMetadata
+): Promise<void> {
+  const rev = await withLock(ctx.root, async () => {
+    ctx.root.metaByKey.set(ctx.key, meta);
+    setKeyBytes(ctx.root, ctx.key, meta.bytes);
+    return schedulePersistLocked(ctx.root, ctx.key);
+  });
+  await flushPersist(ctx.root, ctx.key, rev);
 }
 
 /** Stale jobs are never trusted; a crash can leave partial MPEG-TS files. */
@@ -2140,7 +2377,9 @@ async function prepareContent(
   if (active === 0) await rm(path.join(dir, 'jobs'), { recursive: true, force: true });
   root.activeKeys.set(key, active + 1);
   try {
-    let meta = await readMetadata(dir);
+    // In-memory metadata reconciled by scanRoot/eviction is the source of truth;
+    // per-open disk scans of every segment were a global-lock bottleneck.
+    let meta = root.metaByKey.get(key) ?? null;
     if (ctx.hlsVideoUrl) {
       // Always parse the HLS media playlist to get fresh segment URLs; reuse
       // any already-cached TS segments on disk when the timeline matches.
@@ -2179,22 +2418,7 @@ async function prepareContent(
           bytes: 0,
           lastAccess: now,
         };
-        await writeMetadata(dir, meta);
-      } else {
-        await withLock(root, async () => {
-          const fresh = await readMetadata(dir);
-          if (!fresh) return;
-          let bytes = 0;
-          for (const seg of fresh.segments) {
-            seg.bytes = await sizeOf(segmentFile(dir, seg.index));
-            bytes += seg.bytes;
-          }
-          fresh.bytes = bytes;
-          await writeMetadata(dir, fresh);
-          const previous = root.byKey.get(key) ?? 0;
-          root.byKey.set(key, bytes);
-          root.bytes += bytes - previous;
-        });
+        await commitNewMetadata(ctx, meta);
       }
     } else if (!meta) {
       const probe = await withInputRole('video', () =>
@@ -2229,22 +2453,7 @@ async function prepareContent(
         bytes: 0,
         lastAccess: now,
       };
-      await writeMetadata(dir, meta);
-    } else {
-      await withLock(root, async () => {
-        const fresh = await readMetadata(dir);
-        if (!fresh) return;
-        let bytes = 0;
-        for (const seg of fresh.segments) {
-          seg.bytes = await sizeOf(segmentFile(dir, seg.index));
-          bytes += seg.bytes;
-        }
-        fresh.bytes = bytes;
-        await writeMetadata(dir, fresh);
-        const previous = root.byKey.get(key) ?? 0;
-        root.byKey.set(key, bytes);
-        root.bytes += bytes - previous;
-      });
+      await commitNewMetadata(ctx, meta);
     }
     // Resolve A/V timeline offset: explicit > cached in index.json > release sync-offsets.json > frame-based auto-sync
     // (only when video and audio durations differ by > 1s, so matching pairs add 0 ms).
