@@ -19,8 +19,10 @@ import { buildPlayChain, type FailoverContentType } from './play-chain.js';
 import { resolveServiceWrappedStreams } from './serviceWrapper.js';
 import { resolveRemuxDbMediaInfo } from '../remuxdb/wrap.js';
 import { resolveStoredMediaInfo } from '../media-info/lookup.js';
-import { injectStreamMergeStreams } from '../mux/inject.js';
-import { computeStreamMergeWaitBudgetMs } from '../mux/inject.js';
+import {
+  injectStreamMergeStreams,
+  streamMergeListWaitBudgetMs,
+} from '../mux/inject.js';
 import { muxRegistry } from '../mux/index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from '../mux/hls-session.js';
 import { idsFromVideoId, onPreloadRedirect } from '../media-info/play.js';
@@ -889,12 +891,10 @@ export async function getStreams(
     }))
   );
 
-  const streamMergeWaitBudgetMs =
-    ctx.userData.streamMerge?.enabled === true &&
-    process.env.STREAM_MERGE_ENABLED === '1' &&
-    ctx.userData.streamMerge.mode === 'hls'
-      ? computeStreamMergeWaitBudgetMs(Date.now() - fetchStart)
-      : undefined;
+  const streamMergeWaitBudgetMs = streamMergeListWaitBudgetMs(
+    ctx.userData.streamMerge,
+    Date.now() - fetchStart
+  );
 
   const processResults = await processStreams(
     ctx,

@@ -323,8 +323,11 @@ export function streamMergeSelectionTimeoutMs(
  * minus what the addon fetch already cost, clamped to [min, max].
  * `STREAM_MERGE_LIST_MAX_WAIT_MS` overrides the max (0 disables the wait).
  */
-export function computeStreamMergeWaitBudgetMs(elapsedMs: number): number {
-  const raw = process.env.STREAM_MERGE_LIST_MAX_WAIT_MS?.trim();
+export function computeStreamMergeWaitBudgetMs(
+  elapsedMs: number,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.STREAM_MERGE_LIST_MAX_WAIT_MS?.trim();
   const envMax = raw === undefined || raw === '' ? NaN : Number(raw);
   const maxWait =
     raw !== undefined && raw !== '' && Number.isFinite(envMax) && envMax >= 0
@@ -339,6 +342,29 @@ export function computeStreamMergeWaitBudgetMs(elapsedMs: number): number {
       STREAM_MERGE_LIST_TOTAL_TARGET_MS - Math.max(0, elapsedMs)
     )
   );
+}
+
+/**
+ * Whether the list request should wait for a confirmed pair before injecting
+ * the card. Inject maps every non-client mode to HLS playback; best-of-both
+ * only emits confirmed cards, so legacy `server` configs also get the wait
+ * budget to inject one with the real audio track details. Off under the flag,
+ * `server` keeps its validated behavior (instant pending card).
+ */
+export function streamMergeListWaitBudgetMs(
+  streamMerge: UserData['streamMerge'],
+  elapsedMs: number,
+  env: NodeJS.ProcessEnv = process.env
+): number | undefined {
+  if (
+    streamMerge?.enabled !== true ||
+    env.STREAM_MERGE_ENABLED !== '1' ||
+    (streamMerge.mode !== 'hls' &&
+      !(env.STREAM_MERGE_BEST_OF_BOTH === '1' && streamMerge.mode !== 'client'))
+  ) {
+    return undefined;
+  }
+  return computeStreamMergeWaitBudgetMs(elapsedMs, env);
 }
 
 /**

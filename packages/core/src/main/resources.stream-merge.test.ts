@@ -18,6 +18,7 @@ import {
   injectMuxStreams,
   injectStreamMergeStreams,
   shouldInjectLegacyMux,
+  streamMergeListWaitBudgetMs,
 } from '../mux/inject.js';
 import { muxProbe, muxRegistry } from '../mux/index.js';
 import { evaluateProxyStream } from '../streams/proxifier.js';
@@ -156,7 +157,8 @@ async function runPipeline(
     context,
     false,
     undefined,
-    options.refreshStreams
+    options.refreshStreams,
+    streamMergeListWaitBudgetMs(streamMerge, 0)
   );
   assert.ok(sortedStreams);
   return { result, sortedStreams };
@@ -1496,6 +1498,125 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     ].filter((id) => !sessionsBefore.has(id));
     assert.equal(newSessionIds.length, 1);
     const ready = await muxRegistry.resolve(newSessionIds[0]!);
+    assert.ok(ready);
+    assert.equal(ready.videoUrl, video.url);
+    assert.equal(ready.audioUrl, audio.url);
+  });
+
+  it('waits for a confirmed best-of-both card with the legacy server mode', async (t) => {
+    const env = { STREAM_MERGE_ENABLED: '1', STREAM_MERGE_BEST_OF_BOTH: '1' };
+    assert.equal(
+      streamMergeListWaitBudgetMs(
+        { enabled: true, mode: 'server' } as UserData['streamMerge'],
+        15_000,
+        { STREAM_MERGE_ENABLED: '1' }
+      ),
+      undefined,
+      'flag off keeps the legacy immediate pending card'
+    );
+    assert.equal(
+      streamMergeListWaitBudgetMs(
+        { enabled: true, mode: 'client' } as UserData['streamMerge'],
+        0,
+        env
+      ),
+      undefined,
+      'client mode refreshes streams directly'
+    );
+    assert.equal(
+      streamMergeListWaitBudgetMs(
+        { enabled: true, mode: 'server' } as UserData['streamMerge'],
+        15_000,
+        env
+      ),
+      6_000,
+      'legacy server mode waits for the confirmed card under the flag'
+    );
+    assert.equal(
+      streamMergeListWaitBudgetMs(
+        { enabled: true, mode: 'hls' } as UserData['streamMerge'],
+        15_000,
+        { STREAM_MERGE_ENABLED: '1' }
+      ),
+      6_000,
+      'hls mode keeps its wait budget with the flag off'
+    );
+
+    setServerGate(t, true);
+    const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+    t.after(() => {
+      if (previousFlag === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
+    });
+    const base = 'https://best-of-both-server-mode.test';
+    const video = makeStream({
+      url: `${base}/video.mkv`,
+      filename: 'Movie.2160p.PT-BR.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        languages: ['Portuguese'],
+      }),
+    });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio.mkv`;
+    audio.parsedFile = parsedFile({
+      languages: ['Portuguese'],
+      audioTags: ['DD+', 'Atmos'],
+      audioChannels: ['5.1'],
+    });
+    t.mock.method(muxProbe, 'open', async (url: string) => hlsFile(url));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url: string) =>
+      url.endsWith('/video.mkv')
+        ? {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              { type: 'video', index: 0, width: 3840, height: 2160 },
+              {
+                type: 'audio',
+                index: 1,
+                language: 'por',
+                codec: 'ac3',
+                channels: 2,
+                channelLayout: 'stereo',
+                bitrate: 192000,
+              },
+            ],
+          }
+        : {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'eac3',
+                channels: 6,
+                channelLayout: '5.1',
+                bitrate: 768000,
+                profile: 'Dolby Digital Plus + Dolby Atmos',
+              },
+            ],
+          }
+    );
+
+    // `server` is the schema default and maps to HLS playback; the card must
+    // still wait for the confirmed pair instead of disappearing from the list.
+    const { sortedStreams } = await runPipeline([video, audio], {
+      enabled: true,
+      mode: 'server',
+      language: 'Portuguese',
+      pinToTop: true,
+    });
+    const merged = findMerge(sortedStreams);
+    assert.ok(merged, 'confirmed AIOMux card must be injected');
+    const label = 'Portuguese · EAC3 Atmos 5.1';
+    assert.ok(merged.parsedFile?.languages.includes(label));
+    assert.ok(merged.originalDescription?.includes(`Audio ${label}`));
+    assert.doesNotMatch(merged.originalDescription!, /pending/);
+    const ready = await resolveMerge(merged);
     assert.ok(ready);
     assert.equal(ready.videoUrl, video.url);
     assert.equal(ready.audioUrl, audio.url);
