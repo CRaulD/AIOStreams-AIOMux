@@ -38,7 +38,7 @@ Portuguese (Brazil)) from another source, delivering one playable **HLS VOD** st
 startup and full seeking support.
 
 <p align="center">
-  <img src="docs/images/aiomux/card.png" alt="AIOMux card in the player pairing a 4K REMUX video source with a PT-BR audio source" width="380">
+  <img src="docs/images/aiomux/main.png" alt="AIOMux configuration in AIOStreams settings: language, video addons, audio addons and pool filters" width="820">
 </p>
 
 - **Best-of-both selection with strict language filters.** Picks the best video by your
