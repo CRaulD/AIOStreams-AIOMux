@@ -11,6 +11,7 @@ import {
   createLogger,
   makeUrlLogSafe,
   normaliseLanguage,
+  QUALITIES,
 } from '../utils/index.js';
 import {
   finalHeaders,
@@ -574,7 +575,14 @@ const ENCODE_ORDER = [
   'DivX',
 ];
 
-function rankOf(value: string | undefined, order: string[]): number {
+/**
+ * Best-of-both quality tiebreak must recognise every canonical parser value
+ * (notably "BluRay REMUX", which the legacy order misses and penalises).
+ * The legacy order stays untouched so the flag-off path is unchanged.
+ */
+const BEST_OF_BOTH_QUALITY_ORDER: readonly string[] = QUALITIES;
+
+function rankOf(value: string | undefined, order: readonly string[]): number {
   if (!value) return order.length;
   const idx = order.findIndex(
     (entry) => entry.toLowerCase() === value.toLowerCase()
@@ -1048,10 +1056,11 @@ function bestOfBothVideoScore(
   stream: ParsedStream,
   filters?: StreamMergeBucketFilters
 ): number[] {
+  // Preferred filters are the priority tier, ahead of resolution/bitrate.
   return [
-    namedResolution(stream),
     hasPreferredMergeValue(stream, VIDEO_MERGE_BUCKETS, filters) ? 1 : 0,
-    -rankOf(stream.parsedFile?.quality, QUALITY_ORDER),
+    namedResolution(stream),
+    -rankOf(stream.parsedFile?.quality, BEST_OF_BOTH_QUALITY_ORDER),
     visualFormatScore(stream),
     -rankOf(stream.parsedFile?.encode, ENCODE_ORDER),
     stream.torrent?.seeders ?? 0,
@@ -1064,10 +1073,10 @@ function bestOfBothVideoActualScore(
   filters?: StreamMergeBucketFilters
 ): number[] {
   return [
-    realHeight,
     hasPreferredMergeValue(stream, VIDEO_MERGE_BUCKETS, filters) ? 1 : 0,
+    realHeight,
     realVideoBitrate(stream),
-    -rankOf(stream.parsedFile?.quality, QUALITY_ORDER),
+    -rankOf(stream.parsedFile?.quality, BEST_OF_BOTH_QUALITY_ORDER),
     visualFormatScore(stream),
     -rankOf(stream.parsedFile?.encode, ENCODE_ORDER),
     stream.torrent?.seeders ?? 0,
@@ -1082,7 +1091,7 @@ function audioMetadataQualityScore(
     hasPreferredMergeValue(stream, AUDIO_MERGE_BUCKETS, filters) ? 1 : 0,
     metadataAudioTagScore(stream),
     audioChannelsRank(stream),
-    -rankOf(stream.parsedFile?.quality, QUALITY_ORDER),
+    -rankOf(stream.parsedFile?.quality, BEST_OF_BOTH_QUALITY_ORDER),
     -rankOf(stream.parsedFile?.encode, ENCODE_ORDER),
     stream.torrent?.seeders ?? 0,
   ];
@@ -2383,13 +2392,13 @@ function audioTrackScoreVector(
 ): number[] {
   if (!quality) return [0, 0, 0, 0, 0, 0, 0, 0];
   return [
+    hasPreferredAudioTrackValue(stream, quality, filters) ? 1 : 0,
     audioCodecTier(quality),
     quality.channels ?? 0,
     quality.bitrate ?? 0,
     quality.default ? 1 : 0,
     quality.forced ? 0 : 1,
     quality.commentary ? 0 : 1,
-    hasPreferredAudioTrackValue(stream, quality, filters) ? 1 : 0,
     quality.assumed ? 0 : 1,
   ];
 }

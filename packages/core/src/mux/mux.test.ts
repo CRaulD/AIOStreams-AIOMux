@@ -4270,6 +4270,280 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     assert.equal(strictFailed.filterFallback?.video, true);
   });
 
+  it('prioritizes preferred video filters over higher resolution and bitrate', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t, {
+      '/v-preferred.mkv': 2 * 1024 ** 3,
+      '/v-other.mkv': 8 * 1024 ** 3,
+    });
+    mockMedia(t, {
+      '/v-preferred.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/v-other.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const preferred = boStream('/v-preferred.mkv', {
+      filename: 'Movie.1080p.BluRay.HEVC.mkv',
+      parsed: { resolution: '1080p', quality: 'BluRay', encode: 'HEVC' },
+    });
+    const other = boStream('/v-other.mkv', {
+      filename: 'Movie.2160p.HDTV.HEVC.mkv',
+      parsed: { resolution: '2160p', quality: 'HDTV', encode: 'HEVC' },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([other, preferred, audio], {
+      language: 'Portuguese',
+      filters: { qualities: { preferred: ['BluRay'] } },
+    });
+    assert.ok(pair);
+    assert.equal(pair.video, preferred);
+  });
+
+  it('ranks BluRay REMUX above plain BluRay within the preferred tier', async (t) => {
+    enableBestOfBoth(t);
+    const size = 4 * 1024 ** 3;
+    mockOpen(t, {
+      '/v-remux.mkv': size,
+      '/v-bluray.mkv': size,
+    });
+    mockMedia(t, {
+      '/v-remux.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/v-bluray.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const remux = boStream('/v-remux.mkv', {
+      filename: 'Movie.2160p.BDRemux.HEVC.HDR10.mkv',
+      parsed: {
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        encode: 'HEVC',
+        visualTags: ['HDR10'],
+      },
+    });
+    const bluray = boStream('/v-bluray.mkv', {
+      filename: 'Movie.2160p.BluRay.HEVC.HDR10.mkv',
+      parsed: {
+        resolution: '2160p',
+        quality: 'BluRay',
+        encode: 'HEVC',
+        visualTags: ['HDR10'],
+      },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([bluray, remux, audio], {
+      language: 'Portuguese',
+      filters: { qualities: { preferred: ['BluRay REMUX', 'BluRay'] } },
+    });
+    assert.ok(pair);
+    assert.equal(pair.video, remux);
+  });
+
+  it('prioritizes preferred audio channels over a higher codec tier', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a-aac-51.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'aac',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 384000,
+          },
+        ],
+      },
+      '/a-eac3-20.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'eac3',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 768000,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const aac51 = boStream('/a-aac-51.mkv', {
+      filename: 'Movie.PT-BR.5.1.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['AAC'],
+      },
+    });
+    const eac32 = boStream('/a-eac3-20.mkv', {
+      filename: 'Movie.PT-BR.2.0.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['2.0'],
+        audioTags: ['DD+'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([video, eac32, aac51], {
+      language: 'Portuguese',
+      filters: { audioChannels: { preferred: ['5.1', '7.1'] } },
+    });
+    assert.ok(pair);
+    assert.equal(pair.audio, aac51);
+    assert.equal(pair.audioTrack?.codec, 'aac');
+    assert.equal(pair.audioTrack?.channelLabel, '5.1');
+  });
+
+  it('falls back to the best available audio when preferred channels are unavailable', async (t) => {
+    enableBestOfBoth(t);
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === '/a-aac-51.mkv') throw new Error('origin down');
+      return {
+        file: {
+          size: 17 * 1024 * 1024,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a-eac3-20.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'eac3',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 768000,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const dead51 = boStream('/a-aac-51.mkv', {
+      filename: 'Movie.PT-BR.5.1.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['AAC'],
+      },
+    });
+    const eac32 = boStream('/a-eac3-20.mkv', {
+      filename: 'Movie.PT-BR.2.0.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['2.0'],
+        audioTags: ['DD+'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([video, dead51, eac32], {
+      language: 'Portuguese',
+      filters: { audioChannels: { preferred: ['5.1', '7.1'] } },
+    });
+    assert.ok(pair);
+    assert.equal(pair.audio, eac32);
+    assert.equal(pair.audioTrack?.channelLabel, '2.0');
+  });
+
+  it('never creates a pair when no audio in the configured language is available', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a-en.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'eng',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const english = boStream('/a-en.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: {
+        languages: ['English'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([video, english], {
+      language: 'Portuguese',
+    });
+    assert.equal(pair, null);
+  });
+
   it('rejects incompatible audio codecs and falls back to the next compatible donor or track', async (t) => {
     enableBestOfBoth(t);
     mockOpen(t);
