@@ -48,6 +48,16 @@ try {
 } catch (error) {
   console.error('Error loading metadata.json file', error);
 }
+// Docker/local builds without the release metadata step still have the root
+// package.json, so version and description never fall back to "unknown".
+let packageInfo: any = undefined;
+try {
+  packageInfo = JSON.parse(
+    fs.readFileSync(path.join(__dirname, '../../../../package.json'), 'utf8')
+  );
+} catch {
+  // package.json is optional when metadata.json provides the same fields
+}
 
 const secretKey = makeValidator((x) => {
   if (!/^[0-9a-fA-F]{64}$/.test(x)) {
@@ -173,7 +183,7 @@ export function resolveServiceTime(
 
 export const Env = cleanEnv(process.env, {
   VERSION: readonly({
-    default: metadata?.version || 'unknown',
+    default: metadata?.version || packageInfo?.version || 'unknown',
     desc: 'Version of the addon',
   }),
   TAG: readonly({
@@ -186,7 +196,7 @@ export const Env = cleanEnv(process.env, {
     desc: 'Build channel of the addon',
   }),
   DESCRIPTION: readonly({
-    default: metadata?.description || 'unknown',
+    default: metadata?.description || packageInfo?.description || 'unknown',
     desc: 'Description of the addon',
   }),
   NODE_ENV: str({
