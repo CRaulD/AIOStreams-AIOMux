@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
-import type { Addon, ParsedStream, UserData } from '../db/schemas.js';
+import type {
+  Addon,
+  ParsedStream,
+  StreamMergeOrigin,
+  UserData,
+} from '../db/schemas.js';
 import { createLogger } from '../utils/index.js';
 import {
   bestMuxVideo,
@@ -96,6 +101,23 @@ const STREAM_MERGE_ADDON: Addon = {
   formatPassthrough: true,
 };
 
+/**
+ * Best-of-both cards carry structured origin metadata, so under the flag the
+ * user's Formatter renders them (with the origin block appended). Legacy flag
+ * off keeps the passthrough card exactly as before.
+ */
+const STREAM_MERGE_FORMATTED_ADDON: Addon = {
+  ...STREAM_MERGE_ADDON,
+  formatPassthrough: false,
+};
+
+function streamMergeAddon(pinToTop: boolean): Addon {
+  const base = streamMergeBestOfBothEnabled()
+    ? STREAM_MERGE_FORMATTED_ADDON
+    : STREAM_MERGE_ADDON;
+  return pinToTop ? { ...base, pinPosition: 'top' as const } : base;
+}
+
 type StreamMergeLanguage = NonNullable<UserData['preferredLanguages']>[number];
 
 function describeOrigin(stream: ParsedStream): string {
@@ -103,24 +125,60 @@ function describeOrigin(stream: ParsedStream): string {
   return `${stream.addon.name}${service}: ${stream.filename ?? 'unknown'}`;
 }
 
-function formatAudioTrackDetails(
-  baseLabel: string,
-  details: MuxAudioTrackDetails | undefined
-): string {
-  if (!details) return baseLabel;
-  const codecNames: Record<string, string> = {
-    truehd: 'TrueHD',
-    eac3: 'EAC3',
-    'ec-3': 'EAC3',
-    ac3: 'AC3',
-    aac: 'AAC',
-    dts: 'DTS',
-    flac: 'FLAC',
-    opus: 'OPUS',
+function originPartOf(
+  stream: ParsedStream
+): NonNullable<StreamMergeOrigin['video']> {
+  return {
+    addonName: stream.addon.name ?? null,
+    serviceId: stream.service?.id ?? null,
+    filename: stream.filename ?? null,
   };
-  const codec = details.codec
-    ? codecNames[details.codec] ?? details.codec.toUpperCase()
-    : null;
+}
+
+function audioOriginOf(
+  stream: ParsedStream,
+  language: string,
+  details: MuxAudioTrackDetails | undefined
+): NonNullable<StreamMergeOrigin['audio']> {
+  const parts = audioTrackParts(details);
+  const channelLabel =
+    details?.channelLabel && details.channelLabel !== 'Unknown'
+      ? details.channelLabel
+      : details?.channels
+        ? `${details.channels}ch`
+        : null;
+  return {
+    addonName: stream.addon.name ?? null,
+    serviceId: stream.service?.id ?? null,
+    filename: stream.filename ?? null,
+    language,
+    codec: audioCodecDisplayName(details?.codec),
+    channels: details?.channels ?? null,
+    channelLabel,
+    atmos: Boolean(details?.atmos),
+    summary: parts.length > 0 ? parts.join(' ') : null,
+  };
+}
+
+const AUDIO_CODEC_NAMES: Record<string, string> = {
+  truehd: 'TrueHD',
+  eac3: 'EAC3',
+  'ec-3': 'EAC3',
+  ac3: 'AC3',
+  aac: 'AAC',
+  dts: 'DTS',
+  flac: 'FLAC',
+  opus: 'OPUS',
+};
+
+function audioCodecDisplayName(codec: string | null | undefined): string | null {
+  if (!codec) return null;
+  return AUDIO_CODEC_NAMES[codec] ?? codec.toUpperCase();
+}
+
+function audioTrackParts(details: MuxAudioTrackDetails | undefined): string[] {
+  if (!details) return [];
+  const codec = audioCodecDisplayName(details.codec);
   const parts: string[] = [];
   if (codec) parts.push(codec);
   if (details.atmos && !(codec ?? '').toLowerCase().includes('atmos')) {
@@ -131,6 +189,14 @@ function formatAudioTrackDetails(
   } else if (details.channels) {
     parts.push(`${details.channels}ch`);
   }
+  return parts;
+}
+
+function formatAudioTrackDetails(
+  baseLabel: string,
+  details: MuxAudioTrackDetails | undefined
+): string {
+  const parts = audioTrackParts(details);
   return parts.length > 0 ? `${baseLabel} · ${parts.join(' ')}` : baseLabel;
 }
 
@@ -162,9 +228,13 @@ export function buildClientMergeStream(
         ...new Set([...(video.parsedFile?.languages ?? []), cardLabel]),
       ],
     },
-    addon: pinToTop
-      ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
-      : STREAM_MERGE_ADDON,
+    addon: streamMergeAddon(pinToTop),
+    streamMergeOrigin: {
+      mode: 'confirmed',
+      label,
+      video: originPartOf(video),
+      audio: audioOriginOf(audio, label, pair.audioTrack),
+    },
     originalName: 'AIOMux (client)',
     originalDescription: `Video [${describeOrigin(video)}] + Audio ${cardLabel} [${describeOrigin(audio)}]. The player must support behaviorHints.audioUrl.`,
     otherBehaviorHints: {
@@ -371,7 +441,7 @@ export function streamMergeListWaitBudgetMs(
  * The card for a pending or confirmed selection. The confirmed form keeps the
  * winning video's real metadata (filename, size, HDR/DV/SDR, duration, bitrate).
  */
-function buildServerOrHlsMergeStream(
+export function buildServerOrHlsMergeStream(
   video: ParsedStream,
   sessionId: string,
   baseUrl: string,
@@ -407,9 +477,21 @@ function buildServerOrHlsMergeStream(
         ...new Set([...(video.parsedFile?.languages ?? []), cardLabel]),
       ],
     },
-    addon: pinToTop
-      ? { ...STREAM_MERGE_ADDON, pinPosition: 'top' as const }
-      : STREAM_MERGE_ADDON,
+    addon: streamMergeAddon(pinToTop),
+    streamMergeOrigin: {
+      mode: confirmedAudio ? 'confirmed' : 'pending',
+      label,
+      video: originPartOf(video),
+      ...(confirmedAudio
+        ? {
+            audio: audioOriginOf(
+              confirmedAudio,
+              label,
+              confirmedAudioTrack
+            ),
+          }
+        : {}),
+    },
     originalName: 'AIOMux',
     originalDescription: confirmedAudio
       ? `AIOMux ready: Video [${describeOrigin(video)}] + Audio ${cardLabel} [${describeOrigin(confirmedAudio)}].`

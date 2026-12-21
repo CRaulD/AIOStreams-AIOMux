@@ -1503,11 +1503,41 @@ export const ParsedFileSchema = z.object({
   hasChapters: z.boolean().optional(),
 });
 
+/** Origin of the two donors behind an AIOMux (Stream Merge) card. */
+export const StreamMergeOriginSchema = z.object({
+  mode: z.enum(['confirmed', 'pending']).optional(),
+  /** Requested language label, e.g. "Portuguese (Brazil)". */
+  label: z.string().nullable().optional(),
+  video: z
+    .object({
+      addonName: z.string().nullable().optional(),
+      serviceId: z.string().nullable().optional(),
+      filename: z.string().nullable().optional(),
+    })
+    .optional(),
+  audio: z
+    .object({
+      addonName: z.string().nullable().optional(),
+      serviceId: z.string().nullable().optional(),
+      filename: z.string().nullable().optional(),
+      language: z.string().nullable().optional(),
+      codec: z.string().nullable().optional(),
+      channels: z.number().nullable().optional(),
+      channelLabel: z.string().nullable().optional(),
+      atmos: z.boolean().optional(),
+      summary: z.string().nullable().optional(),
+    })
+    .optional(),
+});
+
+export type StreamMergeOrigin = z.infer<typeof StreamMergeOriginSchema>;
+
 export const ParsedStreamSchema = z.object({
   id: z.string().min(1),
   proxied: z.boolean().optional(),
   addon: AddonSchema,
   parsedFile: ParsedFileSchema.optional(),
+  streamMergeOrigin: StreamMergeOriginSchema.optional(),
   message: z.string().max(1000).optional(),
   regexMatched: z
     .object({

@@ -163,6 +163,23 @@ export const FIELD_REGISTRY: Readonly<Record<string, readonly string[]>> = {
   ],
   service: ['id', 'shortName', 'name', 'cached'],
   addon: ['name', 'presetId', 'manifestUrl'],
+  /** Only set on AIOMux (Stream Merge) cards. */
+  merge: [
+    'confirmed',
+    'videoAddon',
+    'videoService',
+    'videoFilename',
+    'videoOrigin',
+    'audioAddon',
+    'audioService',
+    'audioFilename',
+    'audioLanguage',
+    'audioCodec',
+    'audioChannels',
+    'audioAtmos',
+    'audioTrack',
+    'audioOrigin',
+  ],
   debug: ['json', 'jsonf'],
 } as const;
 

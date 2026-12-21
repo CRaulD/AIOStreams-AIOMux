@@ -1,5 +1,6 @@
 import { ParsedStream, Resource, UserData } from '../db/index.js';
 import { createFormatter, FormatterContext } from '../formatters/index.js';
+import { formatStreamForDisplay } from '../mux/merge-card.js';
 import { AIOStreamsError, AIOStreamsResponse } from '../main/types.js';
 import { z } from 'zod';
 import { StreamType } from '../utils/constants.js';
@@ -90,12 +91,10 @@ export class ChillLinkTransformer {
       ) => Promise<{ name: string; description: string }>;
     }
   ): Promise<ChillLinkSource | null> {
-    const { name, description } = stream.addon.formatPassthrough
-      ? {
-          name: stream.originalName || stream.addon.name,
-          description: stream.originalDescription,
-        }
-      : await formatter.format(stream);
+    const { name, description } = await formatStreamForDisplay(
+      stream,
+      formatter
+    );
 
     if (!this.supportedTypes.includes(stream.type)) {
       return null;

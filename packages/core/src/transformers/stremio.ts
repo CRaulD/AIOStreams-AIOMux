@@ -19,6 +19,7 @@ import {
   ParsedMeta,
 } from '../db/index.js';
 import { createFormatter, FormatterContext } from '../formatters/index.js';
+import { formatStreamForDisplay } from '../mux/merge-card.js';
 import { AIOStreamsError, AIOStreamsResponse } from '../main/types.js';
 import { Cache, createLogger, getTimeTakenSincePoint } from '../utils/index.js';
 import { generateBingeGroup } from './utils.js';
@@ -55,12 +56,10 @@ export class StremioTransformer {
     index: number,
     options?: { disableAutoplay?: boolean; provideStreamData?: boolean }
   ): Promise<AIOStream> {
-    const { name, description } = stream.addon.formatPassthrough
-      ? {
-          name: stream.originalName || stream.addon.name,
-          description: stream.originalDescription,
-        }
-      : await formatter.format(stream);
+    const { name, description } = await formatStreamForDisplay(
+      stream,
+      formatter
+    );
 
     const bingeGroup = options?.disableAutoplay
       ? undefined

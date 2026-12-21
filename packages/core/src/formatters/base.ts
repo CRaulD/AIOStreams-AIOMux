@@ -7,6 +7,7 @@ import { compileTemplate as engineCompileTemplate } from './engine/compile.js';
 import { canonicaliseField } from './engine/fields.js';
 import { NEW_LINE_SENTINEL, REMOVE_LINE_SENTINEL } from './engine/sentinels.js';
 import { comparatorFunctions } from './engine/comparators.js';
+import { describeMergeOriginPart } from '../mux/merge-card.js';
 
 /**
  *
@@ -224,6 +225,22 @@ export interface ParseValue {
     name: string | null;
     presetId: string | null;
     manifestUrl: string | null;
+  };
+  merge?: {
+    confirmed: boolean;
+    videoAddon: string | null;
+    videoService: string | null;
+    videoFilename: string | null;
+    videoOrigin: string | null;
+    audioAddon: string | null;
+    audioService: string | null;
+    audioFilename: string | null;
+    audioLanguage: string | null;
+    audioCodec: string | null;
+    audioChannels: string | null;
+    audioAtmos: boolean | null;
+    audioTrack: string | null;
+    audioOrigin: string | null;
   };
   debug?: {
     json: string | null;
@@ -846,6 +863,28 @@ export abstract class BaseFormatter {
           stream.service?.cached !== undefined ? stream.service?.cached : null,
       },
     };
+    const mergeOrigin = stream.streamMergeOrigin;
+    if (mergeOrigin) {
+      const audio = mergeOrigin.audio;
+      parseValue.merge = {
+        confirmed: mergeOrigin.mode !== 'pending' && Boolean(audio),
+        videoAddon: mergeOrigin.video?.addonName ?? null,
+        videoService: mergeOrigin.video?.serviceId ?? null,
+        videoFilename: mergeOrigin.video?.filename ?? null,
+        videoOrigin: describeMergeOriginPart(mergeOrigin.video),
+        audioAddon: audio?.addonName ?? null,
+        audioService: audio?.serviceId ?? null,
+        audioFilename: audio?.filename ?? null,
+        audioLanguage: audio?.language ?? mergeOrigin.label ?? null,
+        audioCodec: audio?.codec ?? null,
+        audioChannels:
+          audio?.channelLabel ??
+          (audio?.channels ? `${audio.channels}ch` : null),
+        audioAtmos: audio?.atmos ?? null,
+        audioTrack: audio?.summary ?? null,
+        audioOrigin: describeMergeOriginPart(audio),
+      };
+    }
     // spreading invokes the getters above, so every field is still present,
     // in declaration order
     parseValue.debug = {
