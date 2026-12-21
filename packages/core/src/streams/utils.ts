@@ -46,6 +46,22 @@ export function isServiceWrapEligibleP2PStream(
   return !!stream.torrent?.infoHash && isPresetInScope;
 }
 
+/**
+ * AIOMux independent donor pool: only active under the best-of-both flag,
+ * with AIOMux enabled and its independent pool switch on (default).
+ */
+export function shouldCollectIndependentMergePool(
+  userData: UserData,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return (
+    env.STREAM_MERGE_ENABLED === '1' &&
+    env.STREAM_MERGE_BEST_OF_BOTH === '1' &&
+    userData.streamMerge?.enabled === true &&
+    userData.streamMerge.independentPool !== false
+  );
+}
+
 class StreamUtils {
   public static createDownloadableStream(stream: ParsedStream): ParsedStream {
     const copy = structuredClone(stream);

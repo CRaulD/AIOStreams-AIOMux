@@ -42,6 +42,8 @@ const logger = createLogger('core');
 
 export class AIOStreams {
   private ctx: AIOStreamsContext;
+  /** Hidden AIOMux donors from the latest request, never part of the public response. */
+  private hiddenMergeDonors = new Map<string, ParsedStream[]>();
 
   constructor(userData: UserData, options?: AIOStreamsOptions) {
     const filterer = new Filterer(userData);
@@ -98,7 +100,16 @@ export class AIOStreams {
     preCaching: boolean = false,
     refreshStreams?: () => Promise<ParsedStream[]>
   ) {
-    return _getStreams(this.ctx, id, type, preCaching, refreshStreams);
+    return _getStreams(this.ctx, id, type, preCaching, refreshStreams, (donors) => {
+      const key = `${type}:${id}`;
+      if (donors.length > 0) this.hiddenMergeDonors.set(key, donors);
+      else this.hiddenMergeDonors.delete(key);
+    });
+  }
+
+  /** Internal AIOMux refresh pool; never returned in the public streams response. */
+  public getHiddenMergeDonors(type: string, id: string): ParsedStream[] {
+    return this.hiddenMergeDonors.get(`${type}:${id}`) ?? [];
   }
 
   public async getCatalog(type: string, id: string, extras?: string) {

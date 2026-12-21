@@ -22,6 +22,7 @@ import {
 } from '../mux/inject.js';
 import { muxProbe, muxRegistry } from '../mux/index.js';
 import { evaluateProxyStream } from '../streams/proxifier.js';
+import { shouldCollectIndependentMergePool } from '../streams/utils.js';
 import { logRingBuffer } from '../logging/ring-buffer.js';
 import { setLogLevel } from '../logging/logger.js';
 
@@ -117,6 +118,16 @@ function setServerGate(t: TestContext, enabled: boolean): void {
   });
 }
 
+function setBestOfBothGate(t: TestContext, enabled: boolean): void {
+  const previous = process.env.STREAM_MERGE_BEST_OF_BOTH;
+  if (enabled) process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+  else delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+  t.after(() => {
+    if (previous === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    else process.env.STREAM_MERGE_BEST_OF_BOTH = previous;
+  });
+}
+
 async function runPipeline(
   streams: ParsedStream[],
   streamMerge?: UserData['streamMerge'],
@@ -124,6 +135,11 @@ async function runPipeline(
     userData?: Partial<UserData>;
     sort?: (streams: ParsedStream[]) => ParsedStream[];
     refreshStreams?: () => Promise<ParsedStream[]>;
+    hiddenDonors?: ParsedStream[];
+    filterBlocklisted?: (
+      streams: ParsedStream[],
+      options?: { recordStatistics?: boolean }
+    ) => Promise<ParsedStream[]>;
   } = {}
 ) {
   let sortedStreams: ParsedStream[] | undefined;
@@ -138,6 +154,12 @@ async function runPipeline(
     filterer: {
       applyStreamExpressionFilters: async (value: ParsedStream[]) => value,
       generateFilterSummary: () => undefined,
+      filterBlocklisted:
+        options.filterBlocklisted ??
+        (async (value: ParsedStream[]) => value),
+    },
+    precomputer: {
+      precomputePreferred: async () => undefined,
     },
     sorter: {
       sort: async (value: ParsedStream[]) => {
@@ -158,7 +180,8 @@ async function runPipeline(
     false,
     undefined,
     options.refreshStreams,
-    streamMergeListWaitBudgetMs(streamMerge, 0)
+    streamMergeListWaitBudgetMs(streamMerge, 0),
+    options.hiddenDonors
   );
   assert.ok(sortedStreams);
   return { result, sortedStreams };
@@ -1620,5 +1643,601 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     assert.ok(ready);
     assert.equal(ready.videoUrl, video.url);
     assert.equal(ready.audioUrl, audio.url);
+  });
+
+  it('collects hidden structural donors into the independent pool without exposing them', async (t) => {
+    setServerGate(t, true);
+    setBestOfBothGate(t, true);
+    const base = 'https://independent-pool.test';
+    const allowedVideo = makeStream({
+      url: `${base}/allowed-video.mkv`,
+      filename: 'Movie.1080p.BluRay.REMUX.mkv',
+      parsedFile: parsedFile({
+        resolution: '1080p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+      }),
+    });
+    const excludedVideo = makeStream({
+      url: `${base}/excluded-video.mkv`,
+      filename: 'Movie.2160p.WEB-DL.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        quality: 'WEB-DL',
+        languages: ['English'],
+      }),
+    });
+    const hiddenAudio = port1Audio('Portuguese', 'por');
+    hiddenAudio.url = `${base}/audio.mkv`;
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      return hlsFile(url);
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+      if (url.endsWith('-video.mkv')) {
+        const excluded = url.endsWith('/excluded-video.mkv');
+        return {
+          chapters: false,
+          duration: 100,
+          tracks: [
+            {
+              type: 'video',
+              index: 0,
+              width: excluded ? 3840 : 1920,
+              height: excluded ? 2160 : 1080,
+            },
+            {
+              type: 'audio',
+              index: 1,
+              language: 'eng',
+              codec: 'ac3',
+              channels: 2,
+              channelLayout: 'stereo',
+              bitrate: 192000,
+            },
+          ],
+        };
+      }
+      return {
+        chapters: false,
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'eac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 768000,
+          },
+        ],
+      };
+    });
+
+    const { result, sortedStreams } = await runPipeline(
+      [],
+      {
+        enabled: true,
+        mode: 'hls',
+        language: 'Portuguese',
+        minResolution: '1080p',
+        maxResolution: '2160p',
+        filters: { qualities: { required: ['BluRay REMUX'] } },
+      },
+      { hiddenDonors: [excludedVideo, allowedVideo, hiddenAudio] }
+    );
+
+    const merged = findMerge(sortedStreams);
+    assert.ok(merged);
+    assert.equal(sortedStreams.length, 1);
+    assert.equal(
+      result.streams.some((stream) =>
+        [excludedVideo.id, allowedVideo.id, hiddenAudio.id].includes(stream.id)
+      ),
+      false,
+      'hidden donors must not leak into the visible streams array'
+    );
+    assert.deepEqual(
+      result.hiddenDonors.map((stream) => stream.id).sort(),
+      [excludedVideo.id, allowedVideo.id, hiddenAudio.id].sort()
+    );
+    assert.equal(
+      opened.includes(excludedVideo.url!),
+      false,
+      'AIOMux own quality filter must skip the excluded hidden video'
+    );
+    const ready = await resolveMerge(merged);
+    assert.ok(ready);
+    assert.equal(ready.videoUrl, allowedVideo.url);
+    assert.equal(ready.audioUrl, hiddenAudio.url);
+  });
+
+  it('uses only visible streams and ignores own content filters when the independent pool is off', async (t) => {
+    setServerGate(t, true);
+    setBestOfBothGate(t, true);
+    const base = 'https://independent-pool-off.test';
+    const visibleVideo = makeStream({
+      url: `${base}/visible-video.mkv`,
+      filename: 'Movie.720p.WEB-DL.mkv',
+      parsedFile: parsedFile({
+        resolution: '720p',
+        quality: 'WEB-DL',
+        languages: ['English'],
+      }),
+    });
+    const visibleAudio = port1Audio('Portuguese', 'por');
+    visibleAudio.url = `${base}/visible-audio.mkv`;
+    const hiddenVideo = makeStream({
+      url: `${base}/hidden-video.mkv`,
+      filename: 'Movie.2160p.BluRay.REMUX.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+      }),
+    });
+    const hiddenAudio = port1Audio('Portuguese', 'por');
+    hiddenAudio.url = `${base}/hidden-audio.mkv`;
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      return hlsFile(url);
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.endsWith('-video.mkv')
+        ? {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              { type: 'video', index: 0, width: 1920, height: 1080 },
+              {
+                type: 'audio',
+                index: 1,
+                language: 'eng',
+                codec: 'ac3',
+                channels: 2,
+                channelLayout: 'stereo',
+                bitrate: 192000,
+              },
+            ],
+          }
+        : {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+                channelLayout: 'stereo',
+                bitrate: 128000,
+              },
+            ],
+          }
+    );
+
+    const { result, sortedStreams } = await runPipeline(
+      [visibleVideo, visibleAudio],
+      {
+        enabled: true,
+        mode: 'hls',
+        independentPool: false,
+        language: 'Portuguese',
+        minResolution: '2160p',
+        maxResolution: '2160p',
+        filters: { qualities: { required: ['BluRay REMUX'] } },
+      },
+      { hiddenDonors: [hiddenVideo, hiddenAudio] }
+    );
+
+    assert.deepEqual(result.hiddenDonors, []);
+    const merged = findMerge(sortedStreams);
+    assert.ok(
+      merged,
+      'visible 720p WEB-DL must be used even though own AIOMux filters would reject it'
+    );
+    assert.equal(opened.includes(hiddenVideo.url!), false);
+    assert.equal(opened.includes(hiddenAudio.url!), false);
+    assert.equal(
+      result.streams.some((stream) =>
+        [hiddenVideo.id, hiddenAudio.id].includes(stream.id)
+      ),
+      false
+    );
+    const ready = await resolveMerge(merged);
+    assert.ok(ready);
+    assert.equal(ready.videoUrl, visibleVideo.url);
+    assert.equal(ready.audioUrl, visibleAudio.url);
+  });
+
+  it('does not use hidden donors when best-of-both is off', async (t) => {
+    setServerGate(t, true);
+    setBestOfBothGate(t, false);
+    const base = 'https://independent-pool-legacy.test';
+    const visibleVideo = makeStream({
+      url: `${base}/visible-video.mkv`,
+      filename: 'Movie.1080p.BluRay.mkv',
+      parsedFile: parsedFile({
+        resolution: '1080p',
+        quality: 'BluRay',
+        languages: ['English'],
+      }),
+    });
+    const visibleAudio = port1Audio('Portuguese', 'por');
+    visibleAudio.url = `${base}/visible-audio.mkv`;
+    const hiddenVideo = makeStream({
+      url: `${base}/hidden-video.mkv`,
+      filename: 'Movie.2160p.BluRay.REMUX.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+      }),
+    });
+    const hiddenAudio = port1Audio('Portuguese', 'por');
+    hiddenAudio.url = `${base}/hidden-audio.mkv`;
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      return hlsFile(url);
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.endsWith('-video.mkv')
+        ? {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              { type: 'video', index: 0, width: 1920, height: 1080 },
+              {
+                type: 'audio',
+                index: 1,
+                language: 'eng',
+                codec: 'ac3',
+                channels: 2,
+                channelLayout: 'stereo',
+                bitrate: 192000,
+              },
+            ],
+          }
+        : {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+                channelLayout: 'stereo',
+                bitrate: 128000,
+              },
+            ],
+          }
+    );
+
+    const { result, sortedStreams } = await runPipeline(
+      [visibleVideo, visibleAudio],
+      {
+        enabled: true,
+        language: 'Portuguese',
+        maxResolution: '1080p',
+      },
+      { hiddenDonors: [hiddenVideo, hiddenAudio] }
+    );
+
+    assert.deepEqual(result.hiddenDonors, []);
+    const merged = findMerge(sortedStreams);
+    assert.ok(merged);
+    assert.equal(merged.filename, visibleVideo.filename);
+    assert.equal(opened.includes(hiddenVideo.url!), false);
+    assert.equal(opened.includes(hiddenAudio.url!), false);
+    const ready = await resolveMerge(merged);
+    assert.ok(ready);
+    assert.equal(ready.videoUrl, visibleVideo.url);
+    assert.equal(ready.audioUrl, visibleAudio.url);
+  });
+
+  it('applies the blocklist to hidden donors without exposing them', async (t) => {
+    setServerGate(t, true);
+    setBestOfBothGate(t, true);
+    const base = 'https://independent-pool-blocklist.test';
+    const visibleVideo = makeStream({
+      url: `${base}/visible-video.mkv`,
+      filename: 'Movie.1080p.BluRay.REMUX.mkv',
+      parsedFile: parsedFile({
+        resolution: '1080p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+      }),
+    });
+    const visibleAudio = port1Audio('Portuguese', 'por');
+    visibleAudio.url = `${base}/visible-audio.mkv`;
+    const blockedVideo = makeStream({
+      url: `${base}/blocked-video.mkv`,
+      filename: 'Movie.2160p.BluRay.REMUX.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+      }),
+    });
+    const hiddenAudio = port1Audio('Portuguese', 'por');
+    hiddenAudio.url = `${base}/audio.mkv`;
+    const blockedAudio = port1Audio('Portuguese', 'por');
+    blockedAudio.url = `${base}/blocked-audio.mkv`;
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      return {
+        file: {
+          size: 1_048_576,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.endsWith('-video.mkv')
+        ? {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              { type: 'video', index: 0, width: 1920, height: 1080 },
+              {
+                type: 'audio',
+                index: 1,
+                language: 'eng',
+                codec: 'ac3',
+                channels: 2,
+                channelLayout: 'stereo',
+                bitrate: 192000,
+              },
+            ],
+          }
+        : {
+            chapters: false,
+            duration: 100,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+                channelLayout: 'stereo',
+                bitrate: 128000,
+              },
+            ],
+          }
+    );
+    const blocklistCalls: unknown[] = [];
+
+    const { result, sortedStreams } = await runPipeline(
+      [visibleVideo, visibleAudio],
+      { enabled: true, mode: 'hls', language: 'Portuguese' },
+      {
+        hiddenDonors: [blockedVideo, blockedAudio, hiddenAudio],
+        filterBlocklisted: async (streams, options) => {
+          blocklistCalls.push(options);
+          return streams.filter(
+            (stream) =>
+              stream.id !== blockedVideo.id && stream.id !== blockedAudio.id
+          );
+        },
+      }
+    );
+
+    assert.deepEqual(blocklistCalls, [{ recordStatistics: false }]);
+    assert.deepEqual(
+      result.hiddenDonors.map((stream) => stream.id),
+      [hiddenAudio.id]
+    );
+    const merged = findMerge(sortedStreams);
+    assert.ok(merged);
+    assert.equal(opened.includes(blockedVideo.url!), false);
+    assert.equal(opened.includes(blockedAudio.url!), false);
+    assert.equal(
+      result.streams.some((stream) =>
+        [blockedVideo.id, blockedAudio.id, hiddenAudio.id].includes(stream.id)
+      ),
+      false
+    );
+    const ready = await resolveMerge(merged);
+    assert.ok(ready);
+    assert.equal(ready.videoUrl, visibleVideo.url);
+  });
+
+  it('uses refreshed hidden donors for selection without returning them', async (t) => {
+    setServerGate(t, true);
+    setBestOfBothGate(t, true);
+    const base = 'https://independent-pool-refresh.test';
+    const visibleVideo = makeStream({
+      url: `${base}/visible-video.mkv`,
+      filename: 'Movie.720p.WEB-DL.mkv',
+      parsedFile: parsedFile({
+        resolution: '720p',
+        quality: 'WEB-DL',
+        languages: ['English'],
+      }),
+    });
+    const visibleAudio = port1Audio('Portuguese', 'por');
+    visibleAudio.url = `${base}/visible-audio.mkv`;
+    const staleHiddenVideo = makeStream({
+      url: `${base}/stale-hidden-video.mkv`,
+      filename: 'Movie.720p.BluRay.mkv',
+      parsedFile: parsedFile({
+        resolution: '720p',
+        quality: 'BluRay',
+        languages: ['English'],
+      }),
+    });
+    const staleHiddenAudio = port1Audio('Portuguese', 'por');
+    staleHiddenAudio.url = `${base}/stale-hidden-audio.mkv`;
+    const freshHiddenVideo = makeStream({
+      url: `${base}/fresh-hidden-video.mkv`,
+      filename: 'Movie.2160p.BluRay.REMUX.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+      }),
+    });
+    const freshHiddenAudio = port1Audio('Portuguese', 'por');
+    freshHiddenAudio.url = `${base}/fresh-hidden-audio.mkv`;
+    freshHiddenAudio.parsedFile = parsedFile({
+      languages: ['Portuguese'],
+      audioTags: ['DD+', 'Atmos'],
+      audioChannels: ['5.1'],
+      audioTracks: [{ lang: 'por', channels: '5.1' }],
+    });
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      return hlsFile(url);
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+      if (url.endsWith('-video.mkv')) {
+        const fresh = url.endsWith('/fresh-hidden-video.mkv');
+        return {
+          chapters: false,
+          duration: 100,
+          tracks: [
+            {
+              type: 'video',
+              index: 0,
+              width: fresh ? 3840 : 1280,
+              height: fresh ? 2160 : 720,
+            },
+            {
+              type: 'audio',
+              index: 1,
+              language: 'eng',
+              codec: 'ac3',
+              channels: 2,
+              channelLayout: 'stereo',
+              bitrate: 192000,
+            },
+          ],
+        };
+      }
+      if (url.endsWith('/fresh-hidden-audio.mkv')) {
+        return {
+          chapters: false,
+          duration: 100,
+          tracks: [
+            {
+              type: 'audio',
+              index: 0,
+              language: 'por',
+              codec: 'eac3',
+              channels: 6,
+              channelLayout: '5.1',
+              bitrate: 768000,
+              profile: 'Dolby Digital Plus + Dolby Atmos',
+            },
+          ],
+        };
+      }
+      return {
+        chapters: false,
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'aac',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 128000,
+          },
+        ],
+      };
+    });
+    let refreshes = 0;
+
+    const result = await injectStreamMergeStreams(
+      [visibleVideo, visibleAudio],
+      'http://localhost:3000',
+      'Portuguese',
+      undefined,
+      false,
+      undefined,
+      async () => {
+        refreshes++;
+        return [freshHiddenVideo, freshHiddenAudio];
+      },
+      'server',
+      {
+        hiddenDonors: [staleHiddenVideo, staleHiddenAudio],
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 2_000,
+      }
+    );
+
+    const merged = findMerge(result);
+    assert.ok(merged);
+    const hiddenIds = new Set([
+      staleHiddenVideo.id,
+      staleHiddenAudio.id,
+      freshHiddenVideo.id,
+      freshHiddenAudio.id,
+    ]);
+    assert.equal(
+      result.some((stream) => hiddenIds.has(stream.id)),
+      false,
+      'neither stale nor fresh hidden donors may be returned as streams'
+    );
+    const ready = await resolveMerge(merged);
+    assert.ok(ready);
+    assert.equal(refreshes, 1);
+    assert.equal(ready.videoUrl, freshHiddenVideo.url);
+    assert.equal(ready.audioUrl, freshHiddenAudio.url);
+    assert.ok(opened.includes(freshHiddenVideo.url!));
+    assert.ok(opened.includes(freshHiddenAudio.url!));
+  });
+});
+
+describe('AIOMux independent donor pool gate', () => {
+  it('requires the server, best-of-both, user and independent-pool switches', () => {
+    const user = (streamMerge: UserData['streamMerge']) =>
+      ({ streamMerge }) as UserData;
+    const env = {
+      STREAM_MERGE_ENABLED: '1',
+      STREAM_MERGE_BEST_OF_BOTH: '1',
+    };
+    assert.equal(
+      shouldCollectIndependentMergePool(user({ enabled: true }), env),
+      true
+    );
+    assert.equal(
+      shouldCollectIndependentMergePool(
+        user({ enabled: true, independentPool: false }),
+        env
+      ),
+      false
+    );
+    assert.equal(
+      shouldCollectIndependentMergePool(user({ enabled: false }), env),
+      false
+    );
+    assert.equal(
+      shouldCollectIndependentMergePool(user({ enabled: true }), {
+        STREAM_MERGE_ENABLED: '1',
+      }),
+      false
+    );
+    assert.equal(
+      shouldCollectIndependentMergePool(user({ enabled: true }), {
+        STREAM_MERGE_BEST_OF_BOTH: '1',
+      }),
+      false
+    );
   });
 });

@@ -272,6 +272,8 @@ export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   waitBudgetMs?: number;
   /** Keep the caller's (Sorter) video order through selection. */
   preserveVideoOrder?: boolean;
+  /** Structural donors hidden from the visible list (AIOMux independent pool). */
+  hiddenDonors?: ParsedStream[];
   /** Override the background selection deadline (tests only). */
   selectionTimeoutMs?: number;
 }
@@ -588,7 +590,21 @@ export async function injectStreamMergeStreams(
     preserveVideoOrder: options.preserveVideoOrder,
     ...poolOptions,
   };
-  const candidates = streams.filter(isDonor);
+  const combineDonors = (...lists: ParsedStream[][]): ParsedStream[] => {
+    const byId = new Map<string, ParsedStream>();
+    for (const list of lists) {
+      for (const stream of list) {
+        if (!isDonor(stream) || byId.has(stream.id)) continue;
+        byId.set(stream.id, stream);
+      }
+    }
+    return [...byId.values()];
+  };
+  const hiddenCandidates = options.hiddenDonors ?? [];
+  const candidates = combineDonors(
+    streams.filter(isDonor),
+    hiddenCandidates
+  );
   const label = language ?? preferred[0] ?? 'Portuguese';
   const video = bestMuxVideo(
     candidates,
@@ -654,8 +670,9 @@ export async function injectStreamMergeStreams(
 
   if (mode === 'client') {
     try {
-      const refreshed = refreshStreams ? await refreshStreams() : streams;
-      const refreshedCandidates = refreshed.filter(isDonor);
+      const refreshedCandidates = refreshStreams
+        ? combineDonors(await refreshStreams(), hiddenCandidates)
+        : candidates;
       const pair = await selectMuxPairAsync(refreshedCandidates, {
         ...selectionOptions,
         timeoutMs: 15_000,
@@ -733,11 +750,10 @@ export async function injectStreamMergeStreams(
         // When HLS list-wait starts selection immediately, `streams` was just
         // fetched milliseconds ago; calling refreshStreams() again wastes the
         // entire 8s wait budget re-querying every addon before probing starts.
-        const refreshed =
+        const refreshedCandidates =
           refreshStreams && !useFreshListDirectly
-            ? await refreshStreams()
-            : streams;
-        const refreshedCandidates = refreshed.filter(isDonor);
+            ? combineDonors(await refreshStreams(), hiddenCandidates)
+            : candidates;
         const selectionTimeoutMs =
           options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs();
         const workTimeoutMs =
@@ -766,7 +782,10 @@ export async function injectStreamMergeStreams(
             await waitForHlsIdle(8_000);
           }
           const retryCandidates = refreshStreams
-            ? (await refreshStreams().catch(() => refreshed)).filter(isDonor)
+            ? combineDonors(
+                await refreshStreams().catch(() => refreshedCandidates),
+                hiddenCandidates
+              )
             : refreshedCandidates;
           pair = await selectFrom(retryCandidates);
         }

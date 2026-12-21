@@ -282,11 +282,13 @@ class StreamFilterer {
 
   /** Instance-wide release-blocklist pass, applied before deduplication. */
   public async filterBlocklisted(
-    streams: ParsedStream[]
+    streams: ParsedStream[],
+    options?: { recordStatistics?: boolean }
   ): Promise<ParsedStream[]> {
-    return applyReleaseBlocklist(streams, (_stream, verdict) =>
-      this.incrementRemovalReason('blocklisted', verdict.verdict ?? 'flagged')
-    );
+    return applyReleaseBlocklist(streams, (_stream, verdict) => {
+      if (options?.recordStatistics === false) return;
+      this.incrementRemovalReason('blocklisted', verdict.verdict ?? 'flagged');
+    });
   }
 
   public getFilterTimings(): FilterTimings {
@@ -389,8 +391,13 @@ class StreamFilterer {
 
   public async filter(
     streams: ParsedStream[],
-    context: StreamContext
+    context: StreamContext,
+    options?: {
+      /** Collect streams rejected by the global content filters that still pass structural checks. */
+      onStructuralDonors?: (donors: ParsedStream[]) => void;
+    }
   ): Promise<ParsedStream[]> {
+    const inputStreams = streams;
     const { type, id, parsedId, isAnime } = context;
 
     const start = Date.now();
@@ -1295,6 +1302,57 @@ class StreamFilterer {
       return true;
     };
 
+    const passesStructuralValidation = (stream: ParsedStream): boolean => {
+      if (!stream.addon?.preset || (!stream.url && !stream.torrent?.infoHash)) {
+        return false;
+      }
+      if (
+        !shouldPassthroughStage(stream, 'year') &&
+        !performYearMatch(stream)
+      ) {
+        return false;
+      }
+      if (
+        !shouldPassthroughStage(stream, 'episode') &&
+        !performSeasonEpisodeMatch(stream)
+      ) {
+        return false;
+      }
+      if (
+        !shouldPassthroughStage(stream, 'episode') &&
+        !performEpisodeTitleMatch(stream)
+      ) {
+        return false;
+      }
+      if (
+        !shouldPassthroughStage(stream, 'title') &&
+        !performTitleMatch(stream)
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    const collectStructuralDonors = (keptStreams: ParsedStream[]): void => {
+      if (!options?.onStructuralDonors) return;
+      const keptIds = new Set(keptStreams.map((stream) => stream.id));
+      const donors = inputStreams.filter(
+        (stream) =>
+          !keptIds.has(stream.id) && passesStructuralValidation(stream)
+      );
+      if (donors.length === 0) return;
+      try {
+        options.onStructuralDonors(donors);
+      } catch (error) {
+        logger.error(
+          {
+            err: error instanceof Error ? error.message : String(error),
+          },
+          'failed to collect structural donors'
+        );
+      }
+    };
+
     const expressionStart = Date.now();
     const includedStreamsByExpression =
       await this.applyIncludedStreamExpressions(streams, context);
@@ -1334,6 +1392,7 @@ class StreamFilterer {
         this.filterTimings.metadataMs += metadataMs;
         this.filterTimings.expressionMs += expressionMs;
         this.filterTimings.calls++;
+        collectStructuralDonors(finalStreams);
         logger.info(
           `Applied basic filters in ${getTimeTakenSincePoint(start)}`
         );
@@ -2580,6 +2639,7 @@ class StreamFilterer {
       phases.seasonEpisodeMatch
     );
 
+    collectStructuralDonors(finalStreams);
     logger.info(
       `Applied basic filters in ${getTimeTakenSincePoint(start)}, removed ${streams.length - finalStreams.length} streams`
     );

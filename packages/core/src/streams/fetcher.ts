@@ -13,6 +13,7 @@ import {
 import StreamFilter from './filterer.js';
 import StreamPrecompute from './precomputer.js';
 import StreamDeduplicator from './deduplicator.js';
+import { shouldCollectIndependentMergePool } from './utils.js';
 import { StreamContext } from './context.js';
 import {
   classifyAddonError,
@@ -137,6 +138,8 @@ class StreamFetcher {
     context: StreamContext
   ): Promise<{
     streams: ParsedStream[];
+    /** Structural donors rejected by the global filters for AIOMux's own pool. */
+    hiddenStreams: ParsedStream[];
     errors: {
       title?: string;
       description?: string;
@@ -151,6 +154,8 @@ class StreamFetcher {
     mediaInfoMs: number;
   }> {
     const { type, id, queryType } = context;
+    const collectIndependentPool =
+      shouldCollectIndependentMergePool(this.userData);
 
     context.startAllFetches();
     startRemuxDbLookup(context, this.userData);
@@ -164,6 +169,7 @@ class StreamFetcher {
       description: string;
     }[] = [];
     let allStreams: ParsedStream[] = [];
+    let allHiddenStreams: ParsedStream[] = [];
     let mediaInfoMs = 0;
     const start = Date.now();
 
@@ -328,6 +334,7 @@ class StreamFetcher {
           errors: [addonErrors],
           timeTaken: 0,
           streams: [],
+          hiddenStreams: [],
         };
       }
     };
@@ -354,9 +361,19 @@ class StreamFetcher {
 
       // Blocklist runs before dedup so a flagged candidate never survives
       // as a failover variant harvested from discarded duplicates.
+      const structuralDonors: ParsedStream[] = [];
       const filteredStreams = await this.deduplicate.deduplicate(
         await this.filter.filterBlocklisted(
-          await this.filter.filter(groupStreams, context)
+          await this.filter.filter(
+            groupStreams,
+            context,
+            collectIndependentPool
+              ? {
+                  onStructuralDonors: (donors) =>
+                    structuralDonors.push(...donors),
+                }
+              : undefined
+          )
         )
       );
 
@@ -370,6 +387,7 @@ class StreamFetcher {
       return {
         totalTime: Date.now() - groupStart,
         streams: filteredStreams,
+        hiddenStreams: structuralDonors,
         statistics: groupStatistics,
         errors: groupErrors,
       };
@@ -537,6 +555,7 @@ class StreamFetcher {
               }
 
               allStreams.push(...result.streams);
+              allHiddenStreams.push(...result.hiddenStreams);
               allErrors.push(...result.errors);
               if (result.statistics) {
                 allStatisticStreams.push(...result.statistics);
@@ -622,6 +641,7 @@ class StreamFetcher {
         const mergeGroupResult = (groupResult: GroupResult | undefined) => {
           if (!groupResult) return;
           allStreams.push(...groupResult.streams);
+          allHiddenStreams.push(...groupResult.hiddenStreams);
           allErrors.push(...groupResult.errors);
           allStatisticStreams.push(...groupResult.statistics);
           totalTimeTaken = Math.max(totalTimeTaken, groupResult.totalTime);
@@ -738,6 +758,7 @@ class StreamFetcher {
           const groupResult = await fetchAndProcessAddons(groupAddons);
 
           allStreams.push(...groupResult.streams);
+          allHiddenStreams.push(...groupResult.hiddenStreams);
           allErrors.push(...groupResult.errors);
           allStatisticStreams.push(...groupResult.statistics);
           totalTimeTaken += groupResult.totalTime;
@@ -749,6 +770,7 @@ class StreamFetcher {
       // If no groups configured, fetch from all addons in parallel
       const result = await fetchAndProcessAddons(addons);
       allStreams.push(...result.streams);
+      allHiddenStreams.push(...result.hiddenStreams);
       allErrors.push(...result.errors);
       allStatisticStreams.push(...result.statistics);
     }
@@ -789,6 +811,7 @@ class StreamFetcher {
     }
     return {
       streams: allStreams,
+      hiddenStreams: allHiddenStreams,
       errors: allErrors,
       statistics: allStatisticStreams,
       dispositions,

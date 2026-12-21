@@ -20,9 +20,26 @@ describe('UserDataSchema streamMerge', () => {
     assert.equal(parsed.streamMerge?.language, undefined);
   });
 
-  it('defaults mode to server', () => {
+  it('defaults mode to server and the independent pool on', () => {
     const parsed = UserDataSchema.parse({ ...BASE, streamMerge: {} });
     assert.equal(parsed.streamMerge?.mode, 'server');
+    assert.equal(parsed.streamMerge?.independentPool, true);
+  });
+
+  it('accepts independentPool false without clearing saved filters', () => {
+    const parsed = UserDataSchema.parse({
+      ...BASE,
+      streamMerge: {
+        independentPool: false,
+        minResolution: '1080p',
+        filters: { qualities: { required: ['BluRay REMUX'] } },
+      },
+    });
+    assert.equal(parsed.streamMerge?.independentPool, false);
+    assert.equal(parsed.streamMerge?.minResolution, '1080p');
+    assert.deepEqual(parsed.streamMerge?.filters?.qualities?.required, [
+      'BluRay REMUX',
+    ]);
   });
 
   it('accepts client mode', () => {
@@ -97,6 +114,7 @@ describe('UserDataSchema streamMerge', () => {
       pinToTop: true,
       trustedAudioAddons: ['trusted-addon'],
       onlyMerged: true,
+      independentPool: true,
       minResolution: '1080p',
       maxResolution: '2160p',
       videoAddons: ['video-addon'],

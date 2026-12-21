@@ -23,7 +23,7 @@ import {
   injectStreamMergeStreams,
   streamMergeListWaitBudgetMs,
 } from '../mux/inject.js';
-import { muxRegistry } from '../mux/index.js';
+import { muxRegistry, streamMergeBestOfBothEnabled } from '../mux/index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from '../mux/hls-session.js';
 import { idsFromVideoId, onPreloadRedirect } from '../media-info/play.js';
 import { PLAYBACK_PATH_PREFIX, withPlayPath } from '../debrid/utils.js';
@@ -326,7 +326,9 @@ export async function processStreams(
     onlySameReleaseFailover: boolean;
   },
   refreshStreams?: () => Promise<ParsedStream[]>,
-  streamMergeWaitBudgetMs?: number
+  streamMergeWaitBudgetMs?: number,
+  /** Structural donors hidden from the visible list (AIOMux independent pool). */
+  hiddenMergeDonors?: ParsedStream[]
 ): Promise<{
   streams: ParsedStream[];
   errors: AIOStreamsError[];
@@ -343,9 +345,11 @@ export async function processStreams(
     limitMs: number;
     selMs: number;
   };
+  hiddenDonors: ParsedStream[];
 }> {
   const { type, id } = context;
   let processedStreams = streams;
+  let hiddenDonors: ParsedStream[] = [];
   let errors: AIOStreamsError[] = [];
 
   let metaFilterMs = 0;
@@ -427,6 +431,54 @@ export async function processStreams(
     process.env.STREAM_MERGE_ENABLED === '1'
   ) {
     const streamMerge = ctx.userData.streamMerge;
+    const bestOfBoth = streamMergeBestOfBothEnabled();
+    const independentPool =
+      bestOfBoth && streamMerge.independentPool !== false;
+    if (
+      independentPool &&
+      hiddenMergeDonors &&
+      hiddenMergeDonors.length > 0
+    ) {
+      try {
+        let hidden = await ctx.filterer.filterBlocklisted(hiddenMergeDonors, {
+          recordStatistics: false,
+        });
+        hidden = await ctx.deduplicator.deduplicate(hidden);
+        if (hidden.length > 0) {
+          await withMediaInfo(hidden);
+          const preWrapIds = new Set(hidden.map((stream) => stream.id));
+          const wrapped = await resolveServiceWrappedStreams(
+            hidden,
+            context,
+            ctx.userData,
+            ctx.addons
+          );
+          hidden = wrapped.streams;
+          if (wrapped.hasNewStreams) {
+            const added = hidden.filter(
+              (stream) => !preWrapIds.has(stream.id)
+            );
+            if (added.length > 0) await withMediaInfo(added);
+            hidden = await ctx.filterer.filterBlocklisted(hidden, {
+              recordStatistics: false,
+            });
+            hidden = await ctx.deduplicator.deduplicate(hidden);
+          }
+          if (hidden.length > 0) {
+            await ctx.precomputer.precomputePreferred(hidden, context);
+          }
+        }
+        hiddenDonors = hidden;
+      } catch (error) {
+        logger.warn(
+          {
+            err: error instanceof Error ? error.message : String(error),
+          },
+          'AIOMux hidden donor preparation failed, using the visible pool only'
+        );
+        hiddenDonors = [];
+      }
+    }
     const preferredLanguages = ctx.userData.preferredLanguages ?? [];
     try {
       // The Sorter decides the donor order; selection must not re-score it.
@@ -446,12 +498,20 @@ export async function processStreams(
           onlyMerged: streamMerge.onlyMerged === true,
           waitBudgetMs: streamMergeWaitBudgetMs,
           preserveVideoOrder: true,
-          minResolution: streamMerge.minResolution,
-          maxResolution: streamMerge.maxResolution,
+          minResolution:
+            bestOfBoth && !independentPool
+              ? undefined
+              : streamMerge.minResolution,
+          maxResolution:
+            bestOfBoth && !independentPool
+              ? undefined
+              : streamMerge.maxResolution,
           videoAddons: streamMerge.videoAddons,
           audioAddons: streamMerge.audioAddons,
           streamTypes: streamMerge.streamTypes,
-          filters: streamMerge.filters,
+          filters:
+            bestOfBoth && !independentPool ? undefined : streamMerge.filters,
+          hiddenDonors: independentPool ? hiddenDonors : undefined,
         }
       );
     } catch (error) {
@@ -605,6 +665,7 @@ export async function processStreams(
 
   return {
     streams: finalStreams,
+    hiddenDonors,
     errors,
     timings: {
       metaFilterMs,
@@ -814,7 +875,8 @@ export async function getStreams(
   id: string,
   type: string,
   preCaching: boolean = false,
-  refreshStreams?: () => Promise<ParsedStream[]>
+  refreshStreams?: () => Promise<ParsedStream[]>,
+  onHiddenMergeDonors?: (donors: ParsedStream[]) => void
 ): Promise<StreamsResponse> {
   logger.debug({ type, id }, 'handling stream request');
   const statistics: { title: string; description: string; forced?: boolean }[] =
@@ -870,6 +932,7 @@ export async function getStreams(
   const fetchStart = Date.now();
   const {
     streams,
+    hiddenStreams,
     errors,
     statistics: addonStatistics,
     dispositions,
@@ -944,12 +1007,14 @@ export async function getStreams(
         }
       : undefined,
     refreshStreams,
-    streamMergeWaitBudgetMs
+    streamMergeWaitBudgetMs,
+    hiddenStreams
   );
   let finalStreams = processResults.streams;
   const pipelineTimings = processResults.timings;
   pipelineTimings.mediaInfoMs += fetcherMediaInfoMs;
   errors.push(...processResults.errors);
+  onHiddenMergeDonors?.(processResults.hiddenDonors);
 
   if (FeatureControl.disabledStreamTypes.size > 0) {
     const removedByType = new Map<string, number>();

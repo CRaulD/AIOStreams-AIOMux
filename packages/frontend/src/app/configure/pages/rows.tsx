@@ -8,6 +8,8 @@ export interface Row {
   icon?: IconType;
   /** Optional right-aligned value preview for drill-in rows. */
   summary?: string;
+  /** Render dimmed and non-interactive. */
+  disabled?: boolean;
   onOpen: () => void;
 }
 
@@ -23,7 +25,13 @@ export function RowList({ title, rows }: { title?: string; rows: Row[] }) {
             <button
               type="button"
               onClick={row.onOpen}
-              className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-[--subtle] focus-visible:bg-[--subtle] focus-visible:outline-none"
+              disabled={row.disabled}
+              aria-disabled={row.disabled || undefined}
+              className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors focus-visible:outline-none ${
+                row.disabled
+                  ? 'cursor-not-allowed opacity-45'
+                  : 'hover:bg-[--subtle] focus-visible:bg-[--subtle]'
+              }`}
             >
               {row.icon && (
                 <row.icon className="h-4 w-4 shrink-0 text-[--muted]" />

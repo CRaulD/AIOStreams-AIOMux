@@ -43,6 +43,7 @@ it('refreshes Stremio streams only on click without recursive refresh', async (t
     await import('@aiostreams/core');
   const { default: streamRouter } = await import('./stream.js');
   const refreshedStreams = [{ id: 'fresh' }] as unknown as ParsedStream[];
+  const refreshedHidden = [{ id: 'fresh-hidden' }] as unknown as ParsedStream[];
   const calls: {
     id: string;
     type: string;
@@ -58,6 +59,12 @@ it('refreshes Stremio streams only on click without recursive refresh', async (t
     }
   );
   t.mock.method(AIOStreams.prototype, 'shouldStopAutoPlay', async () => false);
+  t.mock.method(
+    AIOStreams.prototype,
+    'getHiddenMergeDonors',
+    (_type: string, _id: string) =>
+      calls.length >= 2 ? refreshedHidden : []
+  );
   t.mock.method(
     AIOStreams.prototype,
     'getStreams',
@@ -118,7 +125,10 @@ it('refreshes Stremio streams only on click without recursive refresh', async (t
 
     const clickRefresh = calls[0].refreshStreams;
     const sessionId = muxRegistry.createPending(async () => {
-      assert.strictEqual(await clickRefresh(), refreshedStreams);
+      assert.deepStrictEqual(await clickRefresh(), [
+        ...refreshedStreams,
+        ...refreshedHidden,
+      ]);
       return null;
     });
     assert.equal(calls.length, 1);

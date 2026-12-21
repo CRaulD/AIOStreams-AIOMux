@@ -827,6 +827,8 @@ export const UserDataSchema = z.object({
       trustedAudioAddons: z.array(z.string().min(1)).max(20).optional(),
       /** Only expose streams that can be merged, not every candidate. */
       onlyMerged: z.boolean().default(false),
+      /** Collect donors independently from AIOStreams' global content filters. */
+      independentPool: z.boolean().default(true),
       minResolution: Resolutions.optional(),
       maxResolution: Resolutions.optional(),
       /** Allow-list of video addons (`instanceId`) eligible for merging. */
