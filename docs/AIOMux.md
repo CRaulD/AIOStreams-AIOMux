@@ -3,7 +3,7 @@
 **AIOMux** pairs the best available video stream (such as a 4K UHD BluRay REMUX, DV/HDR10+) with a confirmed audio track in your chosen language (e.g. Portuguese (Brazil)) from another source, delivering a single **HLS VOD** stream with fast startup and full seeking support.
 
 <p align="center">
-  <img src="images/aiomux/card.png" alt="AIOMux card in the player pairing a 4K REMUX video source with a PT-BR audio source" width="380">
+  <img src="images/aiomux/hero.webp" alt="AIOMux — best video + best audio, one stream" width="900">
 </p>
 
 ## How It Works

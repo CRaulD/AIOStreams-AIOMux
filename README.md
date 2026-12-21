@@ -12,6 +12,10 @@
 </p>
 
 <p align="center">
+  <img src="docs/images/aiomux/hero.webp" alt="AIOMux — best video + best audio, one stream" width="900">
+</p>
+
+<p align="center">
   <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.38.1--aiomux--beta.3-blue?style=for-the-badge&logo=github" alt="Version 2.38.1-aiomux-beta.3"></a>
   <a href="https://github.com/CRaulD/AIOStreams-AIOMux/pkgs/container/aiostreams-aiomux"><img src="https://img.shields.io/badge/registry-ghcr.io-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker image on GHCR"></a>
   <a href="https://github.com/Viren070/AIOStreams"><img src="https://img.shields.io/badge/fork%20of-AIOStreams-181717?style=for-the-badge&logo=github" alt="Fork of AIOStreams"></a>
