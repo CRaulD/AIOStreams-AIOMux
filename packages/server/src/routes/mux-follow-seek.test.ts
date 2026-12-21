@@ -35,6 +35,7 @@ let sweepIdleHlsSessions: typeof import('./mux.js').sweepIdleHlsSessions;
 let activeHlsFollowSessionCount: typeof import('./mux.js').activeHlsFollowSessionCount;
 let activeHlsFollowOpeningCount: typeof import('./mux.js').activeHlsFollowOpeningCount;
 let hlsFollowBackgroundReadRate: typeof import('./mux.js').hlsFollowBackgroundReadRate;
+let hlsFirstPlaySyncWaitMs: typeof import('./mux.js').hlsFirstPlaySyncWaitMs;
 let rangedOrigin: Origin;
 let plainOrigin: Origin;
 
@@ -151,6 +152,7 @@ before(async () => {
     activeHlsFollowSessionCount,
     activeHlsFollowOpeningCount,
     hlsFollowBackgroundReadRate,
+    hlsFirstPlaySyncWaitMs,
   } = await import('./mux.js'));
 
   const videoFile = join(root, 'video.mp4');
@@ -824,5 +826,39 @@ it('raises the background readrate only for best-of-both sessions', () => {
     else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
     if (previousRate === undefined) delete process.env.MUX_HLS_BACKGROUND_READRATE;
     else process.env.MUX_HLS_BACKGROUND_READRATE = previousRate;
+  }
+});
+
+it('uses the long first-open sync wait only for best-of-both sessions', () => {
+  const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
+  const previousWait = process.env.MUX_HLS_SYNC_WAIT_MS;
+  try {
+    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    delete process.env.MUX_HLS_SYNC_WAIT_MS;
+    assert.equal(hlsFirstPlaySyncWaitMs(), undefined);
+
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+    assert.equal(hlsFirstPlaySyncWaitMs(), 13_000);
+
+    process.env.MUX_HLS_SYNC_WAIT_MS = '4000';
+    assert.equal(hlsFirstPlaySyncWaitMs(), 4_000);
+
+    process.env.MUX_HLS_SYNC_WAIT_MS = '0';
+    assert.equal(hlsFirstPlaySyncWaitMs(), undefined);
+
+    process.env.MUX_HLS_SYNC_WAIT_MS = '999999';
+    assert.equal(hlsFirstPlaySyncWaitMs(), 14_000);
+
+    process.env.MUX_HLS_SYNC_WAIT_MS = 'abc';
+    assert.equal(hlsFirstPlaySyncWaitMs(), 13_000);
+
+    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    delete process.env.MUX_HLS_SYNC_WAIT_MS;
+    assert.equal(hlsFirstPlaySyncWaitMs(), undefined);
+  } finally {
+    if (previousFlag === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
+    if (previousWait === undefined) delete process.env.MUX_HLS_SYNC_WAIT_MS;
+    else process.env.MUX_HLS_SYNC_WAIT_MS = previousWait;
   }
 });

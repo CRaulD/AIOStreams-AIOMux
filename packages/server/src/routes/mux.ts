@@ -544,6 +544,32 @@ function routeEnvPositiveMs(name: string, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+const HLS_SYNC_WAIT_BEST_OF_BOTH_MS = 13_000;
+const HLS_SYNC_WAIT_MAX_MS = 14_000;
+
+/**
+ * First-open sync budget for best-of-both sessions. Legacy/off keeps the
+ * session default 2s critical wait. MUX_HLS_SYNC_WAIT_MS=0 restores that
+ * fallback; values are capped so index + detection stay under the player's
+ * ~20s startup watchdog.
+ */
+export function hlsFirstPlaySyncWaitMs(): number | undefined {
+  if (!streamMergeBestOfBothEnabled()) return undefined;
+  const raw = process.env.MUX_HLS_SYNC_WAIT_MS?.trim();
+  if (!raw) return HLS_SYNC_WAIT_BEST_OF_BOTH_MS;
+  if (!/^\d+$/.test(raw)) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid MUX_HLS_SYNC_WAIT_MS; using default'
+    );
+    return HLS_SYNC_WAIT_BEST_OF_BOTH_MS;
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) return HLS_SYNC_WAIT_BEST_OF_BOTH_MS;
+  if (value === 0) return undefined;
+  return Math.min(value, HLS_SYNC_WAIT_MAX_MS);
+}
+
 function hlsIdleCloseMs(): number {
   return routeEnvPositiveMs('MUX_HLS_IDLE_CLOSE_MS', HLS_FOLLOW_IDLE_CLOSE_MS);
 }
@@ -693,6 +719,7 @@ async function getOrOpenFollowSeekSession(
       return null;
     }
     const startedAt = Date.now();
+    const firstPlaySyncWaitMs = hlsFirstPlaySyncWaitMs();
     try {
       for (;;) {
         try {
@@ -716,6 +743,9 @@ async function getOrOpenFollowSeekSession(
             backgroundReadRate: hlsFollowBackgroundReadRate(),
             deferBackground,
             warmAudioHead,
+            ...(firstPlaySyncWaitMs !== undefined
+              ? { autoSyncWaitMs: firstPlaySyncWaitMs }
+              : {}),
           });
           // The mux session may have expired or been closed while the index was
           // being built. peek() is read-only: opening must not renew the TTL.

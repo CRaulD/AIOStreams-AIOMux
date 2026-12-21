@@ -475,6 +475,54 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     }
   }
 
+  it('blocks the first open until auto-sync confirms and applies the offset', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-blocking-sync');
+    mkdirSync(cacheRoot, { recursive: true });
+    const startedAt = Date.now();
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/video-long.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      syncCacheKey: 'release-blocking',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: true,
+      deferBackground: true,
+      autoSyncWaitMs: 12_000,
+      autoSyncTimeoutMs: 12_000,
+    });
+    const openedMs = Date.now() - startedAt;
+    try {
+      assert.ok(
+        openedMs < 12_000,
+        `confirmed offset should settle before the wait budget, took ${openedMs}ms`
+      );
+      const index = JSON.parse(
+        readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+      ) as {
+        audioOffsetSec?: number;
+        segments: { offsetSec?: number }[];
+      };
+      assert.ok(
+        typeof index.audioOffsetSec === 'number' &&
+          Math.abs(index.audioOffsetSec - -4.0) <= 0.2,
+        `expected -4.0s offset applied before the session is exposed, got ${index.audioOffsetSec}`
+      );
+      const cached = readSyncCacheRows(cacheRoot).find(
+        ([key]) => key === 'release-blocking'
+      )?.[1];
+      assert.ok(cached);
+      assert.equal(cached.state, 'ok');
+      assert.ok(Math.abs(cached.offsetSec - -4.0) <= 0.2);
+    } finally {
+      await session.close();
+    }
+  });
+
   it('defers auto-sync to background, caches the offset and reuses it aligned on reopen', async (t) => {
     if (!HAVE_FFMPEG) {
       t.skip('ffmpeg/ffprobe not available');
