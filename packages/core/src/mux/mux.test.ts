@@ -3781,6 +3781,96 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     assert.equal(stereo.audioTrack?.channelLabel, '2.0');
   });
 
+  it('does not assume an unlabelled trusted donor whose source names another language', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/en_stream_0.m3u8': {
+        duration: 100,
+        tracks: [{ type: 'audio', index: 0, codec: 'aac', channels: 2 }],
+      },
+      '/pt_stream_0.m3u8': {
+        duration: 120,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'aac',
+            channels: 2,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const english = boStream('/en_stream_0.m3u8', {
+      filename: 'Iracemaflix: link direto, sem debrid (zapptv)',
+      addonName: 'Trusted Audio',
+    });
+    const portuguese = boStream('/pt_stream_0.m3u8', {
+      filename: 'Iracemaflix: link direto, sem debrid (zapptv)',
+      addonName: 'Trusted Audio',
+    });
+
+    const pair = await selectMuxPairAsync([video, english, portuguese], {
+      language: 'Portuguese (Brazil)',
+      trustedAudioAddons: ['Trusted Audio'],
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.audio, portuguese);
+    assert.equal(pair.audioTrackIndex, 0);
+  });
+
+  it('prefers a labelled strict donor over an assumed one with a closer duration', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/audio-a.m3u8': {
+        duration: 100,
+        tracks: [{ type: 'audio', index: 0, codec: 'aac', channels: 2 }],
+      },
+      '/audio-b.m3u8': {
+        duration: 120,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'aac',
+            channels: 2,
+          },
+        ],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const assumed = boStream('/audio-a.m3u8', {
+      filename: 'Iracemaflix: link direto, sem debrid (zapptv)',
+      addonName: 'Trusted Audio',
+    });
+    const labelled = boStream('/audio-b.m3u8', {
+      filename: 'Iracemaflix: link direto, sem debrid (zapptv)',
+      addonName: 'Trusted Audio',
+    });
+
+    const pair = await selectMuxPairAsync([video, assumed, labelled], {
+      language: 'Portuguese (Brazil)',
+      trustedAudioAddons: ['Trusted Audio'],
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.audio, labelled);
+    assert.equal(pair.audioTrackIndex, 0);
+  });
+
   it('keeps the configured language above codec quality and supports any language', async (t) => {
     enableBestOfBoth(t);
     mockOpen(t);

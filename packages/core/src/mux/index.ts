@@ -2099,6 +2099,89 @@ function isUnlabelledLanguage(language: string | null | undefined): boolean {
   return ['', 'und', 'unknown'].includes((language ?? '').trim().toLowerCase());
 }
 
+/**
+ * Explicit language markers some donors put in the URL or filename. A trusted
+ * addon can expose both `pt_stream_0.m3u8` and `en_stream_0.m3u8` under the
+ * same display name; the English sibling has no language tag on its audio
+ * track, so it must not be assumed to be the preferred language.
+ */
+const LANGUAGE_HINT_ALIASES: Record<string, string> = {
+  en: 'English',
+  eng: 'English',
+  english: 'English',
+  ingles: 'English',
+  pt: 'Portuguese',
+  por: 'Portuguese',
+  portuguese: 'Portuguese',
+  portugues: 'Portuguese',
+  ptbr: 'Portuguese (Brazil)',
+  es: 'Spanish',
+  spa: 'Spanish',
+  spanish: 'Spanish',
+  espanol: 'Spanish',
+  fr: 'French',
+  fre: 'French',
+  fra: 'French',
+  french: 'French',
+  frances: 'French',
+  de: 'German',
+  ger: 'German',
+  deu: 'German',
+  german: 'German',
+  aleman: 'German',
+  it: 'Italian',
+  ita: 'Italian',
+  italian: 'Italian',
+  italiano: 'Italian',
+  ja: 'Japanese',
+  jpn: 'Japanese',
+  japanese: 'Japanese',
+  japones: 'Japanese',
+  ko: 'Korean',
+  kor: 'Korean',
+  korean: 'Korean',
+  zh: 'Chinese',
+  chi: 'Chinese',
+  zho: 'Chinese',
+  chinese: 'Chinese',
+  ru: 'Russian',
+  rus: 'Russian',
+  russian: 'Russian',
+  ar: 'Arabic',
+  ara: 'Arabic',
+  arabic: 'Arabic',
+  hi: 'Hindi',
+  hin: 'Hindi',
+  hindi: 'Hindi',
+  pl: 'Polish',
+  pol: 'Polish',
+  polish: 'Polish',
+  tr: 'Turkish',
+  tur: 'Turkish',
+  turkish: 'Turkish',
+};
+
+/** True when the donor itself names a language, none of which is a target. */
+function hasContradictingLanguageHint(
+  stream: ParsedStream | undefined,
+  preferred: string[]
+): boolean {
+  if (!stream) return false;
+  const raw = [stream.url, stream.filename, stream.originalName]
+    .filter((value): value is string => typeof value === 'string')
+    .join(' ')
+    .toLowerCase();
+  const hints = new Set<string>();
+  for (const token of raw.split(/[^a-z]+/)) {
+    const hint = LANGUAGE_HINT_ALIASES[token];
+    if (hint) hints.add(hint);
+  }
+  if (hints.size === 0) return false;
+  return ![...hints].some((hint) =>
+    preferred.some((target) => languageMatches(hint, target))
+  );
+}
+
 function isTrustedAudioAddon(
   stream: ParsedStream,
   trustedAudioAddons: string[]
@@ -2487,7 +2570,8 @@ function selectAudioTrack(
     !target &&
     trusted &&
     audios.length === 1 &&
-    isUnlabelledLanguage(audios[0].language)
+    isUnlabelledLanguage(audios[0].language) &&
+    !(bestOfBoth && hasContradictingLanguageHint(stream, preferred))
   );
   if (assumed) {
     target = audios[0];
@@ -3572,7 +3656,10 @@ async function selectMuxPairWithProbe(
       const cA = durationCloseness(durA, videoDurationSec);
       const cB = durationCloseness(durB, videoDurationSec);
       if (bestOfBoth) {
+        const assumedA = probeQualityOf(a)?.assumed ? 1 : 0;
+        const assumedB = probeQualityOf(b)?.assumed ? 1 : 0;
         return (
+          assumedA - assumedB ||
           cA.tier - cB.tier ||
           compareScores(
             audioTrackScoreVector(a, probeQualityOf(a), options.filters),
