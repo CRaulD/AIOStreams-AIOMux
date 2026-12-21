@@ -1,314 +1,210 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/selfhst/icons/png/aiostreams-light.png">
-    <img alt="AIOStreams" src="https://cdn.jsdelivr.net/gh/selfhst/icons/png/aiostreams.png" width="160" height="160">
+    <img alt="AIOStreams-AIOMux" src="https://cdn.jsdelivr.net/gh/selfhst/icons/png/aiostreams.png" width="160" height="160">
   </picture>
 </p>
 
-<h1 align="center">AIOStreams</h1>
+<h1 align="center">AIOStreams-AIOMux</h1>
 
 <p align="center">
-  <strong>One addon for all your sources, and the apps to watch them in.</strong>
+  <strong>An AIOStreams fork that pairs the best video with audio in your language, muxed on the fly.</strong>
 </p>
 
 <p align="center">
-  AIOStreams brings your Stremio addons, debrid services and Usenet together into one list, filtered, sorted
-  and formatted your way, and plays it in Stremio or in its own apps for every screen.
+  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.38.1--aiomux--beta.3-blue?style=for-the-badge&logo=github" alt="Version 2.38.1-aiomux-beta.3"></a>
+  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/pkgs/container/aiostreams-aiomux"><img src="https://img.shields.io/badge/registry-ghcr.io-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker image on GHCR"></a>
+  <a href="https://github.com/Viren070/AIOStreams"><img src="https://img.shields.io/badge/fork%20of-AIOStreams-181717?style=for-the-badge&logo=github" alt="Fork of AIOStreams"></a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/Viren070/AIOStreams/releases/latest"><img src="https://img.shields.io/github/v/release/viren070/aiostreams?style=for-the-badge&logo=github" alt="Latest release"></a>
-  <a href="https://hub.docker.com/r/viren070/aiostreams"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fregistry-stats.viren070.me%2Fapi%2Fdh%3Aviren070%2Faiostreams%2Cghcr%3Aviren070%2Faiostreams%2Faiostreams&query=%24.total_downloads_formatted&logo=docker&label=pulls&style=for-the-badge" alt="Docker pulls"></a>
-  <a href="https://github.com/Viren070/AIOStreams/stargazers"><img src="https://img.shields.io/github/stars/Viren070/AIOStreams?style=for-the-badge&logo=github" alt="GitHub stars"></a>
-  <a href="https://discord.viren070.me"><img src="https://img.shields.io/discord/1225024298490662974?style=for-the-badge&logo=discord&color=7289DA" alt="Discord"></a>
-  <a href="https://github.com/sponsors/Viren070"><img src="https://img.shields.io/github/sponsors/viren070?style=for-the-badge&logo=githubsponsors" alt="GitHub Sponsors"></a>
-</p>
-
-<p align="center">
-  <a href="https://aiostreams.org"><strong>Docs</strong></a> ·
-  <a href="https://aiostreams.org/getting-started/public-instances">Public instances</a> ·
-  <a href="https://aiostreams.org/download">Download the app</a> ·
-  <a href="https://aiostreams.org/changelog">Changelog</a> ·
-  <a href="https://discord.viren070.me">Discord</a>
-</p>
-
-<p align="center">
-  <img src="packages/docs/public/apps/hero.webp" alt="The AIOStreams app on a TV, a computer and a phone" width="900">
-</p>
+> **AIOStreams-AIOMux** is a fork of [AIOStreams](https://github.com/Viren070/AIOStreams) by
+> [Viren070](https://github.com/Viren070) and contributors, maintained by
+> [CRaulD](https://github.com/CRaulD) under the same AGPL-3.0 license.
+> All core AIOStreams features remain; this fork adds the **AIOMux** HLS mux engine.
+> Upstream public instances and hosted apps do not include AIOMux — self-host this fork's
+> Docker image to use it.
 
 ---
 
-## What it does
+## 🎬 AIOMux (fork feature)
 
-Instead of juggling a dozen addons, each with its own settings and its own way of listing results, you
-configure AIOStreams once. It asks every source you've added, removes the duplicates, filters, sorts and
-names what comes back by your rules, and hands you one clean list, wherever you watch.
+AIOMux takes the best video you have access to (for example a 4K UHD BluRay REMUX with
+DV/HDR10+) and pairs it with a confirmed audio track in your chosen language (for example
+Portuguese (Brazil)) from another source, delivering one playable **HLS VOD** stream with fast
+startup and full seeking support.
 
-### AIOMux (Fork Feature)
+<p align="center">
+  <img src="docs/images/aiomux/card.png" alt="AIOMux card in the player pairing a 4K REMUX video source with a PT-BR audio source" width="380">
+</p>
 
-This fork includes **AIOMux** — an HLS follow-seek muxing engine that pairs the best video source (e.g. 4K REMUX DV/HDR10+) with a confirmed target-language audio track from another addon, complete with automatic A/V sync caching, mid-playback failover, and per-pool filters.
+- **Best-of-both selection with strict language filters.** Picks the best video by your
+  filters (preferred quality, resolution, bitrate, codec, channels) and pairs it with a
+  confirmed audio track in the selected language. Language is a hard filter: no audio in that
+  language means no pair and no card. Within the language, `preferred` filters act as
+  priority and the best available match is used as fallback. Only confirmed pairs become cards.
+- **Formatter-aware card.** The AIOMux card goes through your configured Formatter; the real
+  video/audio origins are included without duplication (also exposed to custom templates as
+  `merge.*` fields) and the audio details reflect the chosen track without changing sorting.
+- **On-the-fly HLS follow-seek mux.** Reads only the MKV/MP4 header and cue index via HTTP
+  `Range` requests and generates `.ts` segments on demand with stream copy (`-c copy`, no
+  re-encode) inside a bounded sliding disk cache. Signed origin URLs and headers never reach
+  the player.
+- **Persistent A/V auto-sync.** For releases with different cuts or durations, AIOMux detects
+  the sync offset and stores it per pair/release in `sync-offsets.json`. A new pair without a
+  cached offset waits for detection on first open so playback starts aligned; later opens use
+  the cache and are fast. If detection cannot confirm an offset, the session falls back to
+  offset 0.
+- **Resilience & series friendly.** Promotes backup video/audio donors on failure, supports
+  *Pre-cache Next Episode* (`?warm=1`), and pauses background remux work while segments are
+  being delivered.
 
-See [docs/AIOMux.md](docs/AIOMux.md) for screenshots, features, and environment flags.
+See [docs/AIOMux.md](docs/AIOMux.md) for screenshots, behavior details and tuning variables.
 
-```mermaid
-flowchart LR
-  subgraph Sources
-    A["Stremio addons<br/>80+ in the marketplace, or any by URL"]
-    B["Built-in addons<br/>torrent and Usenet indexers, SeaDex…"]
-    C["Debrid and Usenet services<br/>Real-Debrid, TorBox, Easynews…"]
-  end
-  P{{"AIOStreams<br/>dedupe · filter · sort · format"}}
-  subgraph Watch["Where you watch"]
-    E["Stremio<br/>as an addon"]
-    F["The AIOStreams app<br/>browser, desktop, Android, TVs"]
-    G["Jellyfin apps<br/>Infuse, Swiftfin, Findroid, Kodi…"]
-  end
-  A & B & C --> P --> E & F & G
+---
+
+## 🐳 Docker Quick Start
+
+The published image already contains everything AIOMux needs (`ffmpeg` and `ffprobe`
+included) and is built for `linux/amd64` and `linux/arm64`.
+
+**Requirements**
+
+- Docker Engine 24+ (or Docker Desktop) with Docker Compose v2.
+- A few GB of free disk space for `./data` (the HLS follow-seek cache lives there).
+- A `BASE_URL` reachable by your player: `http://localhost:3000` works for local testing;
+  for Stremio on other devices use a public **HTTPS** URL (for example behind a reverse proxy).
+
+### 1. Download the compose file and environment sample
+
+```bash
+mkdir aiomux && cd aiomux
+curl -fsSL -O https://raw.githubusercontent.com/CRaulD/AIOStreams-AIOMux/aiomux/compose.yaml
+curl -fsSL -o .env https://raw.githubusercontent.com/CRaulD/AIOStreams-AIOMux/aiomux/.env.sample
 ```
 
-Everything here works on a [public instance](https://aiostreams.org/getting-started/public-instances).
-Host your own and you also get [a Usenet engine and more](#-on-your-own-instance).
+### 2. Set your URL and secret key
 
----
+Edit `.env` and set:
 
-## 🎛️ Your rules
+- `BASE_URL` — e.g. `http://localhost:3000` or `https://aiomux.example.com`
+- `SECRET_KEY` — a 64-character hex string; generate one with:
 
-Because every source goes through AIOStreams, you set your rules once and they apply to every addon.
+```bash
+openssl rand -hex 32
+```
 
-- **Filters** by resolution, quality, encode, HDR and Dolby Vision, audio, language, size, bitrate, seeders,
-  age, cache status, keywords and regular expressions, with matching that checks titles, years and episodes so
-  you only see the right file.
-- **Sorting** by any stack of criteria, separately for movies, series and anime and for cached and uncached
-  results, with ranked preferences and [scores](https://aiostreams.org/guides/scored-sorting).
-- **Deduplication** by file name, info hash, or a fingerprint of the file's details.
-- **[Stream expressions](https://aiostreams.org/reference/stream-expressions)** for rules that depend
-  on the whole list, such as dropping 720p only when there's enough 1080p.
-- **A [formatter](https://aiostreams.org/reference/custom-formatter)** that names each stream the way
-  you want, with a live preview and ready-made formats to start from.
-- **Catalogs** renamed, reordered, merged, shuffled or hidden, with better posters from services like RPDB.
-- **[Groups](https://aiostreams.org/guides/groups)** that ask backup addons only when the main ones
-  come up short, and **[variants](https://aiostreams.org/reference/config-expressions)** that serve
-  several differently tuned addons from one configuration.
-- **[Templates](https://aiostreams.org/reference/templates)** to start from a complete setup someone
-  shared, and **[profiles](https://aiostreams.org/guides/config-profiles)** to reopen yours by signing in.
+(Windows PowerShell: `-join ((0..31) | ForEach-Object { '{0:x2}' -f (Get-Random -Minimum 0 -Maximum 255) })`)
 
-<p align="center">
-  <img src="packages/docs/public/showcase/formatter-preview.webp" alt="The formatter's live preview, naming a stream from its release's filename" width="850">
-</p>
+The AIOMux flags (`STREAM_MERGE_ENABLED`, `STREAM_MERGE_BEST_OF_BOTH`, `MUX_ENABLED`,
+`MUX_HLS_ENABLED`, `MUX_HLS_PREFETCH`) are already enabled in the sample.
+Never commit or share your `.env`.
 
----
+### 3. Start the container
 
-## 🔌 Sources
+```bash
+docker compose up -d
+docker compose ps
+curl http://localhost:3000/api/v1/status
+```
 
-- **Addon marketplace**: 80+ community addons (Torrentio, Comet, MediaFusion and many more) to enable in a
-  click, or add any Stremio addon by URL. Streams, catalogs, metadata and subtitles are all supported.
-- **Built-in addons** that run inside AIOStreams: torrent and Usenet indexers, Prowlarr, Jackett, NZBHydra2,
-  Newznab and Torznab, SeaDex for anime, Xtream for your IPTV provider's channels, Google Drive, and your
-  debrid or Usenet library.
-- **Services** entered once and applied to every addon that can use them: Real-Debrid, AllDebrid, TorBox,
-  Premiumize, Debrid-Link, put.io, Offcloud, PikPak, EasyDebrid and more for debrid; Easynews, NzbDAV, AltMount,
-  Stremio NNTP and StremThru Newz for Usenet.
+The first run pulls the image. The container includes a healthcheck and exposes port
+`3000`; `./data` is mounted at `/app/data` and keeps config, cache and sync offsets.
+
+### 4. Configure and install
+
+1. Open `${BASE_URL}/stremio/configure` (for local tests:
+   `http://localhost:3000/stremio/configure`).
+2. Add your debrid/service credentials and addons as usual.
+3. Open the **AIOMux** tab, enable it, and select the audio language, video addons, audio
+   addons and pool filters.
+4. Save, then install the addon in Stremio (or another Stremio-compatible app) from the
+   Save & Install step.
+
+The first play of a new video/audio pair may wait a few seconds for A/V sync detection (the
+default wait budget is 13s, capped at 14s); later plays of that pair are fast.
+
+### 5. Update
+
+New images are published automatically by GitHub Actions on every push to the `aiomux`
+branch (tag `aiomux`) and on release tags (version tags). To update:
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+### Image tags
+
+| Tag | Meaning |
+| --- | --- |
+| `ghcr.io/crauld/aiostreams-aiomux:aiomux` | Latest build from the `aiomux` branch (used by the sample `compose.yaml`). |
+| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.3` | Pinned release version. |
+| `ghcr.io/crauld/aiostreams-aiomux:latest` | Latest stable release (published when a stable tag is created). |
+
+Pin a version tag in `compose.yaml` if you prefer only updating on releases.
 
 <details>
-<summary><strong>The built-in addons</strong></summary>
+<summary><strong>Build from source instead</strong></summary>
 
-| Addon | What it finds |
-| --- | --- |
-| **Knaben** | A meta-search across The Pirate Bay, 1337x, Nyaa and more |
-| **The Pirate Bay** | The Pirate Bay, by title and IMDb ID |
-| **TheRARBG** | TheRARBG, by title and IMDb ID |
-| **Torrent Galaxy** | Torrent Galaxy |
-| **EZTV** | TV shows on EZTV |
-| **Zilean** | A Zilean DMM hashlist instance |
-| **Bitmagnet** | Your self-hosted Bitmagnet DHT crawler |
-| **SeaDex** | The community's best releases for anime |
-| **AnimeTosho** | Most Nyaa and TokyoTosho anime releases |
-| **NekoBT** | Anime releases on nekoBT |
-| **Tsukihime** | Anime releases, matched by MAL and AniDB ID |
-| **Prowlarr**, **Jackett** | Your indexer manager |
-| **NZBHydra2** | Your Usenet indexers, through NZBHydra2 |
-| **Newznab**, **Torznab** | Any Newznab (Usenet) or Torznab (torrent) indexer |
-| **Easynews Search** | Easynews' Usenet index |
-| **Xtream** | Your IPTV provider's channels, programme guide and catch-up, from your Xtream login |
-| **Stremio GDrive** | Your Google Drive |
-| **Library** | What's already in your debrid or Usenet library |
+```bash
+git clone --branch aiomux https://github.com/CRaulD/AIOStreams-AIOMux.git
+cd AIOStreams-AIOMux
+cp .env.sample .env
+# Set BASE_URL and SECRET_KEY in .env, then build the image locally:
+docker build -t ghcr.io/crauld/aiostreams-aiomux:aiomux .
+docker compose up -d
+```
 
-Built-in addons that search torrents need a debrid service. Every built-in addon that searches supports
-anime and Kitsu and MAL catalogs.
-
+The first build compiles the app inside Docker and takes several minutes.
 </details>
 
 ---
 
-## 📺 Watch anywhere
+## ⚙️ AIOMux environment variables
 
-### In Stremio
+The full list and tuning options are in [docs/AIOMux.md](docs/AIOMux.md#environment-variables).
+The essentials enabled by the sample `.env`:
 
-Install AIOStreams as one addon in place of the rest, in Stremio or any app that supports Stremio addons.
-Link your Stremio account and changes you save reinstall themselves.
-
-### In the AIOStreams app
-
-Your catalogs become a streaming app of AIOStreams' own, and your streams become versions of each title,
-sorted and named by your rules. There's nothing extra to host: every configuration is also a media server, so
-the app signs in to it, and so does any Jellyfin app. **[Download it](https://aiostreams.org/download)**
-for your computer, phone or TV.
-
-<p align="center">
-  <img src="packages/docs/public/showcase/home.webp" alt="The app's home page on a computer, with a film featured at the top above rows of posters" width="850">
-</p>
-
-| Where | App | Plays with |
+| Variable | Default | Description |
 | --- | --- | --- |
-| Any browser | Nothing to install: your instance's `/web` or [web.aiostreams.org](https://web.aiostreams.org), which a phone can add to its home screen | A WebGPU engine: HEVC, Dolby Vision, TrueHD and DTS, audio tracks, styled subtitles |
-| Windows, macOS, Linux | [Desktop app](https://aiostreams.org/apps/desktop) | mpv: nearly any format, HDR, surround passthrough, styled subtitles |
-| Android phones and tablets | [Android app](https://aiostreams.org/apps/android) | ExoPlayer or mpv: HDR and Dolby Vision, passthrough, styled subtitles |
-| Android TV, Google TV, Fire TV | [Android app](https://aiostreams.org/apps/android#on-a-tv), with a layout made for the remote | ExoPlayer or mpv |
-| LG and Samsung TVs (beta) | [TV apps](https://aiostreams.org/apps/smart-tv), installed from a file | The TV's own player |
-| iPhone, iPad, Apple TV, Kodi… | A browser, or any [Jellyfin app](https://aiostreams.org/apps/jellyfin) such as Infuse or Swiftfin | The app's own player |
-
-The apps play streams with a link, such as debrid and Usenet ones; P2P torrents stay in Stremio.
-
-**It works as it comes.** The player needs no setting up:
-
-- Styled subtitles, such as most anime releases, drawn by libass in every app, signs and all, in a browser and on
-  TVs too.
-- Dolby Vision and HDR, with profile 7 converted where a device only plays profile 8.
-- Surround sound passed through to your receiver format by format, or turned into Dolby Digital for an
-  optical or ARC link, and the TV switched to each video's frame rate.
-- Subtitles from your addons synced to the video by themselves, or by ear, or by picking the spoken line.
-- Seek previews, skipped intros and credits, and the next episode on its own.
-- **Anime upscaling** in the desktop and Android apps and the browser's WebGPU engine, which sharpens older and
-  lower-resolution anime as it plays.
-
-**It runs on your addons.** Catalogs, details, ratings, streams, subtitles and Live TV all come from addons.
-Tracker addons that support [Watch State](https://aiostreams.org/reference/addon-protocol/watch-state)
-bring in your history, watchlist and ratings, and get your progress, ratings and drops back as you watch.
-
-- **Browse** a home page with a featured title, rows for Continue Watching, Next Up and each catalog,
-  Discover, search, collections, favourites, a calendar of airing episodes, trailers, and a page for every
-  title and person.
-- **[Live TV](https://aiostreams.org/apps/live-tv)** from IPTV addons or your Xtream login, with
-  channel groups and numbers, a programme guide with the channel playing above it, catch-up and reminders.
-- **Versions** are your streams. Search them, save quick filters, label them with badges, switch mid-play, or
-  open one in VLC, Infuse or another player.
-- **Households** get a user each, with their own Continue Watching and an optional PIN; TVs sign in with a
-  Quick Connect code.
-- **Watch together** in sync with friends, on your server or across servers, with chat and reactions.
-- **Play on another device** turns the app into a remote for a TV or computer running it.
-- **Playlists**, a **mini player** that keeps playing while you browse, and **downloads** for offline viewing
-  on desktop and Android.
-- **Make it yours**: navigation along the top, down the side or in a corner on solid, frosted or liquid glass,
-  themes and your own colours, and [custom CSS](https://aiostreams.org/reference/web-app-css)
-  with hooks on every part of the app. The apps are in your language too, translated on
-  [Weblate](https://hosted.weblate.org/engage/aiostreams/).
-
-<p align="center">
-  <img src="packages/docs/public/apps/live-tv/guide.webp" alt="Live TV's programme guide, with a channel playing in a preview above the grid" width="49%">
-  <img src="packages/docs/public/showcase/title.webp" alt="Severance's page in the app, with Resume, Trailer and the watched, favourite, drop and rate actions" width="49%">
-</p>
-
-### Elsewhere
-
-From the same page you can also add AIOStreams to [Seanime](https://aiostreams.org/guides/seanime),
-Chillio and Aniyomi, or query it through the [search API](https://aiostreams.org/apis/search).
+| `STREAM_MERGE_ENABLED` | off | Enables Stream Merge / AIOMux in the server. |
+| `STREAM_MERGE_BEST_OF_BOTH` | off | Best-of-both selection, Formatter-aware card with real origins, strict language pairing and first-open sync wait. Off keeps legacy behavior. |
+| `MUX_ENABLED` | off | Enables the mux subsystem and session routes. |
+| `MUX_HLS_ENABLED` | off | Enables HLS playback mode. |
+| `MUX_HLS_PREFETCH` | off | Pre-warms confirmed HLS sessions and next-episode indexes. |
+| `MUX_HLS_SYNC_WAIT_MS` | `13000` | First-open sync wait budget in ms (max `14000`); `0` restores the legacy 2s wait. |
 
 ---
 
-## 🏠 On your own instance
+## 🧩 What else comes from AIOStreams
 
-[Hosting AIOStreams yourself](https://aiostreams.org/getting-started/deployment) (or on a private
-ElfHosted instance) adds what a public instance can't offer.
+This fork keeps the upstream AIOStreams feature set: one addon for your Stremio addons,
+debrid services and Usenet providers, with filters, sorting, deduplication, stream
+expressions, a custom Formatter, catalogs, groups, templates and profiles. It also includes the
+configuration UI, built-in addons, dashboard and companion apps.
 
-- **A built-in Usenet engine.** Give it your NNTP provider and it streams releases straight from Usenet,
-  archives included, with no NzbDAV, AltMount or SABnzbd in between. In the public
-  [Usenet streaming benchmark](https://github.com/Viren070/nzb-streaming-benchmarks), which runs nine
-  applications over the same releases, it is first to the first byte and first to finish a seek.
-  [Usenet guide](https://aiostreams.org/guides/usenet).
-- **[Sonarr and Radarr](https://aiostreams.org/guides/sonarr-radarr)** can use the engine as their
-  SABnzbd download client: they grab as usual, and Plex, Jellyfin or Emby stream the release from Usenet on
-  demand, a library that takes no disk space. AIOStreams can also be their Newznab and Torznab indexer.
-- **A [release blocklist](https://aiostreams.org/guides/release-blocklist)** that remembers dead and
-  fake releases, drops them before they're tried, and can be shared between instances.
-- **A dashboard** for the instance: live streams and bandwidth, analytics, logs, users, the Usenet library and
-  providers, cache, tasks, crash reports from the apps, and every runtime setting.
-- **Accounts** from `AIOSTREAMS_AUTH` or any OpenID Connect provider through [SSO](https://aiostreams.org/guides/sso),
-  with per-user permissions, on SQLite or PostgreSQL, with Redis for several replicas.
-- **Proxies**: the built-in proxy, MediaFlow Proxy or StremThru, for services that limit how many IPs can stream.
-
-<p align="center">
-  <img src="packages/docs/public/showcase/dashboard.webp" alt="The dashboard, with two streams through the built-in proxy" width="850">
-</p>
-
----
-
-## 🚀 Getting started
-
-1. **Pick an instance**
-   - A [public instance](https://aiostreams.org/getting-started/public-instances): free, nothing to set up.
-   - [Your own](https://aiostreams.org/getting-started/deployment):
-
-     ```bash
-     curl -O https://raw.githubusercontent.com/Viren070/AIOStreams/main/compose.yaml
-     curl -o .env https://raw.githubusercontent.com/Viren070/AIOStreams/main/.env.sample
-     # set SECRET_KEY in .env (a 64-character hex string), then:
-     docker compose up -d
-     ```
-
-   - Managed hosting from **[ElfHosted](https://store.elfhosted.com/product/aiostreams/?utm_source=github&utm_medium=readme&utm_campaign=aiostreams-readme)**, a project sponsor.
-2. **Configure it** at `/stremio/configure`: add your services, pick addons and set your rules, or import a
-   [template](https://aiostreams.org/configuration/setup) to start from a complete setup.
-3. **Save** with a password.
-4. **Install or open it** from **Save & Install**: in Stremio, in the AIOStreams app, in a Jellyfin app, or in
-   any of the other apps listed there.
-
-The [documentation](https://aiostreams.org) covers every option, environment variable and guide.
-
----
-
-## ❤️ Support the project
-
-AIOStreams is built and maintained for free. If it's useful to you:
-
-- ⭐ Star the repository, and the addon in the [Stremio Community Catalog](https://stremio-addons.net/addons/aiostreams).
-- 🌍 [Translate the apps](https://hosted.weblate.org/engage/aiostreams/) into your language.
-- 🤝 Report bugs, suggest features or open a pull request.
-- ☕ Donate on [Ko-fi](https://ko-fi.com/viren070) or [GitHub Sponsors](https://github.com/sponsors/Viren070).
-
-<h2 align="center">⭐ Star history</h2>
-
-<p align="center">
-  <a href="https://star-history.com/#Viren070/AIOStreams&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Viren070/AIOStreams&type=Date&theme=dark">
-      <img src="https://api.star-history.com/svg?repos=Viren070/AIOStreams&type=Date" alt="Star history" width="750">
-    </picture>
-  </a>
-</p>
+- [AIOStreams documentation](https://aiostreams.org)
+- [AIOStreams upstream repository](https://github.com/Viren070/AIOStreams)
+- [AIOMux changes in this fork](docs/AIOMux.md)
 
 ---
 
 ## ⚠️ Disclaimer
 
-AIOStreams does not host, store or distribute any content. It connects to the sources you configure (addons,
-debrid services and Usenet providers) and plays what they return. The developer does not endorse or promote
-access to copyrighted content. You are responsible for complying with the laws that apply to you and with the
-terms of every service you use with AIOStreams.
+AIOStreams-AIOMux does not host, store or distribute any content. It connects to the sources
+you configure (addons, debrid services and Usenet providers) and plays what they return.
+Nothing here endorses or promotes access to copyrighted content. You are responsible for
+complying with the laws that apply to you and with the terms of every service you use.
 
 ## 🙏 Credits
 
-AIOStreams builds on the work of many others, especially the developers of the addons it integrates.
-
-- [mpv](https://mpv.io), [FFmpeg](https://ffmpeg.org), [libass](https://github.com/libass/libass) and
-  [Media3 ExoPlayer](https://github.com/androidx/media), which the apps play video with, and
-  [WebGPU-Player](https://github.com/alchemyyy/WebGPU-Player) and [JASSUB](https://github.com/ThaUnknown/jassub),
-  which play video and draw subtitles in a browser.
-- [Jellyfin](https://jellyfin.org), whose API the media server speaks.
-- [mhdzumair/mediaflow-proxy](https://github.com/mhdzumair/mediaflow-proxy) and [MunifTanjim/stremthru](https://github.com/MunifTanjim/stremthru).
-- UI components and issue templates adapted with permission from [5rahim/seanime](https://github.com/5rahim/seanime).
-- [NzbDAV](https://github.com/nzbdav-dev/nzbdav) and [AltMount](https://github.com/javi11/altmount) support, inspired by
-  [Sanket9225/UsenetStreamer](https://github.com/Sanket9225/UsenetStreamer/).
-- [sleeyax/stremio-easynews-addon](https://github.com/sleeyax/stremio-easynews-addon), the project's initial structure.
-- The formatter, inspired by and adapted from [diced/zipline](https://github.com/diced/zipline).
-- The Stream Expression Language, powered by [silentmatt/expr-eval](https://github.com/silentmatt/expr-eval), via the patched
-  [jorenbroekema/expr-eval](https://github.com/jorenbroekema/expr-eval) fork.
+- **AIOStreams** by [Viren070](https://github.com/Viren070) and contributors — the upstream
+  project this fork is based on, licensed under AGPL-3.0.
+- **AIOMux fork** maintained by [CRaulD](https://github.com/CRaulD).
+- Upstream AIOStreams builds on [mpv](https://mpv.io), [FFmpeg](https://ffmpeg.org),
+  [libass](https://github.com/libass/libass), [Media3 ExoPlayer](https://github.com/androidx/media),
+  [WebGPU-Player](https://github.com/alchemyyy/WebGPU-Player), [JASSUB](https://github.com/ThaUnknown/jassub),
+  Jellyfin, [MediaFlow Proxy](https://github.com/mhdzumair/mediaflow-proxy),
+  [StremThru](https://github.com/MunifTanjim/stremthru), [NzbDAV](https://github.com/nzbdav-dev/nzbdav),
+  [AltMount](https://github.com/javi11/altmount), and the addon/formatter projects credited in the
+  [upstream README](https://github.com/Viren070/AIOStreams#credits).

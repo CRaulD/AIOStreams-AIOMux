@@ -8,11 +8,22 @@
 
 ## How It Works
 
-1. **Smart selection (no ghost cards):** AIOMux respects your configured video and audio filter pools, prewarms audio donors in parallel, and only injects the card once a playable video + audio pair is confirmed within the list wait budget.
-2. **HLS follow-seek engine:** reads only the MKV/MP4 header and cue index via HTTP `Range` requests and generates independent `.ts` segments on demand — a 60–90+ GB remux opens fast and plays within a **5 GB** sliding disk cache window (guarded by a `statfs` free-disk-space check).
-3. **Persistent A/V auto-sync:** when video and audio come from slightly different cuts/editions, AIOMux automatically detects the sync offset and persists it per release in `sync-offsets.json` so subsequent opens skip re-probing.
-4. **Resilience & failover:** automatically promotes backup video and audio donors if an origin fails during session open or mid-playback.
-5. **Series & resource friendly:** works with *Pre-cache Next Episode* (prewarming the next episode via `?warm=1`) and pauses background work while active HLS segments are being delivered.
+1. **Best-of-both selection with strict language filters:** AIOMux picks the best video by your filters (preferred quality, resolution, bitrate, codec, channels) and pairs it with a confirmed audio track in the selected language from another source. The language is a hard filter — no audio in that language means no pair/card and no language fallback. Inside the chosen language, `preferred` filters act as priority and the best available match is used as fallback. Only confirmed pairs are injected as cards.
+2. **Formatter-aware card:** the AIOMux card goes through your configured Formatter, and the real video/audio origins are attached without duplication (or available to custom templates through the `merge.*` fields). The card shows the chosen audio track details without changing sorting.
+3. **HLS follow-seek engine:** reads only the MKV/MP4 header and cue index via HTTP `Range` requests and generates independent `.ts` segments on demand with stream copy (`-c copy`, no re-encode) inside a bounded sliding disk cache. Origin URLs and headers are never exposed to the player.
+4. **Persistent A/V auto-sync:** when video and audio come from different cuts/editions (for example, a release with an intro or a different duration), AIOMux detects the sync offset and persists it per pair/release in `sync-offsets.json`. On a new pair without a cached offset, the first open waits for detection (default budget **13s**, capped at **14s**, so index + detection stay under the player's ~20s startup limit) and creates the session already aligned. That first open is slower; subsequent opens reuse the cached offset and are fast. If detection cannot confirm an offset, the session falls back to offset 0. Pairs with a cached offset or the legacy flag-off path are unchanged.
+5. **Resilience & failover:** automatically promotes backup video and audio donors if an origin fails during session open or mid-playback.
+6. **Series & resource friendly:** works with *Pre-cache Next Episode* (warming the index via `?warm=1`) and pauses background work while active HLS segments are being delivered.
+
+## Docker
+
+The fork publishes a Docker image with `ffmpeg` and `ffprobe` already included:
+
+```bash
+docker pull ghcr.io/crauld/aiostreams-aiomux:aiomux
+```
+
+Images are built for `linux/amd64` and `linux/arm64`. See the [README Docker Quick Start](../README.md#-docker-quick-start) for the full copy-paste setup and the [latest release](https://github.com/CRaulD/AIOStreams-AIOMux/releases) for pinned version tags.
 
 ## UI Configuration
 
@@ -38,16 +49,29 @@ Language, video addons, and audio addons (including trusted addons for untagged 
 
 ## Requirements
 
-- `ffmpeg` and `ffprobe` available in `PATH` on the host/container running AIOStreams (used for probing and muxing).
-- ARM64 (`aarch64`) is supported (e.g. Oracle `VM.Standard.A1.Flex`); the project Docker build compiles required native tooling for the target platform.
+- **Docker (recommended):** the published image already includes `ffmpeg` and `ffprobe` — nothing to install on the host.
+- **Bare-metal / custom container:** `ffmpeg` and `ffprobe` must be available in `PATH` (used for probing and muxing).
+- **ARM64 (`aarch64`)** is supported; images are built natively for `linux/arm64`.
+- **Disk space:** the HLS follow-seek cache lives under `./data` (Docker volume `/app/data`); keep a few GB free for the sliding segment cache.
 
 ## Environment Variables
 
+Enable the fork flags in your `.env` (the sample `.env` already enables them):
+
 ```bash
 STREAM_MERGE_ENABLED=1
+STREAM_MERGE_BEST_OF_BOTH=1
 MUX_ENABLED=1
 MUX_HLS_ENABLED=1
 MUX_HLS_PREFETCH=1
-# Optional: minimum free disk space before forcing cache eviction (default: 1 GiB)
-# MUX_HLS_MIN_FREE_BYTES=1073741824
 ```
+
+With `STREAM_MERGE_BEST_OF_BOTH` unset/`0`, the legacy selection, card and wait behavior is preserved.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `STREAM_MERGE_BEST_OF_BOTH` | off | Enables best-of-both selection, Formatter-aware card with real origins, and the first-open sync wait. |
+| `MUX_HLS_SYNC_WAIT_MS` | `13000` | First-open auto-sync wait budget in milliseconds (capped at `14000`). Set `0` to restore the legacy 2s wait. |
+| `MUX_HLS_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Minimum free disk space before forcing HLS cache eviction. |
+| `MUX_HLS_BACKGROUND_READRATE` | `1.5` (best-of-both) | Background remux pace multiplier (1–4) to keep foreground segment delivery fast. |
+| `MUX_HLS_IDLE_CLOSE_MS` | `20000` | Idle milliseconds before an unused HLS session is closed. |
