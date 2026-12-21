@@ -11,3 +11,9 @@ metadata.json
 data/
 testing/
 build/
+
+# Internal planning notes (never publish)
+.planning/
+/findings.md
+/progress.md
+/task_plan.md
