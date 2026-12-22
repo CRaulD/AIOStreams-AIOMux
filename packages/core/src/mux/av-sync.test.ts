@@ -13,7 +13,11 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createHlsSession } from './hls-session.js';
+import {
+  createHlsSession,
+  isSyncIncompatibleError,
+  MUX_SYNC_INCOMPATIBLE_CODE,
+} from './hls-session.js';
 import { detectAvOffsetSec } from './av-sync.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
@@ -432,7 +436,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
 
   type CachedSyncEntry = {
     offsetSec: number;
-    state?: 'ok' | 'timeout';
+    state?: 'ok' | 'timeout' | 'incompatible';
     incompatibleCut?: boolean;
     updatedAt: number;
   };
@@ -474,6 +478,98 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       await delay(100);
     }
   }
+
+  it('rejects a live incompatible cut with a typed error and caches the donor as incompatible', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-incompatible-live');
+    mkdirSync(cacheRoot, { recursive: true });
+    const options = {
+      videoUrl: `${baseUrl}/video-midcut.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      syncCacheKey: 'release-live-incompatible',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: false,
+      deferBackground: true,
+      autoSyncWaitMs: 10_000,
+      autoSyncTimeoutMs: 10_000,
+    };
+    await assert.rejects(
+      createHlsSession(options),
+      (error: unknown) =>
+        isSyncIncompatibleError(error) &&
+        error.code === MUX_SYNC_INCOMPATIBLE_CODE &&
+        (error as { role?: string }).role === 'audio',
+      'an incompatible cut must fail explicitly instead of playing at offset 0'
+    );
+    const cached = readSyncCacheRows(cacheRoot).find(
+      ([key]) => key === 'release-live-incompatible'
+    )?.[1];
+    assert.ok(cached, 'expected the incompatible result to be persisted');
+    assert.equal(cached.state, 'incompatible');
+    assert.equal(cached.incompatibleCut, true);
+    assert.equal(cached.offsetSec, 0);
+    assert.equal(cached.syncVersion, 2);
+    const index = JSON.parse(
+      readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
+    ) as { audioOffsetSec?: number };
+    assert.equal(
+      index.audioOffsetSec,
+      undefined,
+      'an incompatible donor must never be persisted as a confirmed offset'
+    );
+  });
+
+  it('rejects a cached incompatible donor immediately with a typed error', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-incompatible-cached');
+    mkdirSync(cacheRoot, { recursive: true });
+    writeFileSync(
+      join(cacheRoot, 'sync-offsets.json'),
+      JSON.stringify([
+        [
+          'release-cached-incompatible',
+          {
+            offsetSec: 0,
+            state: 'incompatible',
+            incompatibleCut: true,
+            syncVersion: 2,
+            updatedAt: Date.now(),
+          },
+        ],
+      ])
+    );
+    const startedAt = Date.now();
+    await assert.rejects(
+      createHlsSession({
+        videoUrl: `${baseUrl}/video-long.mp4`,
+        audioUrl: `${baseUrl}/donor.mp4`,
+        audioDurationSec: 20,
+        syncCacheKey: 'release-cached-incompatible',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: false,
+        deferBackground: true,
+        autoSyncWaitMs: 6_000,
+        autoSyncTimeoutMs: 12_000,
+      }),
+      (error: unknown) =>
+        isSyncIncompatibleError(error) &&
+        error.code === MUX_SYNC_INCOMPATIBLE_CODE &&
+        (error as { role?: string }).role === 'audio'
+    );
+    assert.ok(
+      Date.now() - startedAt < 5_000,
+      'cached incompatible state must skip re-running detection'
+    );
+  });
 
   it('blocks the first open until auto-sync confirms and applies the offset', async (t) => {
     if (!HAVE_FFMPEG) {
@@ -703,7 +799,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     }
   });
 
-  it('keeps a legacy ok offset entry usable for 30 days', async (t) => {
+  it('re-evaluates a legacy ok offset entry without dub-track alignment', async (t) => {
     if (!HAVE_FFMPEG) {
       t.skip('ffmpeg/ffprobe not available');
       return;
@@ -726,14 +822,22 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       cacheMaxBytes: 64 * 1024 * 1024,
       background: false,
       deferBackground: true,
-      autoSyncWaitMs: 0,
+      autoSyncWaitMs: 12_000,
       autoSyncTimeoutMs: 12_000,
     });
     try {
       const index = JSON.parse(
         readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
       ) as { audioOffsetSec?: number };
-      assert.equal(index.audioOffsetSec, 1.75);
+      assert.ok(
+        typeof index.audioOffsetSec === 'number' &&
+          Math.abs(index.audioOffsetSec + 4.0) <= 0.2,
+        `legacy entry should be re-detected, got ${index.audioOffsetSec}`
+      );
+      const cached = readSyncCacheRows(cacheRoot).find(
+        ([key]) => key === 'release-legacy'
+      )?.[1];
+      assert.ok(cached && Math.abs(cached.offsetSec + 4.0) <= 0.2);
     } finally {
       await session.close();
     }

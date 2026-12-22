@@ -1510,7 +1510,10 @@ describe('HLS VOD controller (fase 8B)', () => {
     writeFileSync(
       join(cacheRoot, 'sync-offsets.json'),
       JSON.stringify([
-        ['release-key-offset-persist', { offsetSec: 1.25, updatedAt: Date.now() }],
+        [
+          'release-key-offset-persist',
+          { offsetSec: 1.25, state: 'ok', syncVersion: 2, updatedAt: Date.now() },
+        ],
       ])
     );
     await withSession(optionsFor(cacheRoot, overrides), async (session) => {
@@ -1542,7 +1545,10 @@ describe('HLS VOD controller (fase 8B)', () => {
     const primary = join(cacheRoot, 'sync-offsets.json');
     const backup = `${primary}.bak`;
     const good = JSON.stringify([
-      ['release-key-recover', { offsetSec: 1.25, updatedAt: Date.now() }],
+      [
+        'release-key-recover',
+        { offsetSec: 1.25, state: 'ok', syncVersion: 2, updatedAt: Date.now() },
+      ],
     ]);
     writeFileSync(primary, '{corrupt', 'utf8');
     writeFileSync(backup, good, 'utf8');
@@ -1638,7 +1644,12 @@ describe('release sync offset cache', () => {
       mkdirSync(cacheRoot, { recursive: true });
       writeFileSync(
         join(cacheRoot, 'sync-offsets.json'),
-        JSON.stringify([['release-key-1', { offsetSec: 1.75, updatedAt: Date.now() }]])
+        JSON.stringify([
+          [
+            'release-key-1',
+            { offsetSec: 1.75, state: 'ok', syncVersion: 2, updatedAt: Date.now() },
+          ],
+        ])
       );
       const pad = Buffer.alloc(17 * 1024 * 1024);
       const srv = createServer((req, res) => {

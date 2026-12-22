@@ -31,6 +31,9 @@ export * from './mux/capacity-guard.js';
 export * from './utils/capacity-model.js';
 export {
   createHlsSession,
+  isSyncIncompatibleError,
+  MuxSyncIncompatibleError,
+  MUX_SYNC_INCOMPATIBLE_CODE,
   muxHlsPrefetchAhead,
   type HlsSession,
   type HlsSessionOptions,

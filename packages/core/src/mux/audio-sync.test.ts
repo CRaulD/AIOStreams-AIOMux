@@ -1,0 +1,596 @@
+import { after, before, describe, it, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHlsSession } from './hls-session.js';
+import { detectDubOffsetSec } from './audio-sync.js';
+import { settingsStore } from '../config/index.js';
+import { SettingsRepository } from '../db/repositories/settings.js';
+
+const SR = 16_000;
+
+function hasBinary(name: string): boolean {
+  try {
+    execFileSync('which', [name], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const HAVE_FFMPEG = hasBinary('ffmpeg') && hasBinary('ffprobe');
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+interface Stereo {
+  left: Float32Array;
+  right: Float32Array;
+}
+
+/** Shared music/effects bed: changing panned chords + panned noise bursts. */
+function makeMusicBed(durationSec: number, seed: number, mono = false): Stereo {
+  const n = Math.round(durationSec * SR);
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+  const rng = mulberry32(seed);
+  const roots = [110, 130.81, 146.83, 164.81, 98, 123.47, 174.61, 92.5];
+  const partials: Array<[number, number]> = [
+    [0.25, 1],
+    [0.18, 1.5],
+    [0.12, 2],
+    [0.2, 0.5],
+  ];
+  for (let seg = 0; seg * 4 < durationSec; seg++) {
+    const a = seg * 4 * SR;
+    const b = Math.min(n, (seg + 1) * 4 * SR);
+    const root = roots[seg % roots.length];
+    const envRate = 0.2 + 0.12 * (seg % 3);
+    const envPhase = rng() * 6;
+    for (let k = 0; k < partials.length; k++) {
+      const [amp, mult] = partials[k];
+      const pan = mono ? 0.5 : [0.15, 0.85, 0.35, 0.65][k];
+      const phase = k * 0.3 + rng() * 3;
+      const freq = root * mult;
+      for (let i = a; i < b; i++) {
+        const t = i / SR;
+        const env = 0.55 + 0.45 * Math.sin(2 * Math.PI * envRate * t + envPhase);
+        const sig = amp * Math.sin(2 * Math.PI * freq * t + phase) * env * 0.9;
+        left[i] += sig * (1 - pan);
+        right[i] += sig * pan;
+      }
+    }
+  }
+  const burstCount = Math.round(durationSec * 0.7);
+  for (let k = 0; k < burstCount; k++) {
+    const start = Math.floor(rng() * Math.max(1, durationSec - 1.2) * SR);
+    const len = Math.floor((0.08 + rng() * 0.42) * SR);
+    const end = Math.min(n, start + len);
+    const pan = mono ? 0.5 : 0.15 + rng() * 0.7;
+    for (let i = start; i < end; i++) {
+      const x = (i - start) / Math.max(1, end - start);
+      const noise = (rng() * 2 - 1) * Math.exp(-4 * x) * 0.35;
+      left[i] += noise * (1 - pan);
+      right[i] += noise * pan;
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    const t = i / SR;
+    left[i] += 0.06 * Math.sin(2 * Math.PI * 45 * t);
+    right[i] += 0.06 * Math.sin(2 * Math.PI * (mono ? 45 : 47) * t);
+  }
+  return { left, right };
+}
+
+/** Voiced, syllable-modulated centre dialogue; different seeds/pitch are independent. */
+function makeSpeech(
+  durationSec: number,
+  seed: number,
+  pitchBase: number,
+  amplitude: number
+): Float32Array {
+  const n = Math.round(durationSec * SR);
+  const out = new Float32Array(n);
+  const rng = mulberry32(seed);
+  let pos = 0.2 + rng() * 0.8;
+  while (pos < durationSec - 0.6) {
+    const lenSec = Math.min(0.7 + rng() * 1.9, durationSec - pos - 0.15);
+    if (lenSec < 0.3) break;
+    const a = Math.floor(pos * SR);
+    const b = Math.min(n, a + Math.floor(lenSec * SR));
+    const syllables = 3 + rng() * 2;
+    const phase = rng() * 3;
+    const f0 = pitchBase * (0.85 + rng() * 0.3);
+    for (let i = a; i < b; i++) {
+      const t = (i - a) / SR;
+      const edge = Math.min(1, t / 0.04, (b - i) / (0.04 * SR));
+      const env =
+        Math.pow(Math.abs(Math.sin(Math.PI * syllables * t + phase)), 1.6) *
+        edge;
+      const wobble = 1 + 0.05 * Math.sin(2 * Math.PI * 2.3 * t);
+      const p = 2 * Math.PI * f0 * t * wobble;
+      const voiced =
+        Math.sin(p) +
+        0.5 * Math.sin(2 * p + 0.4) +
+        0.28 * Math.sin(3 * p + 1.1) +
+        0.14 * Math.sin(5 * p + 0.2);
+      const fric = (rng() * 2 - 1) * 0.12;
+      out[i] += amplitude * env * (voiced * 0.3 + fric);
+    }
+    pos += lenSec + 0.25 + rng() * 1.1;
+  }
+  return out;
+}
+
+function addCenterDialogue(
+  bed: Stereo,
+  durationSec: number,
+  seed: number,
+  pitchBase: number,
+  sideSpeech = 0.012
+): void {
+  const main = makeSpeech(durationSec, seed, pitchBase, 0.2);
+  const bleed = makeSpeech(durationSec, seed + 100, pitchBase * 1.1, sideSpeech);
+  for (let i = 0; i < bed.left.length; i++) {
+    bed.left[i] += main[i] + bleed[i];
+    bed.right[i] += main[i] - bleed[i];
+  }
+}
+
+function shiftTracks(track: Stereo, delaySec: number): Stereo {
+  const n = track.left.length;
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+  const d = Math.round(delaySec * SR);
+  if (d >= 0) {
+    left.set(track.left.subarray(0, n - d), d);
+    right.set(track.right.subarray(0, n - d), d);
+  } else {
+    left.set(track.left.subarray(-d), 0);
+    right.set(track.right.subarray(-d), 0);
+  }
+  return { left, right };
+}
+
+function writeStereoWav(file: string, track: Stereo): void {
+  const frames = track.left.length;
+  const dataBytes = frames * 4;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(2, 22);
+  buf.writeUInt32LE(SR, 24);
+  buf.writeUInt32LE(SR * 4, 28);
+  buf.writeUInt16LE(4, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < frames; i++) {
+    const l = Math.max(-1, Math.min(1, track.left[i]));
+    const r = Math.max(-1, Math.min(1, track.right[i]));
+    buf.writeInt16LE(Math.round(l * 32767), 44 + i * 4);
+    buf.writeInt16LE(Math.round(r * 32767), 46 + i * 4);
+  }
+  writeFileSync(file, buf);
+}
+
+interface FixtureOptions {
+  durationSec: number;
+  delaySec: number;
+  /** `independent` uses unrelated music/effects on each track (must not verify). */
+  bed?: 'stereo' | 'mono' | 'independent';
+  /** File contains only the target track; there is no reference to measure. */
+  singleTrack?: boolean;
+  containerStartDelaySec?: number;
+  container?: 'mkv' | 'mp4';
+  video?: 'black' | 'testsrc2';
+}
+
+function buildFixture(dir: string, name: string, options: FixtureOptions): string {
+  const { durationSec, delaySec } = options;
+  const bedKind = options.bed ?? 'stereo';
+  const refBed = makeMusicBed(durationSec, 42, bedKind === 'mono');
+  addCenterDialogue(refBed, durationSec, 1, 190);
+  const targetBed =
+    bedKind === 'independent'
+      ? makeMusicBed(durationSec, 99, false)
+      : makeMusicBed(durationSec, 42, bedKind === 'mono');
+  addCenterDialogue(targetBed, durationSec, 3, 130);
+  const shiftedTarget = shiftTracks(targetBed, delaySec);
+  const refWav = join(dir, `${name}-ref.wav`);
+  const tgtWav = join(dir, `${name}-tgt.wav`);
+  if (!options.singleTrack) writeStereoWav(refWav, refBed);
+  writeStereoWav(tgtWav, shiftedTarget);
+  const out = join(dir, `${name}.${options.container ?? 'mkv'}`);
+  const containerArgs =
+    options.container === 'mp4'
+      ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart']
+      : ['-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'pcm_s16le'];
+  const videoSource =
+    options.video === 'testsrc2'
+      ? `testsrc2=size=160x90:rate=24:duration=${durationSec}`
+      : `color=c=black:s=160x90:r=10:d=${durationSec}`;
+  const audioInputs = options.singleTrack
+    ? ['-i', tgtWav]
+    : options.containerStartDelaySec !== undefined
+      ? [
+          '-i',
+          refWav,
+          '-itsoffset',
+          options.containerStartDelaySec.toFixed(3),
+          '-i',
+          tgtWav,
+        ]
+      : ['-i', refWav, '-i', tgtWav];
+  const maps = options.singleTrack
+    ? ['-map', '1:a:0']
+    : ['-map', '1:a:0', '-map', '2:a:0'];
+  execFileSync(
+    'ffmpeg',
+    [
+      '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-f', 'lavfi', '-i', videoSource,
+      ...audioInputs,
+      '-map', '0:v:0',
+      ...maps,
+      ...containerArgs,
+      out,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  return out;
+}
+
+function padForMinFile(buf: Buffer): Buffer {
+  // httpReader rejects ranged files under 16 MiB as non-releases; trailing
+  // zeros after a faststart moov atom are ignored by the readers.
+  return Buffer.concat([buf, Buffer.alloc(17 * 1024 * 1024)]);
+}
+
+function serveRangedBuffer(
+  req: { headers: Record<string, string | string[] | undefined> },
+  res: { writeHead: Function; end: Function },
+  buf: Buffer,
+  contentType: string
+): void {
+  const range = String(req.headers.range ?? '');
+  const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+  if (!m) {
+    res
+      .writeHead(200, {
+        'accept-ranges': 'bytes',
+        'content-type': contentType,
+        'content-length': String(buf.length),
+      })
+      .end(buf);
+    return;
+  }
+  const start = Number(m[1]);
+  const end = m[2] ? Math.min(Number(m[2]), buf.length - 1) : buf.length - 1;
+  if (start > end || start >= buf.length) {
+    res.writeHead(416, { 'content-range': `bytes */${buf.length}` }).end();
+    return;
+  }
+  const slice = buf.subarray(start, end + 1);
+  res
+    .writeHead(206, {
+      'accept-ranges': 'bytes',
+      'content-type': contentType,
+      'content-length': String(slice.length),
+      'content-range': `bytes ${start}-${end}/${buf.length}`,
+    })
+    .end(slice);
+}
+
+describe('dubbed audio track auto-sync', () => {
+  let rootDir: string;
+  let server: Server | undefined;
+  let baseUrl = '';
+  let donorDubMp4 = Buffer.alloc(0);
+  let videoBodyMp4 = Buffer.alloc(0);
+
+  before(async () => {
+    mock.method(SettingsRepository, 'getAll', async () => []);
+    mock.method(SettingsRepository, 'getVersion', async () => 0);
+    await settingsStore.initialise();
+    rootDir = mkdtempSync(join(tmpdir(), 'aiostreams-dub-sync-'));
+    if (!HAVE_FFMPEG) return;
+
+    donorDubMp4 = padForMinFile(
+      readFileSync(
+        buildFixture(rootDir, 'donor-dub', {
+          durationSec: 12,
+          delaySec: 0.2,
+          container: 'mp4',
+          video: 'testsrc2',
+        })
+      )
+    );
+
+    // Main video: 2s navy intro + 12s testsrc2 body. Donor video starts at the
+    // body, so video alignment needs audioTime = videoTime - 2.0; the donor's
+    // dub track is another +0.2s late, giving a total of -1.8s.
+    const bodyPath = join(rootDir, 'body.mp4');
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24:duration=12',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-keyint_min', '48',
+        '-movflags', '+faststart',
+        bodyPath,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const mainPath = join(rootDir, 'main.mp4');
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'color=c=navy:size=160x90:rate=24:duration=2',
+        '-i', bodyPath,
+        '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+        '-map', '[v]',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '24', '-keyint_min', '24',
+        '-sc_threshold', '0', '-movflags', '+faststart',
+        mainPath,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    videoBodyMp4 = padForMinFile(readFileSync(mainPath));
+
+    server = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+      if (pathname === '/video-main.mp4') {
+        serveRangedBuffer(req, res, videoBodyMp4, 'video/mp4');
+        return;
+      }
+      if (pathname === '/donor-dub.mp4') {
+        serveRangedBuffer(req, res, donorDubMp4, 'video/mp4');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  after(async () => {
+    if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    rmSync(rootDir, { recursive: true, force: true });
+    mock.restoreAll();
+  });
+
+  it('detects a late or early dub track across both stereo bed channels', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cases: Array<[string, number]> = [
+      ['zero', 0],
+      ['late', 0.2],
+      ['early', -0.15],
+      ['late-400', 0.4],
+    ];
+    for (const [name, delay] of cases) {
+      const file = buildFixture(rootDir, `stereo-${name}`, {
+        durationSec: 30,
+        delaySec: delay,
+      });
+      const result = await detectDubOffsetSec({
+        audioUrl: file,
+        audioTrackIndex: 1,
+        durationSec: 30,
+        timeoutMs: 15_000,
+      });
+      assert.ok(result, `${name}: expected a verified dub offset`);
+      assert.ok(
+        Math.abs(result.offsetSec - delay) <= 0.02,
+        `${name}: expected ${delay}s, got ${result.offsetSec}s`
+      );
+      assert.ok(result.agreeingWindows >= 3);
+      assert.ok(result.spreadSec <= 0.03);
+    }
+  });
+
+  it('includes a per-track container start-time delay exactly once', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const file = buildFixture(rootDir, 'start-delay', {
+      durationSec: 30,
+      delaySec: 0,
+      containerStartDelaySec: 0.25,
+    });
+    const result = await detectDubOffsetSec({
+      audioUrl: file,
+      audioTrackIndex: 1,
+      durationSec: 30,
+      timeoutMs: 15_000,
+    });
+    assert.ok(result);
+    assert.ok(
+      Math.abs(result.offsetSec - 0.25) <= 0.02,
+      `expected 0.25s, got ${result.offsetSec}s`
+    );
+    assert.ok(
+      result.containerStartDeltaSec !== undefined &&
+        Math.abs(result.containerStartDeltaSec - 0.25) <= 0.01,
+      `expected container delta 0.25s, got ${result.containerStartDeltaSec}`
+    );
+  });
+
+  it('falls back to the mid channel when the music bed is mono', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const file = buildFixture(rootDir, 'mono-bed', {
+      durationSec: 30,
+      delaySec: 0.2,
+      bed: 'mono',
+    });
+    const result = await detectDubOffsetSec({
+      audioUrl: file,
+      audioTrackIndex: 1,
+      durationSec: 30,
+      timeoutMs: 15_000,
+    });
+    assert.ok(result, 'expected mono music bed detection via mid channel');
+    assert.ok(
+      Math.abs(result.offsetSec - 0.2) <= 0.02,
+      `expected 0.2s, got ${result.offsetSec}s`
+    );
+    assert.ok(result.windows.some((w) => w.mode === 'mid'));
+  });
+
+  it('stays inconclusive when tracks have unrelated music/effects or no reference', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const independent = buildFixture(rootDir, 'independent', {
+      durationSec: 30,
+      delaySec: 0.2,
+      bed: 'independent',
+    });
+    assert.equal(
+      await detectDubOffsetSec({
+        audioUrl: independent,
+        audioTrackIndex: 1,
+        durationSec: 30,
+        timeoutMs: 15_000,
+      }),
+      null,
+      'unrelated beds must not produce a correction'
+    );
+    const single = buildFixture(rootDir, 'single-track', {
+      durationSec: 30,
+      delaySec: 0.2,
+      singleTrack: true,
+    });
+    assert.equal(
+      await detectDubOffsetSec({
+        audioUrl: single,
+        audioTrackIndex: 0,
+        durationSec: 30,
+        timeoutMs: 15_000,
+      }),
+      null,
+      'a file without a reference track must stay unverified'
+    );
+  });
+
+  it('detects the delay through lossy AAC audio', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const file = buildFixture(rootDir, 'lossy', {
+      durationSec: 30,
+      delaySec: 0.2,
+      container: 'mp4',
+    });
+    const result = await detectDubOffsetSec({
+      audioUrl: file,
+      audioTrackIndex: 1,
+      durationSec: 30,
+      timeoutMs: 15_000,
+    });
+    assert.ok(result);
+    assert.ok(
+      Math.abs(result.offsetSec - 0.2) <= 0.03,
+      `expected ~0.2s, got ${result.offsetSec}s`
+    );
+  });
+
+  it('adds the dub delay to the video alignment in an HLS session', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-integration');
+    mkdirSync(cacheRoot, { recursive: true });
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/video-main.mp4`,
+      audioUrl: `${baseUrl}/donor-dub.mp4`,
+      audioTrackIndex: 1,
+      audioDurationSec: 12,
+      syncCacheKey: 'release-dub-integration',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: false,
+      deferBackground: true,
+      autoSyncWaitMs: 15_000,
+      autoSyncTimeoutMs: 15_000,
+    });
+    try {
+      const dirs = execFileSync('ls', [cacheRoot], { encoding: 'utf8' })
+        .trim()
+        .split(/\s+/);
+      const index = JSON.parse(
+        readFileSync(join(cacheRoot, dirs[0], 'index.json'), 'utf8')
+      ) as { audioOffsetSec?: number };
+      assert.ok(
+        typeof index.audioOffsetSec === 'number' &&
+          Math.abs(index.audioOffsetSec + 1.8) <= 0.12,
+        `expected video(-2.0) + dub(+0.2) ~ -1.8s, got ${index.audioOffsetSec}`
+      );
+      const rows = JSON.parse(
+        readFileSync(join(cacheRoot, 'sync-offsets.json'), 'utf8')
+      ) as Array<
+        [
+          string,
+          {
+            offsetSec: number;
+            videoOffsetSec?: number;
+            dubOffsetSec?: number;
+            dubVerified?: boolean;
+            syncVersion?: number;
+            state?: string;
+          },
+        ]
+      >;
+      const cached = rows.find(([key]) => key === 'release-dub-integration')?.[1];
+      assert.ok(cached, 'expected a persisted release sync entry');
+      assert.equal(cached.dubVerified, true);
+      assert.equal(cached.syncVersion, 2);
+      assert.ok(
+        typeof cached.videoOffsetSec === 'number' &&
+          Math.abs(cached.videoOffsetSec + 2.0) <= 0.12,
+        `expected videoOffsetSec ~ -2.0, got ${cached.videoOffsetSec}`
+      );
+      assert.ok(
+        typeof cached.dubOffsetSec === 'number' &&
+          Math.abs(cached.dubOffsetSec - 0.2) <= 0.03,
+        `expected dubOffsetSec ~ 0.2, got ${cached.dubOffsetSec}`
+      );
+    } finally {
+      await session.close();
+    }
+  });
+});

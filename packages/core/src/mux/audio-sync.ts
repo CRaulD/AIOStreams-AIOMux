@@ -1,0 +1,917 @@
+import { spawn } from 'node:child_process';
+import { createLogger } from '../utils/index.js';
+
+const logger = createLogger('mux');
+
+const SAMPLE_RATE = 16_000;
+const FFT_SIZE = 512;
+const HOP_SIZE = 160; // 10 ms at 16 kHz
+const MAX_LAG_SEC = 1.0;
+const WINDOW_SEC = 10;
+const BANDS = 24;
+const MIN_FREQ_HZ = 80;
+const MAX_FREQ_HZ = 3_800;
+const INITIAL_WINDOW_FRACTIONS = [0.18, 0.5, 0.8];
+const EXTRA_WINDOW_FRACTIONS = [0.08, 0.34, 0.66, 0.9];
+/**
+ * Both tracks of one window are decoded in one ffmpeg process. Keep one window
+ * in flight at a time: video alignment runs beside this and first-open waits
+ * have only ~0.5s of headroom on a 2-vCPU box.
+ */
+const WINDOW_CONCURRENCY = 1;
+const MIN_WINDOW_SCORE = 0.16;
+const MIN_WINDOW_PROMINENCE = 0.03;
+const MIN_AGREEING_WINDOWS = 3;
+const MAX_CLUSTER_SPREAD_SEC = 0.03;
+/** Frames either side of the best lag that do not count as a rival peak. */
+const PEAK_GUARD_FRAMES = 8;
+const DEFAULT_DUB_SYNC_TIMEOUT_MS = 8_000;
+
+export interface DetectDubOffsetOptions {
+  /** Full release file containing the target-language audio track. */
+  audioUrl: string;
+  /** Relative index among the file's audio streams (`-map 0:a:N`). */
+  audioTrackIndex: number;
+  durationSec: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface DubSyncWindowResult {
+  startSec: number;
+  /** Lag of the target track relative to the reference track (positive = target late). */
+  offsetSec: number;
+  score: number;
+  prominence: number;
+  mode: 'side' | 'mid';
+  sideToMidRatio: number;
+}
+
+export interface DubOffsetResult {
+  /** targetAudioTime = referenceAudioTime + offsetSec (positive = dub track is late). */
+  offsetSec: number;
+  confidence: number;
+  elapsedMs: number;
+  /** Every valid (window, mode) candidate, including outliers, for diagnostics. */
+  windows: DubSyncWindowResult[];
+  agreeingWindows: number;
+  spreadSec: number;
+  referenceTrackIndex: number;
+  targetTrackIndex: number;
+  referenceLanguage?: string;
+  targetLanguage?: string;
+  /** Difference between the target audio and video stream start times reported by ffprobe. */
+  containerStartDeltaSec?: number;
+}
+
+interface FfprobeStream {
+  index: number;
+  codec_type?: string;
+  codec_name?: string;
+  channels?: number;
+  bit_rate?: string;
+  start_time?: string;
+  tags?: Record<string, string | undefined>;
+  disposition?: Record<string, number | undefined>;
+}
+
+interface FfprobeOutput {
+  streams?: FfprobeStream[];
+  format?: { duration?: string };
+}
+
+interface StreamInfo {
+  index: number;
+  relativeAudioIndex: number;
+  codec?: string;
+  language?: string;
+  channels?: number;
+  bitrate?: number;
+  startTime?: number;
+  original: boolean;
+  commentary: boolean;
+  forced: boolean;
+  default: boolean;
+}
+
+interface WindowCandidates {
+  startSec: number;
+  candidates: DubSyncWindowResult[];
+}
+
+function runProcess(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  maxBytes: number
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(Buffer.concat(chunks, total));
+    };
+    const onAbort = () => {
+      child.kill('SIGKILL');
+      finish(new Error('dub-sync aborted'));
+    };
+    if (signal?.aborted) {
+      child.kill('SIGKILL');
+      finish(new Error('dub-sync aborted'));
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(new Error('dub-sync ffmpeg timeout'));
+    }, Math.max(100, timeoutMs));
+    timer.unref?.();
+    child.stdout?.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+      total += chunk.length;
+      if (total > maxBytes) {
+        child.kill('SIGKILL');
+        finish(new Error('dub-sync output limit exceeded'));
+      }
+    });
+    // Drain stderr so a verbose failure cannot block the child.
+    child.stderr?.on('data', () => undefined);
+    child.once('error', (err) => finish(err));
+    child.once('close', (code) => {
+      if (code === 0 && total > 0) finish();
+      else finish(new Error(`${command} exited ${code} (${total} bytes)`));
+    });
+  });
+}
+
+/**
+ * One ffmpeg input read, two raw PCM outputs (stdout and an extra pipe). This
+ * halves HTTP seeks and processes compared with decoding each track separately,
+ * and guarantees both tracks are sampled at the exact same container position.
+ */
+function runDualAudioProcess(
+  args: string[],
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  maxBytesPerStream: number
+): Promise<[Buffer, Buffer]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', args, {
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    });
+    const firstChunks: Buffer[] = [];
+    const secondChunks: Buffer[] = [];
+    let firstTotal = 0;
+    let secondTotal = 0;
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else {
+        resolve([
+          Buffer.concat(firstChunks, firstTotal),
+          Buffer.concat(secondChunks, secondTotal),
+        ]);
+      }
+    };
+    const onAbort = () => {
+      child.kill('SIGKILL');
+      finish(new Error('dub-sync aborted'));
+    };
+    if (signal?.aborted) {
+      child.kill('SIGKILL');
+      finish(new Error('dub-sync aborted'));
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(new Error('dub-sync ffmpeg timeout'));
+    }, Math.max(100, timeoutMs));
+    timer.unref?.();
+    const collect = (
+      stream: NodeJS.ReadableStream | null | undefined,
+      chunks: Buffer[],
+      which: 'first' | 'second'
+    ) => {
+      stream?.on('data', (chunk: Buffer) => {
+        chunks.push(chunk);
+        if (which === 'first') firstTotal += chunk.length;
+        else secondTotal += chunk.length;
+        if (
+          firstTotal > maxBytesPerStream ||
+          secondTotal > maxBytesPerStream
+        ) {
+          child.kill('SIGKILL');
+          finish(new Error('dub-sync output limit exceeded'));
+        }
+      });
+    };
+    collect(child.stdout, firstChunks, 'first');
+    collect(child.stdio[3] as NodeJS.ReadableStream | null, secondChunks, 'second');
+    // Drain stderr so a verbose failure cannot block the child.
+    child.stderr?.on('data', () => undefined);
+    child.once('error', (err) => finish(err));
+    child.once('close', (code) => {
+      if (code === 0 && firstTotal > 0 && secondTotal > 0) finish();
+      else {
+        finish(
+          new Error(
+            `ffmpeg exited ${code} (${firstTotal}/${secondTotal} bytes)`
+          )
+        );
+      }
+    });
+  });
+}
+
+function parseStartTime(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function normaliseLanguage(value: string | undefined): string {
+  const v = (value ?? '').trim().toLowerCase();
+  // `und` is what many MP4 muxers write for an untagged track; treat it like
+  // a missing language so one audio track is not mistaken for a duplicate dub.
+  if (!v || v === 'und' || v === 'unknown') return '';
+  if (/^en(?:g)?(?:[-_]|$)/.test(v) || v.startsWith('english')) return 'eng';
+  if (/^pt(?:[-_]|$)/.test(v) || v.startsWith('por') || v.startsWith('portugu')) {
+    return 'por';
+  }
+  if (/^es(?:p)?(?:[-_]|$)/.test(v) || v.startsWith('spanish')) return 'spa';
+  return v;
+}
+
+function isOriginalCandidate(
+  stream: StreamInfo,
+  targetLanguage: string
+): boolean {
+  if (stream.commentary || stream.forced) return false;
+  const lang = normaliseLanguage(stream.language);
+  if (targetLanguage && lang && lang === targetLanguage) return false;
+  if (targetLanguage && !lang && !stream.original) return false;
+  return true;
+}
+
+function pickReferenceStream(
+  streams: StreamInfo[],
+  target: StreamInfo
+): StreamInfo | undefined {
+  const targetLanguage = normaliseLanguage(target.language);
+  const candidates = streams
+    .filter((stream) => stream !== target)
+    .filter((stream) => isOriginalCandidate(stream, targetLanguage));
+  if (candidates.length === 0) return undefined;
+  return [...candidates].sort((a, b) => {
+    const score = (stream: StreamInfo) => {
+      const lang = normaliseLanguage(stream.language);
+      let value = 0;
+      if (stream.original) value += 100;
+      if (targetLanguage !== 'eng' && lang === 'eng') value += 50;
+      if (lang && lang !== targetLanguage) value += 20;
+      if (stream.default) value += 5;
+      value += Math.min(stream.channels ?? 0, 8);
+      return value;
+    };
+    return score(b) - score(a);
+  })[0];
+}
+
+async function probeStreams(
+  audioUrl: string,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<{ streams: StreamInfo[]; videoStartTime?: number; durationSec?: number }> {
+  const raw = await runProcess(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-print_format',
+      'json',
+      '-show_streams',
+      '-show_format',
+      audioUrl,
+    ],
+    timeoutMs,
+    signal,
+    4 * 1024 * 1024
+  );
+  const parsed = JSON.parse(raw.toString('utf8')) as FfprobeOutput;
+  let relativeAudioIndex = 0;
+  const streams: StreamInfo[] = [];
+  let videoStartTime: number | undefined;
+  for (const stream of parsed.streams ?? []) {
+    if (stream.codec_type === 'video') {
+      const start = parseStartTime(stream.start_time);
+      if (videoStartTime === undefined && start !== undefined) {
+        videoStartTime = start;
+      }
+      continue;
+    }
+    if (stream.codec_type !== 'audio') continue;
+    streams.push({
+      index: stream.index,
+      relativeAudioIndex: relativeAudioIndex++,
+      codec: stream.codec_name,
+      language: stream.tags?.language,
+      channels: stream.channels,
+      bitrate: stream.bit_rate ? Number(stream.bit_rate) : undefined,
+      startTime: parseStartTime(stream.start_time),
+      original: stream.disposition?.original === 1,
+      commentary: stream.disposition?.comment === 1,
+      forced: stream.disposition?.forced === 1,
+      default: stream.disposition?.default === 1,
+    });
+  }
+  const formatDuration = parseStartTime(parsed.format?.duration);
+  return { streams, videoStartTime, durationSec: formatDuration };
+}
+
+function decodeWindow(
+  audioUrl: string,
+  targetTrackIndex: number,
+  referenceTrackIndex: number,
+  startSec: number,
+  durationSec: number,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<[Buffer, Buffer]> {
+  const maxBytes = Math.ceil(durationSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
+  return runDualAudioProcess(
+    [
+      '-hide_banner',
+      '-nostdin',
+      '-loglevel',
+      'error',
+      '-ss',
+      startSec.toFixed(3),
+      '-t',
+      durationSec.toFixed(3),
+      '-i',
+      audioUrl,
+      '-map',
+      `0:a:${targetTrackIndex}`,
+      '-vn',
+      '-sn',
+      '-dn',
+      '-ac',
+      '2',
+      '-ar',
+      String(SAMPLE_RATE),
+      '-threads',
+      '1',
+      '-f',
+      'f32le',
+      'pipe:1',
+      '-map',
+      `0:a:${referenceTrackIndex}`,
+      '-vn',
+      '-sn',
+      '-dn',
+      '-ac',
+      '2',
+      '-ar',
+      String(SAMPLE_RATE),
+      '-threads',
+      '1',
+      '-f',
+      'f32le',
+      'pipe:3',
+    ],
+    timeoutMs,
+    signal,
+    maxBytes
+  );
+}
+
+function splitStereo(buf: Buffer): { mid: Float32Array; side: Float32Array } {
+  const samples = Math.floor(buf.length / 8);
+  const mid = new Float32Array(samples);
+  const side = new Float32Array(samples);
+  for (let i = 0; i < samples; i++) {
+    const offset = i * 8;
+    const left = buf.readFloatLE(offset);
+    const right = buf.readFloatLE(offset + 4);
+    mid[i] = (left + right) * 0.5;
+    side[i] = (left - right) * 0.5;
+  }
+  return { mid, side };
+}
+
+function rms(values: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) sum += values[i] * values[i];
+  return values.length > 0 ? Math.sqrt(sum / values.length) : 0;
+}
+
+/** In-place iterative radix-2 FFT. */
+function fft(re: Float64Array, im: Float64Array): void {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (-2 * Math.PI) / len;
+    const wRe = Math.cos(ang);
+    const wIm = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let curRe = 1;
+      let curIm = 0;
+      for (let j = 0; j < len / 2; j++) {
+        const a = i + j;
+        const b = a + len / 2;
+        const xRe = re[b] * curRe - im[b] * curIm;
+        const xIm = re[b] * curIm + im[b] * curRe;
+        re[b] = re[a] - xRe;
+        im[b] = im[a] - xIm;
+        re[a] += xRe;
+        im[a] += xIm;
+        const nextRe = curRe * wRe - curIm * wIm;
+        curIm = curRe * wIm + curIm * wRe;
+        curRe = nextRe;
+      }
+    }
+  }
+}
+
+const WINDOW_FN = new Float64Array(FFT_SIZE);
+for (let i = 0; i < FFT_SIZE; i++) {
+  WINDOW_FN[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1));
+}
+
+const BAND_EDGES = (() => {
+  const minBin = Math.max(1, Math.round((MIN_FREQ_HZ * FFT_SIZE) / SAMPLE_RATE));
+  const maxBin = Math.min(
+    FFT_SIZE / 2,
+    Math.round((MAX_FREQ_HZ * FFT_SIZE) / SAMPLE_RATE)
+  );
+  const edges: number[] = [];
+  for (let i = 0; i <= BANDS; i++) {
+    const ratio = i / BANDS;
+    const bin = Math.round(minBin * Math.pow(maxBin / minBin, ratio));
+    edges.push(Math.min(maxBin, Math.max(minBin, bin)));
+  }
+  return edges;
+})();
+
+interface FeatureMatrix {
+  /** Row-major [feature][frame], normalised to zero mean and unit variance. */
+  data: Float32Array;
+  features: number;
+  frames: number;
+}
+
+function extractFeatures(signal: Float32Array): FeatureMatrix | null {
+  const frames = Math.floor((signal.length - FFT_SIZE) / HOP_SIZE) + 1;
+  if (frames < 20) return null;
+  const re = new Float64Array(FFT_SIZE);
+  const im = new Float64Array(FFT_SIZE);
+  const energies = new Float64Array(frames * BANDS);
+  for (let f = 0; f < frames; f++) {
+    const base = f * HOP_SIZE;
+    for (let i = 0; i < FFT_SIZE; i++) {
+      re[i] = signal[base + i] * WINDOW_FN[i];
+      im[i] = 0;
+    }
+    fft(re, im);
+    for (let band = 0; band < BANDS; band++) {
+      const from = BAND_EDGES[band];
+      const to = Math.max(from + 1, BAND_EDGES[band + 1]);
+      let sum = 0;
+      for (let bin = from; bin < to; bin++) {
+        sum += re[bin] * re[bin] + im[bin] * im[bin];
+      }
+      energies[f * BANDS + band] = Math.log(sum + 1e-8);
+    }
+  }
+  // Log-band energy plus its positive temporal difference (onsets). Both are
+  // normalised per feature so loudness/codec differences do not bias the lag.
+  const features = BANDS * 2;
+  const data = new Float32Array(features * frames);
+  for (let band = 0; band < BANDS; band++) {
+    let mean = 0;
+    for (let f = 0; f < frames; f++) mean += energies[f * BANDS + band];
+    mean /= frames;
+    let varSum = 0;
+    for (let f = 0; f < frames; f++) {
+      const d = energies[f * BANDS + band] - mean;
+      varSum += d * d;
+    }
+    const std = Math.sqrt(varSum / frames) || 1;
+    for (let f = 0; f < frames; f++) {
+      data[band * frames + f] =
+        (energies[f * BANDS + band] - mean) / std;
+    }
+    let onsetMean = 0;
+    for (let f = 1; f < frames; f++) {
+      const d = Math.max(
+        0,
+        energies[f * BANDS + band] - energies[(f - 1) * BANDS + band]
+      );
+      data[(BANDS + band) * frames + f] = d;
+      onsetMean += d;
+    }
+    onsetMean /= Math.max(1, frames - 1);
+    let onsetVar = 0;
+    for (let f = 1; f < frames; f++) {
+      const d = data[(BANDS + band) * frames + f] - onsetMean;
+      onsetVar += d * d;
+    }
+    const onsetStd = Math.sqrt(onsetVar / Math.max(1, frames - 1)) || 1;
+    for (let f = 0; f < frames; f++) {
+      data[(BANDS + band) * frames + f] =
+        (data[(BANDS + band) * frames + f] - onsetMean) / onsetStd;
+    }
+  }
+  return { data, features, frames };
+}
+
+interface CorrelationResult {
+  offsetSec: number;
+  score: number;
+  prominence: number;
+}
+
+function correlate(
+  target: FeatureMatrix,
+  reference: FeatureMatrix
+): CorrelationResult | null {
+  const frames = Math.min(target.frames, reference.frames);
+  if (frames < 40) return null;
+  const features = Math.min(target.features, reference.features);
+  const maxLag = Math.min(
+    Math.round(MAX_LAG_SEC * SAMPLE_RATE) / HOP_SIZE,
+    Math.max(1, Math.floor(frames / 4))
+  );
+  const scores = new Float32Array(maxLag * 2 + 1);
+  for (let lag = -maxLag; lag <= maxLag; lag++) {
+    const start = Math.max(0, lag);
+    const end = Math.min(frames, frames + lag);
+    const overlap = end - start;
+    if (overlap < 20) continue;
+    let sum = 0;
+    for (let feature = 0; feature < features; feature++) {
+      const baseT = feature * target.frames;
+      const baseR = feature * reference.frames;
+      for (let i = start; i < end; i++) {
+        sum += target.data[baseT + i] * reference.data[baseR + i - lag];
+      }
+    }
+    scores[lag + maxLag] = sum / (overlap * features);
+  }
+  let bestIndex = -1;
+  let bestScore = -Infinity;
+  for (let i = 0; i < scores.length; i++) {
+    if (scores[i] > bestScore) {
+      bestScore = scores[i];
+      bestIndex = i;
+    }
+  }
+  if (bestIndex < 0 || !Number.isFinite(bestScore)) return null;
+  // A peak clamped at the search boundary may be a larger delay we cannot
+  // verify; never turn it into a correction.
+  if (bestIndex === 0 || bestIndex === scores.length - 1) return null;
+  const bestLag = bestIndex - maxLag;
+  // Parabolic interpolation around the winning bin gives sub-hop precision.
+  const left = scores[bestIndex - 1];
+  const right = scores[bestIndex + 1];
+  const denom = left - 2 * bestScore + right;
+  let subFrame = 0;
+  if (denom < 0 && Number.isFinite(denom)) {
+    subFrame = Math.max(-0.5, Math.min(0.5, (0.5 * (left - right)) / denom));
+  }
+  // Second-best peak outside a short guard around the winner measures how
+  // distinctive the alignment is (repetitive music can create twin peaks).
+  let secondBest = -Infinity;
+  for (let i = 0; i < scores.length; i++) {
+    const lag = i - maxLag;
+    if (Math.abs(lag - bestLag) <= PEAK_GUARD_FRAMES) continue;
+    if (scores[i] > secondBest) secondBest = scores[i];
+  }
+  if (!Number.isFinite(secondBest)) secondBest = 0;
+  return {
+    offsetSec: ((bestLag + subFrame) * HOP_SIZE) / SAMPLE_RATE,
+    score: bestScore,
+    prominence: bestScore - secondBest,
+  };
+}
+
+async function analyzeWindow(
+  audioUrl: string,
+  targetTrackIndex: number,
+  referenceTrackIndex: number,
+  startSec: number,
+  durationSec: number,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<WindowCandidates> {
+  const [targetBuf, refBuf] = await decodeWindow(
+    audioUrl,
+    targetTrackIndex,
+    referenceTrackIndex,
+    startSec,
+    durationSec,
+    timeoutMs,
+    signal
+  );
+  const target = splitStereo(targetBuf);
+  const reference = splitStereo(refBuf);
+  const targetMidRms = rms(target.mid);
+  const referenceMidRms = rms(reference.mid);
+  const empty: WindowCandidates = { startSec, candidates: [] };
+  if (targetMidRms < 1e-5 || referenceMidRms < 1e-5) return empty;
+  const sideRatio =
+    rms(reference.side) / Math.max(1e-9, referenceMidRms);
+  const modes: Array<{
+    mode: 'side' | 'mid';
+    target: Float32Array;
+    reference: Float32Array;
+  }> = [];
+  if (
+    sideRatio > 0.02 &&
+    rms(target.side) > 1e-5 &&
+    rms(reference.side) > 1e-5
+  ) {
+    modes.push({ mode: 'side', target: target.side, reference: reference.side });
+  }
+  modes.push({ mode: 'mid', target: target.mid, reference: reference.mid });
+
+  const candidates: DubSyncWindowResult[] = [];
+  for (const mode of modes) {
+    const targetFeatures = extractFeatures(mode.target);
+    const referenceFeatures = extractFeatures(mode.reference);
+    if (!targetFeatures || !referenceFeatures) continue;
+    const result = correlate(targetFeatures, referenceFeatures);
+    if (!result) continue;
+    candidates.push({
+      startSec,
+      offsetSec: result.offsetSec,
+      score: result.score,
+      prominence: result.prominence,
+      mode: mode.mode,
+      sideToMidRatio: sideRatio,
+    });
+  }
+  return { startSec, candidates };
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+interface AggregatedResult {
+  offsetSec: number;
+  confidence: number;
+  agreeing: number;
+  spreadSec: number;
+}
+
+function aggregateResults(windows: WindowCandidates[]): AggregatedResult | null {
+  const usable = windows
+    .map((window) => ({
+      startSec: window.startSec,
+      candidates: window.candidates.filter(
+        (w) =>
+          Number.isFinite(w.offsetSec) &&
+          w.score >= MIN_WINDOW_SCORE &&
+          w.prominence >= MIN_WINDOW_PROMINENCE &&
+          Math.abs(w.offsetSec) < MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE
+      ),
+    }))
+    .filter((window) => window.candidates.length > 0);
+  if (usable.length < MIN_AGREEING_WINDOWS) return null;
+
+  const halfSpread = MAX_CLUSTER_SPREAD_SEC / 2;
+  let bestCluster: DubSyncWindowResult[] = [];
+  let bestClusterScore = -Infinity;
+  const seeds = usable.flatMap((window) => window.candidates);
+  for (const seed of seeds) {
+    // Pick at most one candidate per window; a window where both mid and side
+    // agree supports the cluster once, using its better-scoring mode.
+    const cluster: DubSyncWindowResult[] = [];
+    for (const window of usable) {
+      let chosen: DubSyncWindowResult | undefined;
+      for (const candidate of window.candidates) {
+        if (Math.abs(candidate.offsetSec - seed.offsetSec) > halfSpread) {
+          continue;
+        }
+        if (
+          !chosen ||
+          candidate.score + candidate.prominence >
+            chosen.score + chosen.prominence
+        ) {
+          chosen = candidate;
+        }
+      }
+      if (chosen) cluster.push(chosen);
+    }
+    if (cluster.length < MIN_AGREEING_WINDOWS) continue;
+    const offsets = cluster.map((w) => w.offsetSec);
+    if (Math.max(...offsets) - Math.min(...offsets) > MAX_CLUSTER_SPREAD_SEC + 1e-6) {
+      continue;
+    }
+    const score = cluster.reduce((sum, w) => sum + w.score, 0);
+    if (
+      cluster.length > bestCluster.length ||
+      (cluster.length === bestCluster.length && score > bestClusterScore)
+    ) {
+      bestCluster = cluster;
+      bestClusterScore = score;
+    }
+  }
+  if (bestCluster.length < MIN_AGREEING_WINDOWS) return null;
+  const offsets = bestCluster.map((w) => w.offsetSec);
+  const spreadSec = Math.max(...offsets) - Math.min(...offsets);
+  if (spreadSec > MAX_CLUSTER_SPREAD_SEC + 1e-6) return null;
+  return {
+    offsetSec: Math.round(median(offsets) * 1000) / 1000,
+    confidence: Math.round((bestClusterScore / bestCluster.length) * 1000) / 1000,
+    agreeing: bestCluster.length,
+    spreadSec: Math.round(spreadSec * 1000) / 1000,
+  };
+}
+
+function compactWindow(w: DubSyncWindowResult) {
+  return {
+    startSec: Math.round(w.startSec * 10) / 10,
+    offsetSec: Math.round(w.offsetSec * 1000) / 1000,
+    score: Math.round(w.score * 1000) / 1000,
+    prominence: Math.round(w.prominence * 1000) / 1000,
+    mode: w.mode,
+  };
+}
+
+/**
+ * Estimates the delay of the selected dubbed audio track relative to another
+ * (original-language) audio track in the same release. Compares short windows
+ * of the shared music/effects bed; dialogue differs between languages and acts
+ * as noise, while side-channel extraction suppresses centre-panned speech.
+ *
+ * Returns null when the file has no usable reference track or no consistent
+ * alignment can be confirmed. A positive offsetSec means the target track is
+ * late relative to the reference track.
+ */
+export async function detectDubOffsetSec(
+  options: DetectDubOffsetOptions
+): Promise<DubOffsetResult | null> {
+  const started = Date.now();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_DUB_SYNC_TIMEOUT_MS;
+  const deadline = started + timeoutMs;
+  const remainingMs = () => deadline - Date.now();
+  const probe = await probeStreams(
+    options.audioUrl,
+    Math.min(timeoutMs, 5_000),
+    options.signal
+  ).catch(() => null);
+  if (!probe) return null;
+  const target = probe.streams.find(
+    (s) => s.relativeAudioIndex === options.audioTrackIndex
+  );
+  if (!target) return null;
+  const reference = pickReferenceStream(probe.streams, target);
+  if (!reference) return null;
+  const video = probe.videoStartTime;
+  const containerStartDeltaSec =
+    video !== undefined && target.startTime !== undefined
+      ? Math.round((target.startTime - video) * 1000) / 1000
+      : undefined;
+
+  const usableDuration = Math.min(
+    options.durationSec > 0 ? options.durationSec : Infinity,
+    probe.durationSec !== undefined && probe.durationSec > 0
+      ? probe.durationSec
+      : Infinity
+  );
+  if (!Number.isFinite(usableDuration) || usableDuration < WINDOW_SEC + 2) {
+    return null;
+  }
+  const maxStart = Math.max(0, usableDuration - WINDOW_SEC - 0.5);
+  const windows: WindowCandidates[] = [];
+  const runRound = async (
+    starts: number[],
+    concurrency: number
+  ): Promise<void> => {
+    let cursor = 0;
+    const worker = async () => {
+      for (;;) {
+        const index = cursor++;
+        if (index >= starts.length) return;
+        const left = remainingMs();
+        if (left <= 250 || options.signal?.aborted) return;
+        try {
+          const result = await analyzeWindow(
+            options.audioUrl,
+            options.audioTrackIndex,
+            reference.relativeAudioIndex,
+            starts[index],
+            WINDOW_SEC,
+            Math.min(left, 5_000),
+            options.signal
+          );
+          if (result.candidates.length > 0) windows.push(result);
+        } catch {
+          // Transient window failure: other windows still contribute.
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, starts.length) }, () => worker())
+    );
+  };
+
+  // First round: three well-spaced windows. Extra windows are only paid for
+  // when these do not agree on one offset.
+  await runRound(
+    INITIAL_WINDOW_FRACTIONS.map((f) => maxStart * f),
+    WINDOW_CONCURRENCY
+  );
+  let aggregated = aggregateResults(windows);
+  if (!aggregated && remainingMs() > 700 && !options.signal?.aborted) {
+    await runRound(
+      EXTRA_WINDOW_FRACTIONS.map((f) => maxStart * f),
+      WINDOW_CONCURRENCY
+    );
+    aggregated = aggregateResults(windows);
+  }
+  const allCandidates = windows.flatMap((window) => window.candidates);
+  if (!aggregated) {
+    logger.info(
+      {
+        targetTrackIndex: options.audioTrackIndex,
+        referenceTrackIndex: reference.relativeAudioIndex,
+        containerStartDeltaSec,
+        windows: allCandidates.map(compactWindow),
+        elapsedMs: Date.now() - started,
+      },
+      'A/V dub auto-sync inconclusive'
+    );
+    return null;
+  }
+  const elapsedMs = Date.now() - started;
+  logger.info(
+    {
+      offsetSec: aggregated.offsetSec,
+      confidence: aggregated.confidence,
+      agreeingWindows: aggregated.agreeing,
+      spreadSec: aggregated.spreadSec,
+      targetTrackIndex: options.audioTrackIndex,
+      referenceTrackIndex: reference.relativeAudioIndex,
+      targetLanguage: target.language,
+      referenceLanguage: reference.language,
+      containerStartDeltaSec,
+      windows: allCandidates.map(compactWindow),
+      elapsedMs,
+    },
+    'A/V dub auto-sync detected'
+  );
+  return {
+    offsetSec: aggregated.offsetSec,
+    confidence: aggregated.confidence,
+    elapsedMs,
+    windows: allCandidates,
+    agreeingWindows: aggregated.agreeing,
+    spreadSec: aggregated.spreadSec,
+    referenceTrackIndex: reference.relativeAudioIndex,
+    targetTrackIndex: options.audioTrackIndex,
+    ...(target.language ? { targetLanguage: target.language } : {}),
+    ...(reference.language ? { referenceLanguage: reference.language } : {}),
+    ...(containerStartDeltaSec !== undefined ? { containerStartDeltaSec } : {}),
+  };
+}
+
+export const _audioSyncTestConstants = {
+  SAMPLE_RATE,
+  WINDOW_SEC,
+  INITIAL_WINDOW_FRACTIONS,
+  EXTRA_WINDOW_FRACTIONS,
+  MIN_AGREEING_WINDOWS,
+  MAX_CLUSTER_SPREAD_SEC,
+};

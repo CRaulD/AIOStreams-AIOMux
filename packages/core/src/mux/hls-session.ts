@@ -45,8 +45,36 @@ import {
   type HlsVideoSourceSegment,
 } from './hls-video-index.js';
 import { detectAvOffsetSec } from './av-sync.js';
+import { detectDubOffsetSec } from './audio-sync.js';
 
 const CACHE_VERSION = 2;
+/** Bumped when a cached sync result must be re-evaluated (dub-track alignment). */
+const SYNC_OFFSET_CACHE_VERSION = 2;
+const DUB_SYNC_TIMEOUT_MS = 8_000;
+/** Error code carried across sanitized errors when a donor cut is unusable. */
+export const MUX_SYNC_INCOMPATIBLE_CODE = 'MUX_SYNC_INCOMPATIBLE';
+
+export class MuxSyncIncompatibleError extends Error {
+  readonly code = MUX_SYNC_INCOMPATIBLE_CODE;
+  readonly role = 'audio' as const;
+  constructor(
+    message = 'audio donor cut is incompatible with the video timeline'
+  ) {
+    super(message);
+    this.name = 'MuxSyncIncompatibleError';
+  }
+}
+
+export function isSyncIncompatibleError(
+  error: unknown
+): error is Error & { code: typeof MUX_SYNC_INCOMPATIBLE_CODE; role: 'audio' } {
+  return (
+    error instanceof MuxSyncIncompatibleError ||
+    (!!error &&
+      typeof error === 'object' &&
+      (error as { code?: unknown }).code === MUX_SYNC_INCOMPATIBLE_CODE)
+  );
+}
 const TARGET_SECONDS = 5;
 /** First segment is cut at the first keyframe >= this so playback starts on fewer bytes. */
 const FIRST_SEGMENT_SECONDS = 2;
@@ -208,6 +236,8 @@ interface CacheMetadata {
   lastAccess: number;
   /** Detected or configured A/V timeline offset (`audioTime = videoTime + audioOffsetSec`). */
   audioOffsetSec?: number;
+  /** Sync pipeline version that produced `audioOffsetSec`; missing = legacy. */
+  syncVersion?: number;
 }
 
 interface PersistState {
@@ -375,14 +405,33 @@ function canonicalHeaders(headers: Record<string, string>): [string, string][] {
   return [...byName.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-type SyncOffsetCacheState = 'ok' | 'timeout';
+type SyncOffsetCacheState = 'ok' | 'timeout' | 'incompatible';
 
 interface SyncOffsetCacheEntry {
   offsetSec: number;
   incompatibleCut?: boolean;
-  /** `ok` (including confirmed incompatible cut) or short-lived `timeout`. Missing = legacy ok. */
+  /** `ok`, short-lived `timeout`, or a confirmed unusable pair. Missing = legacy. */
   state?: SyncOffsetCacheState;
+  /** Version of the sync pipeline that produced this entry. */
+  syncVersion?: number;
+  /** Cross-release frame alignment before the dub-track correction. */
+  videoOffsetSec?: number;
+  /** Measured delay of the target-language track relative to its reference track. */
+  dubOffsetSec?: number;
+  /** False when the donor had no usable reference track or audio alignment was inconclusive. */
+  dubVerified?: boolean;
+  dubConfidence?: number;
   updatedAt: number;
+}
+
+interface CombinedSyncDetection {
+  offsetSec: number;
+  confidence?: number;
+  incompatibleCut?: boolean;
+  videoOffsetSec?: number;
+  dubOffsetSec?: number;
+  dubVerified?: boolean;
+  dubConfidence?: number;
 }
 
 const SYNC_OFFSET_CACHE_MAX = 500;
@@ -427,7 +476,16 @@ function parseSyncOffsetRows(
     if (
       rawEntry.state !== undefined &&
       rawEntry.state !== 'ok' &&
-      rawEntry.state !== 'timeout'
+      rawEntry.state !== 'timeout' &&
+      rawEntry.state !== 'incompatible'
+    ) {
+      continue;
+    }
+    // Legacy "ok" offsets predate dub-track alignment; re-evaluate them once so
+    // releases with a delayed dub track (e.g. Dune) pick up the correction.
+    if (
+      rawEntry.state !== 'timeout' &&
+      rawEntry.syncVersion !== SYNC_OFFSET_CACHE_VERSION
     ) {
       continue;
     }
@@ -436,6 +494,24 @@ function parseSyncOffsetRows(
       updatedAt: rawEntry.updatedAt,
       ...(rawEntry.incompatibleCut === true ? { incompatibleCut: true } : {}),
       ...(rawEntry.state ? { state: rawEntry.state } : {}),
+      ...(typeof rawEntry.videoOffsetSec === 'number' &&
+      Number.isFinite(rawEntry.videoOffsetSec)
+        ? { videoOffsetSec: rawEntry.videoOffsetSec }
+        : {}),
+      ...(typeof rawEntry.dubOffsetSec === 'number' &&
+      Number.isFinite(rawEntry.dubOffsetSec)
+        ? { dubOffsetSec: rawEntry.dubOffsetSec }
+        : {}),
+      ...(typeof rawEntry.dubVerified === 'boolean'
+        ? { dubVerified: rawEntry.dubVerified }
+        : {}),
+      ...(typeof rawEntry.dubConfidence === 'number' &&
+      Number.isFinite(rawEntry.dubConfidence)
+        ? { dubConfidence: rawEntry.dubConfidence }
+        : {}),
+      ...(rawEntry.syncVersion === SYNC_OFFSET_CACHE_VERSION
+        ? { syncVersion: SYNC_OFFSET_CACHE_VERSION }
+        : {}),
     };
     if (now - entry.updatedAt <= syncOffsetCacheTtlMs(entry)) {
       map.set(row[0], entry);
@@ -558,11 +634,13 @@ function copyInputErrorMeta(target: Error, source: unknown): Error {
     role?: unknown;
     resolvedUrl?: unknown;
     finalUrl?: unknown;
+    code?: unknown;
   };
   const tagged = target as Error & {
     role?: InputRole;
     resolvedUrl?: string;
     finalUrl?: string;
+    code?: string;
   };
   const role = errorInputRole(source);
   if (role) tagged.role = role;
@@ -571,6 +649,9 @@ function copyInputErrorMeta(target: Error, source: unknown): Error {
   }
   if (typeof record.finalUrl === 'string') {
     tagged.finalUrl = record.finalUrl;
+  }
+  if (typeof record.code === 'string') {
+    tagged.code = record.code;
   }
   return target;
 }
@@ -649,6 +730,7 @@ function parseMetadata(raw: string): CacheMetadata | null {
   if (!Array.isArray(meta.keyframes) || !meta.keyframes.every(isFiniteNumber)) return null;
   if (!Array.isArray(meta.segments)) return null;
   if (meta.audioOffsetSec !== undefined && !isFiniteNumber(meta.audioOffsetSec)) return null;
+  if (meta.syncVersion !== undefined && !isFiniteNumber(meta.syncVersion)) return null;
   if (Math.abs(meta.cuts[meta.cuts.length - 1] - meta.duration) > 1e-3) return null;
   const segments: SegmentMeta[] = [];
   for (let i = 0; i < meta.segments.length; i++) {
@@ -681,6 +763,9 @@ function parseMetadata(raw: string): CacheMetadata | null {
     lastAccess: meta.lastAccess,
     ...(isFiniteNumber(meta.audioOffsetSec)
       ? { audioOffsetSec: meta.audioOffsetSec }
+      : {}),
+    ...(isFiniteNumber(meta.syncVersion)
+      ? { syncVersion: meta.syncVersion }
       : {}),
   };
 }
@@ -2530,17 +2615,31 @@ class HlsSessionImpl implements HlsSession {
 }
 
 function nextSyncOffsetCacheEntry(
-  detected: { offsetSec: number; incompatibleCut?: boolean } | null
+  detected: CombinedSyncDetection | null
 ): SyncOffsetCacheEntry {
   if (detected === null) {
     // Short-lived negative cache so every reopen does not wait for the same
-    // stalled detection; a confirmed 0 (including an incompatible cut) is ok.
+    // stalled detection. Incompatible cuts get their own persistent state so
+    // later opens reject the donor immediately.
     return { offsetSec: 0, state: 'timeout', updatedAt: Date.now() };
   }
   return {
     offsetSec: detected.offsetSec,
     ...(detected.incompatibleCut ? { incompatibleCut: true } : {}),
-    state: 'ok',
+    ...(detected.videoOffsetSec !== undefined
+      ? { videoOffsetSec: detected.videoOffsetSec }
+      : {}),
+    ...(detected.dubOffsetSec !== undefined
+      ? { dubOffsetSec: detected.dubOffsetSec }
+      : {}),
+    ...(detected.dubVerified !== undefined
+      ? { dubVerified: detected.dubVerified }
+      : {}),
+    ...(detected.dubConfidence !== undefined
+      ? { dubConfidence: detected.dubConfidence }
+      : {}),
+    syncVersion: SYNC_OFFSET_CACHE_VERSION,
+    state: detected.incompatibleCut ? 'incompatible' : 'ok',
     updatedAt: Date.now(),
   };
 }
@@ -2548,7 +2647,7 @@ function nextSyncOffsetCacheEntry(
 /** Persist a detection outcome for future opens without touching the live session's offset. */
 async function writeSyncOutcomeForFutureOpens(
   ctx: SessionContext,
-  detected: { offsetSec: number; incompatibleCut?: boolean } | null
+  detected: CombinedSyncDetection | null
 ): Promise<void> {
   await withLock(ctx.root, async () => {
     if (ctx.lifetime.signal.aborted) return;
@@ -2576,6 +2675,7 @@ async function applyConfirmedOffsetBeforeSession(
       ? fresh.audioOffsetSec
       : 0;
     fresh.audioOffsetSec = offsetSec;
+    fresh.syncVersion = SYNC_OFFSET_CACHE_VERSION;
     if (!sameOffsetSec(previousOffset, offsetSec) && fresh.bytes > 0) {
       await rm(path.join(ctx.dir, 'segments'), { recursive: true, force: true }).catch(() => undefined);
       for (const seg of fresh.segments) {
@@ -2589,6 +2689,35 @@ async function applyConfirmedOffsetBeforeSession(
     return { fresh, rev };
   });
   // Durability barrier before the session is exposed.
+  await flushPersist(ctx.root, ctx.key, applied.rev);
+  return applied.fresh;
+}
+
+/**
+ * Drop an offset produced by an older sync pipeline, together with segments
+ * cut at that offset, so the release cache or detection can run again.
+ */
+async function dropStaleSyncOffset(
+  ctx: SessionContext,
+  meta: CacheMetadata
+): Promise<CacheMetadata> {
+  const applied = await withLock(ctx.root, async () => {
+    const fresh = ctx.root.metaByKey.get(ctx.key) ?? meta;
+    ctx.root.metaByKey.set(ctx.key, fresh);
+    fresh.audioOffsetSec = undefined;
+    fresh.syncVersion = undefined;
+    if (fresh.bytes > 0) {
+      await rm(path.join(ctx.dir, 'segments'), { recursive: true, force: true }).catch(() => undefined);
+      for (const seg of fresh.segments) {
+        seg.bytes = 0;
+        seg.offsetSec = undefined;
+      }
+      fresh.bytes = 0;
+      setKeyBytes(ctx.root, ctx.key, 0);
+    }
+    const rev = schedulePersistLocked(ctx.root, ctx.key);
+    return { fresh, rev };
+  });
   await flushPersist(ctx.root, ctx.key, applied.rev);
   return applied.fresh;
 }
@@ -2694,6 +2823,16 @@ async function prepareContent(
       };
       await commitNewMetadata(ctx, meta);
     }
+    // Offsets persisted by an older sync pipeline predate dub-track alignment.
+    // Drop them together with segments cut at the stale offset so the release
+    // cache or auto-sync runs again.
+    if (
+      ctx.explicitAudioOffsetSec === undefined &&
+      typeof meta.audioOffsetSec === 'number' &&
+      meta.syncVersion !== SYNC_OFFSET_CACHE_VERSION
+    ) {
+      meta = await dropStaleSyncOffset(ctx, meta);
+    }
     // Resolve A/V timeline offset: explicit > cached in index.json > release sync-offsets.json > frame-based auto-sync
     // (only when video and audio durations differ by > 1s, so matching pairs add 0 ms).
     const cachedReleaseSync =
@@ -2708,6 +2847,19 @@ async function prepareContent(
       ctx.audioOffsetSec = ctx.explicitAudioOffsetSec;
     } else if (typeof meta.audioOffsetSec === 'number' && Number.isFinite(meta.audioOffsetSec)) {
       ctx.audioOffsetSec = meta.audioOffsetSec;
+    } else if (
+      cachedReleaseSync &&
+      (cachedReleaseSync.state === 'incompatible' ||
+        cachedReleaseSync.incompatibleCut === true)
+    ) {
+      logger.warn(
+        {
+          cachedAt: cachedReleaseSync.updatedAt,
+          offsetSec: cachedReleaseSync.offsetSec,
+        },
+        'HLS auto-sync cached donor is incompatible'
+      );
+      throw new MuxSyncIncompatibleError();
     } else if (cachedReleaseSync?.state === 'timeout') {
       ctx.audioOffsetSec = 0;
       logger.info(
@@ -2746,7 +2898,7 @@ async function prepareContent(
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
       const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
-      const runDetection = (signal: AbortSignal) =>
+      const runVideoDetection = (signal: AbortSignal) =>
         detectAvOffsetSec({
           video:
             ctx.hlsVideoSegments && ctx.hlsVideoProxy
@@ -2766,6 +2918,53 @@ async function prepareContent(
           timeoutMs: detectionLimitMs,
           signal,
         }).catch(() => null);
+      // Audio-only alignment runs in parallel with the video probes: if the
+      // donor has an original-language track, its shared music/effects bed tells
+      // whether the dubbed track itself is late relative to the picture.
+      const runDubDetection = (signal: AbortSignal) =>
+        detectDubOffsetSec({
+          audioUrl: ctx.audioUrl,
+          audioTrackIndex: ctx.audioTrackIndex,
+          durationSec: audioDurationSec,
+          timeoutMs: Math.min(detectionLimitMs, DUB_SYNC_TIMEOUT_MS),
+          signal,
+        }).catch(() => null);
+      const combineDetection = (
+        video: Awaited<ReturnType<typeof detectAvOffsetSec>>,
+        dub: Awaited<ReturnType<typeof detectDubOffsetSec>>
+      ): CombinedSyncDetection | null => {
+        if (!video) return null;
+        if (video.incompatibleCut) {
+          return {
+            offsetSec: 0,
+            confidence: video.confidence,
+            incompatibleCut: true,
+            videoOffsetSec: video.offsetSec,
+          };
+        }
+        const dubOffsetSec = dub ? Math.round(dub.offsetSec * 1000) / 1000 : 0;
+        const total =
+          Math.round((video.offsetSec + dubOffsetSec) * 1000) / 1000;
+        return {
+          offsetSec: total,
+          confidence: video.confidence,
+          videoOffsetSec: video.offsetSec,
+          ...(dub
+            ? {
+                dubOffsetSec,
+                dubVerified: true,
+                dubConfidence: dub.confidence,
+              }
+            : { dubVerified: false }),
+        };
+      };
+      const runDetection = async (signal: AbortSignal) => {
+        const [video, dub] = await Promise.all([
+          runVideoDetection(signal),
+          runDubDetection(signal),
+        ]);
+        return combineDetection(video, dub);
+      };
       // The short critical wait may probe right away; when it does not settle in
       // time the probe is cancelled and re-run only after the first segment is
       // served, so two cold ffmpegs never fight over the VM during first play.
@@ -2790,7 +2989,7 @@ async function prepareContent(
         if (waitTimer) clearTimeout(waitTimer);
       });
       const logOutcome = (
-        detected: { offsetSec: number; confidence?: number; incompatibleCut?: boolean } | null,
+        detected: CombinedSyncDetection | null,
         deferred: boolean
       ): void => {
         logger.info(
@@ -2801,6 +3000,10 @@ async function prepareContent(
             offsetSec: detected?.offsetSec ?? 0,
             confidence: detected?.confidence,
             incompatibleCut: detected?.incompatibleCut,
+            videoOffsetSec: detected?.videoOffsetSec,
+            dubOffsetSec: detected?.dubOffsetSec,
+            dubVerified: detected?.dubVerified,
+            dubConfidence: detected?.dubConfidence,
             deferred,
           },
           'HLS auto-sync result'
@@ -2810,8 +3013,21 @@ async function prepareContent(
       if (outcome.settled) {
         const detected = outcome.detected;
         const offsetSec = detected?.offsetSec ?? 0;
-        ctx.audioOffsetSec = offsetSec;
         logOutcome(detected, false);
+        if (detected?.incompatibleCut) {
+          // Persist the rejection before failing this open so later opens skip
+          // this donor immediately and can promote a confirmed backup.
+          try {
+            await writeSyncOutcomeForFutureOpens(ctx, detected);
+          } catch (error) {
+            logger.warn(
+              { error: safeMessage(error, ctx) },
+              'HLS incompatible donor could not be persisted'
+            );
+          }
+          throw new MuxSyncIncompatibleError();
+        }
+        ctx.audioOffsetSec = offsetSec;
         try {
           // Only persist audioOffsetSec when detection succeeded so a timeout
           // never permanently pins offset=0 in index.json for future opens.
@@ -2855,6 +3071,9 @@ async function prepareContent(
                 detected: detected !== null,
                 offsetSec: detected?.offsetSec ?? 0,
                 incompatibleCut: detected?.incompatibleCut,
+                videoOffsetSec: detected?.videoOffsetSec,
+                dubOffsetSec: detected?.dubOffsetSec,
+                dubVerified: detected?.dubVerified,
               },
               'HLS auto-sync cached for next open'
             );

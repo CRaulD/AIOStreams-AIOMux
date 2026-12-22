@@ -1,6 +1,7 @@
 import { after, before, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -8,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -118,6 +120,62 @@ function startOrigin(
 
 function createSession(videoUrl: string, audioUrl: string): string {
   return muxRegistry.create(videoUrl, audioUrl, undefined, undefined, 0);
+}
+
+/**
+ * Seed the release sync cache with a confirmed incompatible entry for the
+ * session's current audio donor, mirroring buildSyncCacheKey() in mux.ts.
+ */
+function seedIncompatibleSyncEntry(
+  audioUrl: string,
+  audioFilename: string
+): string {
+  const key = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'video.mp4',
+        160,
+        new URL(audioUrl).host,
+        audioFilename,
+        160,
+        0,
+      ])
+    )
+    .digest('hex');
+  const dir = join(cacheDir, 'follow-seek');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'sync-offsets.json');
+  let rows: unknown[] = [];
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    if (Array.isArray(parsed)) rows = parsed;
+  } catch {
+    // first entry in this cache
+  }
+  rows = rows.filter((row) => !(Array.isArray(row) && row[0] === key));
+  rows.push([
+    key,
+    {
+      offsetSec: 0,
+      state: 'incompatible',
+      incompatibleCut: true,
+      syncVersion: 2,
+      updatedAt: Date.now(),
+    },
+  ]);
+  writeFileSync(file, JSON.stringify(rows));
+  return key;
+}
+
+function configureSyncIdentity(
+  session: NonNullable<ReturnType<typeof muxRegistry.get>>,
+  audioFilename: string
+): void {
+  session.videoFilename = 'video.mp4';
+  session.videoDurationSec = 16;
+  session.audioFilename = audioFilename;
+  session.audioDurationSec = 16;
+  session.audioTrackIndex = 0;
 }
 
 function createHlsPendingSession(videoUrl: string, audioUrl: string): string {
@@ -233,6 +291,7 @@ before(async () => {
   const bodies = new Map<string, Buffer>([
     ['/video.mp4', Buffer.concat([readFileSync(videoFile), pad])],
     ['/audio.m4a', Buffer.concat([readFileSync(audioFile), pad])],
+    ['/audio-backup.m4a', Buffer.concat([readFileSync(audioFile), pad])],
     ['/combined.mp4', Buffer.concat([readFileSync(combinedFile), pad])],
   ]);
   rangedOrigin = await startOrigin(bodies, true);
@@ -423,6 +482,77 @@ it(
 );
 
 it(
+  'rejects a cached incompatible donor with a retryable 503 instead of playing at offset 0',
+  { timeout: 120_000 },
+  async () => {
+    const id = createSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    const session = muxRegistry.get(id)!;
+    configureSyncIdentity(session, 'primary-incompatible.m4a');
+    seedIncompatibleSyncEntry(session.audioUrl, 'primary-incompatible.m4a');
+
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 503);
+    assert.equal(playlist.headers.get('retry-after'), '2');
+    assert.match(playlist.headers.get('cache-control') ?? '', /no-store/);
+    const body = (await playlist.json()) as {
+      code?: string;
+      retryable?: boolean;
+    };
+    assert.equal(body.code, 'MUX_SYNC_INCOMPATIBLE');
+    assert.equal(body.retryable, true);
+    assert.equal(
+      muxRegistry.get(id)?.audioUrl,
+      rangedOrigin.url('/audio.m4a'),
+      'the incompatible donor must not be swapped or dropped silently'
+    );
+  }
+);
+
+it(
+  'promotes a backup audio donor when the primary donor is sync-incompatible',
+  { timeout: 120_000 },
+  async () => {
+    const id = createSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    const session = muxRegistry.get(id)!;
+    configureSyncIdentity(session, 'primary-incompatible.m4a');
+    seedIncompatibleSyncEntry(session.audioUrl, 'primary-incompatible.m4a');
+    session.backupAudios = [
+      {
+        url: rangedOrigin.url('/audio-backup.m4a'),
+        trackIndex: 0,
+        filename: 'backup-audio.m4a',
+        durationSec: 16,
+      },
+    ];
+
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    const text = await playlist.text();
+    assert.match(text, /#EXT-X-PLAYLIST-TYPE:VOD/);
+    assert.match(text, /#EXT-X-ENDLIST/);
+    assert.equal(
+      session.audioUrl,
+      rangedOrigin.url('/audio-backup.m4a'),
+      'the incompatible primary donor must be replaced by the backup'
+    );
+    assert.equal(session.audioFilename, 'backup-audio.m4a');
+    assert.equal(session.backupAudios?.length, 0);
+
+    const segment = await fetch(`${baseUrl}/${id}/segment/0.ts`);
+    assert.equal(segment.status, 200);
+    const body = Buffer.from(await segment.arrayBuffer());
+    assert.ok(body.length > 0);
+    assert.equal(body[0], 0x47);
+  }
+);
+
+it(
   'promotes backup video when the primary video URL fails during follow-seek open',
   { timeout: 120_000 },
   async () => {
@@ -554,6 +684,52 @@ it('promotes at most one backup per role per session and never touches the other
   );
   assert.equal(session.videoUrl, 'https://cdn.example/video-2.mkv');
   assert.equal(session.backupVideos.length, 1);
+});
+
+it('walks the whole audio backup queue on sync-incompatible donors only', async () => {
+  const { MUX_SYNC_INCOMPATIBLE_CODE } = await import('@aiostreams/core');
+  const id = createSession(
+    'https://video.example/primary.mkv',
+    'https://audio.example/primary.m4a'
+  );
+  const session = muxRegistry.get(id)!;
+  session.backupAudios = [
+    { url: 'https://cdn.example/audio-2.m4a', trackIndex: 0, filename: 'd2.mkv' },
+    { url: 'https://cdn.example/audio-3.m4a', trackIndex: 1, filename: 'd3.mkv' },
+  ];
+  session.audioFilename = 'd1.mkv';
+  const incompatible = Object.assign(
+    new Error('audio donor cut is incompatible with the video timeline'),
+    { role: 'audio', code: MUX_SYNC_INCOMPATIBLE_CODE }
+  );
+  assert.equal(tryPromoteBackup(session, incompatible, id, 0), true);
+  assert.equal(session.audioUrl, 'https://cdn.example/audio-2.m4a');
+  assert.equal(session.audioFilename, 'd2.mkv');
+  assert.equal(tryPromoteBackup(session, incompatible, id, 0), true);
+  assert.equal(session.audioUrl, 'https://cdn.example/audio-3.m4a');
+  assert.equal(session.audioFilename, 'd3.mkv');
+  assert.equal(session.audioTrackIndex, 1);
+  assert.equal(session.backupAudios?.length, 0);
+  assert.equal(
+    tryPromoteBackup(session, incompatible, id, 0),
+    false,
+    'an exhausted queue must fail instead of looping'
+  );
+
+  // Ordinary audio errors keep the one-promotion-per-role guard.
+  const otherId = createSession(
+    'https://video.example/primary.mkv',
+    'https://audio.example/primary.m4a'
+  );
+  const other = muxRegistry.get(otherId)!;
+  other.backupAudios = [
+    { url: 'https://cdn.example/audio-2.m4a', trackIndex: 0 },
+    { url: 'https://cdn.example/audio-3.m4a', trackIndex: 0 },
+  ];
+  const transient = Object.assign(new Error('audio 503'), { role: 'audio' });
+  assert.equal(tryPromoteBackup(other, transient, otherId, 0), true);
+  assert.equal(tryPromoteBackup(other, transient, otherId, 0), false);
+  assert.equal(other.backupAudios?.length, 1);
 });
 
 it('never promotes or consumes backups on abort/disconnect errors', () => {

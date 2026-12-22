@@ -9,6 +9,8 @@ import {
   createHlsCacheFromEnv,
   createHlsIndex,
   createHlsSession,
+  isSyncIncompatibleError,
+  MUX_SYNC_INCOMPATIBLE_CODE,
   generateHlsSegment,
   muxHlsCacheDir,
   muxHlsCacheMaxBytes,
@@ -98,6 +100,8 @@ function promoteBackupAudio(
   session.audioHeaders = next.headers;
   session.audioTrackIndex = next.trackIndex ?? session.audioTrackIndex;
   session.audioDurationSec = next.durationSec;
+  // Keep the cache/sync key tied to the promoted donor when it is known.
+  if (next.filename) session.audioFilename = next.filename;
   markPromotion(session, 'audio');
   logger.warn(
     { sessionId, reason, filename: String(filename), role: 'audio' },
@@ -206,7 +210,11 @@ export function tryPromoteBackup(
   }
   if (role) {
     const reason = safeError(error);
-    if (promotionUsed(session, role)) {
+    // A confirmed sync-incompatible audio donor may walk the whole backup
+    // queue: each donor is a different cut, not a transient retry loop.
+    const walkAudioQueue =
+      role === 'audio' && isSyncIncompatibleError(error);
+    if (promotionUsed(session, role) && !walkAudioQueue) {
       logger.info(
         { sessionId, role, reason },
         'Stream Merge backup promotion skipped; already used for role'
@@ -529,6 +537,21 @@ function hlsError(
   operation: string
 ): void {
   const detail = safeError(error);
+  if (isSyncIncompatibleError(error)) {
+    logger.warn(
+      { sessionId, err: detail },
+      `HLS ${operation} rejected: no compatible audio donor`
+    );
+    if (res.destroyed || res.headersSent) return;
+    res.set('retry-after', '2');
+    res.status(503).set('cache-control', 'no-store').json({
+      error:
+        'No compatible audio donor is available for this video; try again shortly or choose another stream',
+      code: MUX_SYNC_INCOMPATIBLE_CODE,
+      retryable: true,
+    });
+    return;
+  }
   logger.error({ sessionId, err: detail }, `HLS ${operation} failed`);
   if (res.destroyed) return;
   if (error instanceof HlsCopyError) {
@@ -915,6 +938,15 @@ async function getOrOpenFollowSeekSession(
         }
       }
     } catch (error) {
+      if (isSyncIncompatibleError(error)) {
+        // The caller must surface a retryable failure (or use another stream)
+        // rather than fall through to the stateless offset-0 path.
+        logger.warn(
+          { sessionId, err: safeError(error) },
+          'HLS follow-seek rejected all audio donors for an incompatible cut'
+        );
+        throw error;
+      }
       logger.warn(
         { sessionId, err: safeError(error) },
         'HLS follow-seek unavailable; using the stateless HLS index'
@@ -1307,10 +1339,18 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
   // Without a known follow session, the stateless path below is unchanged.
   let follow = hlsFollowSessions.get(sessionId) ?? null;
   if (!follow) {
-    const opening = hlsFollowOpening.get(sessionId);
-    if (opening) follow = await opening;
-    else if (hlsFollowKnown.has(sessionId)) {
-      follow = await getOrOpenFollowSeekSession(sessionId, session, true);
+    try {
+      const opening = hlsFollowOpening.get(sessionId);
+      if (opening) follow = await opening;
+      else if (hlsFollowKnown.has(sessionId)) {
+        follow = await getOrOpenFollowSeekSession(sessionId, session, true);
+      }
+    } catch (error) {
+      if (isSyncIncompatibleError(error)) {
+        hlsError(res, sessionId, error, `segment ${rawIndex} opening`);
+        return;
+      }
+      throw error;
     }
   }
   if (follow) {
@@ -1399,7 +1439,20 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
             sendCapacityDenial(res, sessionId, readmitted);
             return;
           }
-          follow = await getOrOpenFollowSeekSession(sessionId, session, true);
+          try {
+            follow = await getOrOpenFollowSeekSession(sessionId, session, true);
+          } catch (openError) {
+            if (isSyncIncompatibleError(openError)) {
+              hlsError(
+                res,
+                sessionId,
+                openError,
+                `segment ${rawIndex} delivery`
+              );
+              return;
+            }
+            throw openError;
+          }
           if (!follow) break;
           continue;
         }
