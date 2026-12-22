@@ -31,7 +31,13 @@ const MIN_AGREEING_WINDOWS = 3;
 const MAX_CLUSTER_SPREAD_SEC = 0.03;
 /** Frames either side of the best lag that do not count as a rival peak. */
 const PEAK_GUARD_FRAMES = 8;
-const DEFAULT_DUB_SYNC_TIMEOUT_MS = 8_000;
+const DEFAULT_DUB_SYNC_TIMEOUT_MS = 14_000;
+/**
+ * One window can hit a slow CDN seek and need more than the old 5s cap; keep
+ * the per-window attempt bounded so a stalled window still leaves time for the
+ * extra windows to supply the third agreeing result.
+ */
+const WINDOW_TIMEOUT_MS = 7_000;
 
 export interface DetectDubOffsetOptions {
   /** Full release file containing the target-language audio track. */
@@ -821,6 +827,11 @@ export async function detectDubOffsetSec(
   }
   const maxStart = Math.max(0, usableDuration - WINDOW_SEC - 0.5);
   const windows: WindowCandidates[] = [];
+  const failedWindows: Array<{
+    startSec: number;
+    elapsedMs: number;
+    reason: string;
+  }> = [];
   const runRound = async (
     starts: number[],
     concurrency: number
@@ -832,6 +843,7 @@ export async function detectDubOffsetSec(
         if (index >= starts.length) return;
         const left = remainingMs();
         if (left <= 250 || options.signal?.aborted) return;
+        const windowStartedAt = Date.now();
         try {
           const result = await analyzeWindow(
             options.audioUrl,
@@ -839,12 +851,27 @@ export async function detectDubOffsetSec(
             reference.relativeAudioIndex,
             starts[index],
             WINDOW_SEC,
-            Math.min(left, 5_000),
+            Math.min(left, WINDOW_TIMEOUT_MS),
             options.signal
           );
           if (result.candidates.length > 0) windows.push(result);
-        } catch {
+          else {
+            failedWindows.push({
+              startSec: starts[index],
+              elapsedMs: Date.now() - windowStartedAt,
+              reason: 'no_candidates',
+            });
+          }
+        } catch (error) {
           // Transient window failure: other windows still contribute.
+          failedWindows.push({
+            startSec: starts[index],
+            elapsedMs: Date.now() - windowStartedAt,
+            reason:
+              error instanceof Error
+                ? error.message.slice(0, 80)
+                : 'window_failed',
+          });
         }
       }
     };
@@ -868,6 +895,16 @@ export async function detectDubOffsetSec(
     aggregated = aggregateResults(windows);
   }
   const allCandidates = windows.flatMap((window) => window.candidates);
+  const failedLog =
+    failedWindows.length > 0
+      ? {
+          failedWindows: failedWindows.map((f) => ({
+            startSec: Math.round(f.startSec * 10) / 10,
+            elapsedMs: f.elapsedMs,
+            reason: f.reason,
+          })),
+        }
+      : {};
   if (!aggregated) {
     logger.info(
       {
@@ -875,6 +912,7 @@ export async function detectDubOffsetSec(
         referenceTrackIndex: reference.relativeAudioIndex,
         containerStartDeltaSec,
         windows: allCandidates.map(compactWindow),
+        ...failedLog,
         elapsedMs: Date.now() - started,
       },
       'A/V dub auto-sync inconclusive'
@@ -894,6 +932,7 @@ export async function detectDubOffsetSec(
       referenceLanguage: reference.language,
       containerStartDeltaSec,
       windows: allCandidates.map(compactWindow),
+      ...failedLog,
       elapsedMs,
     },
     'A/V dub auto-sync detected'

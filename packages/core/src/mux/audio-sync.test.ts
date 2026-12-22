@@ -310,6 +310,9 @@ describe('dubbed audio track auto-sync', () => {
   let baseUrl = '';
   let donorDubMp4 = Buffer.alloc(0);
   let videoBodyMp4 = Buffer.alloc(0);
+  let stallNextSeek = false;
+  let stalledRequests = 0;
+  let stallPathRequests = 0;
 
   before(async () => {
     mock.method(SettingsRepository, 'getAll', async () => []);
@@ -368,6 +371,26 @@ describe('dubbed audio track auto-sync', () => {
         return;
       }
       if (pathname === '/donor-dub.mp4') {
+        serveRangedBuffer(req, res, donorDubMp4, 'video/mp4');
+        return;
+      }
+      if (pathname === '/donor-dub-stall.mp4') {
+        stallPathRequests++;
+        const range = String(req.headers.range ?? '');
+        const seekMatch = /^bytes=(\d+)-/.exec(range);
+        const start = seekMatch ? Number(seekMatch[1]) : 0;
+        // The first three range requests belong to ffprobe probing the file;
+        // only delay a later window seek so the probe itself still completes.
+        if (stallNextSeek && stallPathRequests > 3 && start > 0) {
+          stallNextSeek = false;
+          stalledRequests++;
+          setTimeout(() => {
+            if (!res.destroyed) {
+              serveRangedBuffer(req, res, donorDubMp4, 'video/mp4');
+            }
+          }, 5_500);
+          return;
+        }
         serveRangedBuffer(req, res, donorDubMp4, 'video/mp4');
         return;
       }
@@ -526,6 +549,32 @@ describe('dubbed audio track auto-sync', () => {
       Math.abs(result.offsetSec - 0.2) <= 0.03,
       `expected ~0.2s, got ${result.offsetSec}s`
     );
+  });
+
+  it('keeps verifying when one initial window stalls on a slow seek', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    stallNextSeek = true;
+    stalledRequests = 0;
+    stallPathRequests = 0;
+    try {
+      const result = await detectDubOffsetSec({
+        audioUrl: `${baseUrl}/donor-dub-stall.mp4`,
+        audioTrackIndex: 1,
+        durationSec: 12,
+        timeoutMs: 14_000,
+      });
+      assert.equal(stalledRequests, 1, 'expected the stalled seek request');
+      assert.ok(result, 'expected a verified offset after the slow window');
+      assert.ok(
+        Math.abs(result.offsetSec - 0.2) <= 0.03,
+        `expected ~0.2s, got ${result.offsetSec}s`
+      );
+    } finally {
+      stallNextSeek = false;
+    }
   });
 
   it('adds the dub delay to the video alignment in an HLS session', async (t) => {

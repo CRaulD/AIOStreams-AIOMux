@@ -50,7 +50,10 @@ import { detectDubOffsetSec } from './audio-sync.js';
 const CACHE_VERSION = 2;
 /** Bumped when a cached sync result must be re-evaluated (dub-track alignment). */
 const SYNC_OFFSET_CACHE_VERSION = 3;
-const DUB_SYNC_TIMEOUT_MS = 8_000;
+// The dub probe shares the 18s video-alignment budget: 8s was exhausting the
+// initial round when one CDN seek stalled, so a second agreeing window could
+// not complete. 14s leaves time for a retried extra window without adding wait.
+const DUB_SYNC_TIMEOUT_MS = 14_000;
 /** Error code carried across sanitized errors when a donor cut is unusable. */
 export const MUX_SYNC_INCOMPATIBLE_CODE = 'MUX_SYNC_INCOMPATIBLE';
 
