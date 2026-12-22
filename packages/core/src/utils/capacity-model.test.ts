@@ -11,6 +11,7 @@ import {
   estimateAdditionalScreens,
   estimatePresetConfig,
   estimateScenarioCapacity,
+  estimateStaggeredCapacity,
   presetEquivalentSessions,
 } from './capacity-model.js';
 
@@ -527,5 +528,54 @@ describe('capacity model', () => {
       ),
       'cpu'
     );
+  });
+
+  it('estimates staggered simultaneous screens (N steady + 1 startup burst)', () => {
+    const budget = computeCapacityBudget({
+      cpuCores: 2,
+      memoryTotalBytes: 12 * 1024 ** 3,
+      memoryBaselineBytes: 300 * 1024 ** 2,
+      diskFreeBytes: 34 * 1024 ** 3,
+      uplinkMbps: null,
+    });
+    const uhd = estimateStaggeredCapacity(defaultPreset, budget, {
+      qualityTier: '2160p',
+      includeBandwidth: false,
+    });
+    const hd = estimateStaggeredCapacity(defaultPreset, budget, {
+      qualityTier: '1080p',
+      includeBandwidth: false,
+    });
+    // N steady forecasts + one guard startup reserve (0.1 core scaled by
+    // profile and quality) against the CPU safe/raw pools.
+    assert.equal(uhd.safeScreens, 4);
+    assert.equal(uhd.rawScreens, 6);
+    assert.equal(uhd.bottleneck, 'cpu');
+    assert.equal(hd.safeScreens, 10);
+    assert.equal(hd.rawScreens, 14);
+
+    // Configured uplink caps 4K by bandwidth when tighter than CPU.
+    const netBudget = computeCapacityBudget({
+      cpuCores: 8,
+      memoryTotalBytes: 16 * 1024 ** 3,
+      diskFreeBytes: 200 * 1024 ** 3,
+      uplinkMbps: 60,
+    });
+    const netUhd = estimateStaggeredCapacity(defaultPreset, netBudget, {
+      qualityTier: '2160p',
+      includeBandwidth: true,
+    });
+    assert.equal(netUhd.safeScreens, 1);
+    assert.equal(netUhd.rawScreens, 1);
+    assert.equal(netUhd.bottleneck, 'bandwidth');
+
+    // Optional hard cap clamps both safe and raw screens.
+    const capped = estimateStaggeredCapacity(defaultPreset, budget, {
+      qualityTier: '1080p',
+      includeBandwidth: false,
+      maxPlaybacks: 4,
+    });
+    assert.equal(capped.safeScreens, 4);
+    assert.equal(capped.rawScreens, 4);
   });
 });

@@ -679,6 +679,94 @@ export function capacityBottleneckForLoad(
   return bottleneck ?? budget.bottleneck;
 }
 
+export interface StaggeredCapacityEstimate {
+  /** Whole simultaneous screens inside the safe reserve (N steady + 1 startup burst). */
+  safeScreens: number;
+  /** Whole simultaneous screens before 100% of the limiting resource. */
+  rawScreens: number;
+  /** Resource that reaches its ceiling first for staggered playback. */
+  bottleneck: CapacityResource | null;
+}
+
+/**
+ * Realistic simultaneous screen ceiling assuming staggered playback starts:
+ * all N screens pay steady-state resource cost, while only 1 screen at a time
+ * pays the ~15s startup CPU burst above steady state.
+ */
+export function estimateStaggeredCapacity(
+  preset: CapacityPresetLike | undefined,
+  budget: CapacityBudget,
+  options: {
+    qualityTier?: CapacityQualityTier;
+    includeBandwidth?: boolean;
+    reserve?: number;
+    maxPlaybacks?: number;
+  } = {}
+): StaggeredCapacityEstimate {
+  const tier = options.qualityTier ?? capacityQualityTier(preset ?? {});
+  const forecast = capacityForecastForPreset(preset, tier);
+  // Use the same ~15s startup CPU reserve the guard adds on admission.
+  const startupExtraCpu = Math.max(0, forecast.startupCpu);
+  const reserve = normalizeCapacityReserve(options.reserve ?? budget.reserve);
+  const keep = 1 - reserve;
+  const includeBandwidth =
+    options.includeBandwidth ?? budget.bandwidthConfigured;
+  const hardCap =
+    typeof options.maxPlaybacks === 'number' &&
+    Number.isFinite(options.maxPlaybacks) &&
+    options.maxPlaybacks > 0
+      ? Math.floor(options.maxPlaybacks)
+      : Infinity;
+
+  let safeScreens = Infinity;
+  let rawScreens = Infinity;
+  let bottleneck: CapacityResource | null = null;
+
+  for (const resource of CAPACITY_RESOURCES) {
+    if (resource === 'bandwidth' && !includeBandwidth) continue;
+    const rawPool = budget.resources[resource]?.rawPool;
+    if (
+      typeof rawPool !== 'number' ||
+      !Number.isFinite(rawPool) ||
+      rawPool <= 0
+    ) {
+      continue;
+    }
+    const steady = forecast.steady[resource];
+    if (!Number.isFinite(steady) || steady <= 0) continue;
+
+    const extra = resource === 'cpu' ? startupExtraCpu : 0;
+    const safePool = rawPool * keep;
+    const resRaw =
+      rawPool + 1e-9 < steady + extra
+        ? 0
+        : Math.floor((rawPool - extra) / steady + 1e-9);
+    const resSafe =
+      safePool + 1e-9 < steady + extra
+        ? 0
+        : Math.floor((safePool - extra) / steady + 1e-9);
+
+    if (
+      resSafe < safeScreens ||
+      (resSafe === safeScreens && resRaw < rawScreens)
+    ) {
+      safeScreens = resSafe;
+      rawScreens = resRaw;
+      bottleneck = resource;
+    }
+  }
+
+  if (!Number.isFinite(safeScreens) || !Number.isFinite(rawScreens)) {
+    return { safeScreens: 0, rawScreens: 0, bottleneck: budget.bottleneck };
+  }
+
+  return {
+    safeScreens: Math.max(0, Math.min(safeScreens, rawScreens, hardCap)),
+    rawScreens: Math.max(0, Math.min(rawScreens, hardCap)),
+    bottleneck: bottleneck ?? budget.bottleneck,
+  };
+}
+
 /** Public capacity payload shared by the endpoint and the configuration UI. */
 export interface AiomuxCapacityHardware {
   source: 'cgroup-v2' | 'cgroup-v1' | 'host';
