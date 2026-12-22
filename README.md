@@ -113,7 +113,9 @@ openssl rand -hex 32
 (Windows PowerShell: `-join ((0..31) | ForEach-Object { '{0:x2}' -f (Get-Random -Minimum 0 -Maximum 255) })`)
 
 The AIOMux flags (`STREAM_MERGE_ENABLED`, `STREAM_MERGE_BEST_OF_BOTH`, `MUX_ENABLED`,
-`MUX_HLS_ENABLED`, `MUX_HLS_PREFETCH`) are already enabled in the sample.
+`MUX_HLS_ENABLED`, `MUX_HLS_PREFETCH`) are already enabled in the sample. The optional
+capacity panel and admission guard (`AIOMUX_CAPACITY_ENABLED`, `AIOMUX_GUARD_ENABLED`)
+are off by default — see [Server capacity and guard](docs/AIOMux.md#server-capacity-and-guard).
 Never commit or share your `.env`.
 
 ### 3. Start the container
@@ -194,6 +196,8 @@ The essentials enabled by the sample `.env`:
 | `MUX_HLS_ENABLED` | off | Enables HLS playback mode. |
 | `MUX_HLS_PREFETCH` | off | Pre-warms confirmed HLS sessions and next-episode indexes. |
 | `MUX_HLS_SYNC_WAIT_MS` | `13000` | Server default first-open sync wait budget in ms (max `14000`); used by presets on **Server default**, while each preset profile can set its own wait. `0` restores the legacy 2s wait. |
+| `AIOMUX_CAPACITY_ENABLED` | off | Shows the **Server capacity** panel and `GET /api/v1/aiomux/capacity` (sanitized snapshot from the real server/container limits). Off keeps the route as a `404`. |
+| `AIOMUX_GUARD_ENABLED` | off | Enforces the safe simultaneous-session budget before selection/probing and HLS playback, returning fixed diagnostic cards and `503` responses when full. Off keeps legacy behavior. |
 
 ---
 

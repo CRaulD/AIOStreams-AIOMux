@@ -16,6 +16,9 @@ import {
   muxHlsPrefetchAhead,
   streamMergeBestOfBothEnabled,
   streamMergeSelectionTimeoutMs,
+  capacityGuard,
+  type CapacityDenial,
+  type CapacityLease,
   HlsCopyError,
   type HlsIndex,
   type HlsInput,
@@ -672,6 +675,60 @@ const hlsFollowEpochs = new Map<string, number>();
 /** Mux sessions that previously opened a follow-seek worker (idle reopen marker). */
 const hlsFollowKnown = new Set<string>();
 
+/**
+ * Playback leases held per active follow-seek session. A lease is acquired
+ * before opening ffmpeg and released when the session closes, idles out or
+ * its mux session expires. Listing/probing reservations live in the guard as
+ * a separate load, so a card selection never masquerades as a playback.
+ */
+const hlsPlaybackLeases = new Map<string, CapacityLease>();
+
+function releaseHlsPlaybackLease(sessionId: string): void {
+  const lease = hlsPlaybackLeases.get(sessionId);
+  if (!lease) return;
+  hlsPlaybackLeases.delete(sessionId);
+  capacityGuard.release(lease);
+}
+
+async function ensureHlsPlaybackLease(
+  sessionId: string,
+  session: MuxSession
+): Promise<{ ok: true } | CapacityDenial> {
+  if (!capacityGuard.enforcementEnabled()) return { ok: true };
+  // A close in progress releases the old lease; wait for it before deciding.
+  const closing = hlsFollowClosures.get(sessionId);
+  if (closing) await closing.catch(() => undefined);
+  if (hlsPlaybackLeases.has(sessionId)) return { ok: true };
+  const admission = capacityGuard.acquirePlayback(session.streamMerge?.preset, {
+    kind: 'session',
+    sessionId,
+    presetId: session.streamMerge?.presetId,
+  });
+  if (!admission.ok) {
+    logger.warn(
+      { sessionId, reason: admission.code },
+      'HLS playback blocked by AIOMux capacity guard'
+    );
+    return admission;
+  }
+  hlsPlaybackLeases.set(sessionId, admission.lease);
+  return { ok: true };
+}
+
+function sendCapacityDenial(
+  res: Response,
+  sessionId: string,
+  denial: CapacityDenial
+): void {
+  if (res.headersSent || res.destroyed) return;
+  if (denial.retryable) res.set('retry-after', '2');
+  res.status(503).set('cache-control', 'no-store').json({
+    error: denial.description,
+    code: denial.code,
+    retryable: denial.retryable,
+  });
+}
+
 /** Track an in-flight playback request; streaming responses only close on res close. */
 function beginHlsFollowActivity(sessionId: string, res: Response): void {
   const now = Date.now();
@@ -901,6 +958,7 @@ function closeHlsSession(sessionId: string): Promise<void> {
     if (hlsFollowClosures.get(sessionId) === closing) {
       hlsFollowClosures.delete(sessionId);
     }
+    releaseHlsPlaybackLease(sessionId);
     const activity = hlsFollowActivity.get(sessionId);
     if (!activity || activity.inFlight === 0) {
       hlsFollowActivity.delete(sessionId);
@@ -952,6 +1010,24 @@ export async function sweepIdleHlsSessions(now = Date.now()): Promise<void> {
       hlsFollowActivity.delete(sessionId);
     }
   }
+  // Release reservations for expired mux sessions and for stateless/idle
+  // requests that are no longer backed by a follow-seek worker.
+  for (const sessionId of [...hlsPlaybackLeases.keys()]) {
+    if (!muxRegistry.peek(sessionId)) {
+      releaseHlsPlaybackLease(sessionId);
+      continue;
+    }
+    if (
+      !hlsFollowSessions.has(sessionId) &&
+      !hlsFollowOpening.has(sessionId) &&
+      !hlsFollowClosures.has(sessionId)
+    ) {
+      const activity = hlsFollowActivity.get(sessionId);
+      if (!activity || activity.inFlight === 0) {
+        releaseHlsPlaybackLease(sessionId);
+      }
+    }
+  }
 }
 
 /** Test/diagnostic hook: number of live follow-seek sessions. */
@@ -980,6 +1056,9 @@ export async function closeAllHlsSessions(): Promise<void> {
   const pending = [...hlsFollowOpening.values()];
   if (pending.length === 0) {
     await Promise.allSettled([...hlsFollowClosures.values()]);
+    for (const sessionId of [...hlsPlaybackLeases.keys()]) {
+      releaseHlsPlaybackLease(sessionId);
+    }
     hlsFollowActivity.clear();
     hlsFollowKnown.clear();
     return;
@@ -993,6 +1072,9 @@ export async function closeAllHlsSessions(): Promise<void> {
     )
   );
   await Promise.allSettled([...hlsFollowClosures.values()]);
+  for (const sessionId of [...hlsPlaybackLeases.keys()]) {
+    releaseHlsPlaybackLease(sessionId);
+  }
   hlsFollowActivity.clear();
   hlsFollowKnown.clear();
 }
@@ -1095,8 +1177,34 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
   if (!routeSession) return;
   if (res.destroyed) return;
   const { sessionId, session } = routeSession;
-  beginHlsFollowActivity(sessionId, res);
   const warmOnly = req.query.warm === '1';
+  if (warmOnly) {
+    // Warm preload is listing-side work: hold a request lease only while the
+    // preload runs, never a session lease for the whole idle-close window.
+    const admission = capacityGuard.acquirePlayback(
+      session.streamMerge?.preset,
+      {
+        kind: 'request',
+        sessionId,
+        presetId: session.streamMerge?.presetId,
+      }
+    );
+    if (!admission.ok) {
+      sendCapacityDenial(res, sessionId, admission);
+      return;
+    }
+    const release = () => capacityGuard.release(admission.lease);
+    res.once('close', release);
+    res.once('finish', release);
+  } else {
+    const admission = await ensureHlsPlaybackLease(sessionId, session);
+    if (!admission.ok) {
+      sendCapacityDenial(res, sessionId, admission);
+      return;
+    }
+    if (res.destroyed) return;
+  }
+  beginHlsFollowActivity(sessionId, res);
   const abort = new AbortController();
   const onClientClose = () => abort.abort();
   res.on('close', onClientClose);
@@ -1157,6 +1265,12 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
   if (!routeSession) return;
   if (res.destroyed) return;
   const { sessionId, session } = routeSession;
+  const admission = await ensureHlsPlaybackLease(sessionId, session);
+  if (!admission.ok) {
+    sendCapacityDenial(res, sessionId, admission);
+    return;
+  }
+  if (res.destroyed) return;
   beginHlsFollowActivity(sessionId, res);
   const rawIndex = String(req.params.n);
   if (!/^\d+$/.test(rawIndex)) {
@@ -1279,6 +1393,11 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
           tryPromoteBackup(session, error, sessionId, rawIndex)
         ) {
           await closeHlsSession(sessionId);
+          const readmitted = await ensureHlsPlaybackLease(sessionId, session);
+          if (!readmitted.ok) {
+            sendCapacityDenial(res, sessionId, readmitted);
+            return;
+          }
           follow = await getOrOpenFollowSeekSession(sessionId, session, true);
           if (!follow) break;
           continue;

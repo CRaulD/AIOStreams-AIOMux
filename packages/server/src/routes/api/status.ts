@@ -136,6 +136,8 @@ const statusInfo = async (): Promise<StatusResponse> => {
       configSessionsEnabled: appConfig.api.configSessionsEnabled !== false,
       streamMerge: {
         available: process.env.STREAM_MERGE_ENABLED === '1',
+        capacityEnabled: process.env.AIOMUX_CAPACITY_ENABLED === '1',
+        guardEnabled: process.env.AIOMUX_GUARD_ENABLED === '1',
       },
       forced: {
         proxy: {

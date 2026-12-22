@@ -15,6 +15,7 @@ import {
 } from './api';
 import { fetchDocsChangelog } from './changelog';
 import type {
+  AiomuxCapacitySnapshot,
   CommunityItemMine,
   CommunityItemPublic,
   CommunityKind,
@@ -34,6 +35,16 @@ export const statusQuery = queryOptions({
   staleTime: 60_000,
   retry: false,
 });
+
+export const aiomuxCapacityQuery = (enabled: boolean) =>
+  queryOptions({
+    queryKey: ['aiomux-capacity'] as const,
+    queryFn: () => api<AiomuxCapacitySnapshot>('/aiomux/capacity'),
+    enabled,
+    staleTime: 5_000,
+    refetchInterval: enabled ? 10_000 : false,
+    retry: false,
+  });
 
 export const docsChangelogQuery = queryOptions({
   queryKey: ['docs-changelog'] as const,

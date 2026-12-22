@@ -20,6 +20,13 @@ import {
 } from './index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from './hls-session.js';
 import {
+  aiomuxGuardEnabled,
+  capacityDiagnosticMessage,
+  capacityGuard,
+  type CapacityDiagnosticCode,
+  type CapacityLease,
+} from './capacity-guard.js';
+import {
   resolveStreamMergeHlsConfig,
   snapshotStreamMergePreset,
   streamMergeCardName,
@@ -583,6 +590,82 @@ export function buildServerOrHlsMergeStream(
   };
 }
 
+/**
+ * Non-playable diagnostic card emitted when the capacity guard blocks a preset
+ * or its selection fails for operational reasons. It carries no donor URL,
+ * headers or session id, so it can never start playback or leak the stream.
+ */
+export function buildDiagnosticMergeStream(
+  preset: StreamMergePreset,
+  label: string,
+  pinToTop: boolean,
+  card: StreamMergeCardSnapshot,
+  code: CapacityDiagnosticCode
+): ParsedStream {
+  const message = capacityDiagnosticMessage(code);
+  const name = streamMergeCardName(card.presetName);
+  const addon = streamMergeAddon(pinToTop);
+  return {
+    id: `stream-merge-diagnostic-${preset.id}`,
+    type: 'http',
+    indexer: 'streammerge',
+    url: undefined,
+    filename: name,
+    parsedFile: {
+      audioChannels: [],
+      visualTags: [],
+      audioTags: [],
+      languages: [label],
+    },
+    addon: {
+      ...addon,
+      name,
+      formatPassthrough: true,
+    },
+    streamMergeOrigin: {
+      mode: 'diagnostic',
+      label,
+      ...presetOriginFields(card),
+      diagnostic: {
+        code: message.code,
+        title: message.title,
+        description: message.description,
+        retryable: message.retryable,
+      },
+    },
+    originalName: name,
+    originalDescription:
+      `⚠️ ${message.title}\n${message.description}\n\n` +
+      `Diagnostic card · ${message.code}${message.retryable ? ' · retryable' : ''}`,
+    // Never copy donor metadata or playback affordances into a diagnostic card.
+    service: undefined,
+    proxied: undefined,
+    requestHeaders: undefined,
+    responseHeaders: undefined,
+    failoverVariants: undefined,
+    passthrough: undefined,
+    preloading: undefined,
+    nzbUrl: undefined,
+    infoUrl: undefined,
+    releaseKey: undefined,
+    servers: undefined,
+    rarUrls: undefined,
+    zipUrls: undefined,
+    '7zipUrls': undefined,
+    tgzUrls: undefined,
+    tarUrls: undefined,
+    ytId: undefined,
+    externalUrl: undefined,
+    otherBehaviorHints: undefined,
+    notWebReady: true,
+    message: undefined,
+    error: undefined,
+    size: undefined,
+    duration: undefined,
+    bitrate: undefined,
+  } as unknown as ParsedStream;
+}
+
 const warmedHlsSessions = new Set<string>();
 
 /** Warm URL for the follow-seek session (server route is `/mux/:sessionId/index.m3u8`). */
@@ -1036,6 +1119,7 @@ export interface StreamMergePresetInjectionOptions {
 
 type PresetInjectionOutcome =
   | { kind: 'card'; card: ParsedStream; index: number }
+  | { kind: 'diagnostic'; card: ParsedStream; index: number }
   | { kind: 'native'; videoId: string; index: number }
   | null;
 
@@ -1159,7 +1243,49 @@ export async function injectStreamMergePresetStreams(
       return null;
     }
 
+    const guardEnabled = aiomuxGuardEnabled();
+    let selectionLease: CapacityLease | undefined;
+    const diagnosticOutcome = (
+      code: CapacityDiagnosticCode
+    ): PresetInjectionOutcome =>
+      guardEnabled
+        ? {
+            kind: 'diagnostic',
+            card: buildDiagnosticMergeStream(
+              preset,
+              label,
+              pinToTop,
+              card,
+              code
+            ),
+            index,
+          }
+        : null;
+    const admitSelection = (requireFfmpeg: boolean): PresetInjectionOutcome => {
+      if (!guardEnabled) return null;
+      const admission = capacityGuard.acquireSelection(preset, {
+        presetId: preset.id,
+        requireFfmpeg,
+      });
+      if (!admission.ok) {
+        logger.warn(
+          {
+            presetId: preset.id,
+            presetName: preset.name,
+            language: label,
+            reason: admission.code,
+          },
+          'Stream Merge preset blocked by capacity guard before selection'
+        );
+        return diagnosticOutcome(admission.code);
+      }
+      selectionLease = admission.lease;
+      return null;
+    };
+
     if (mode === 'client') {
+      const blocked = admitSelection(false);
+      if (blocked) return blocked;
       try {
         const refreshedCandidates = options.refreshStreams
           ? await refreshCandidates()
@@ -1218,7 +1344,10 @@ export async function injectStreamMergePresetStreams(
           },
           'client Stream Merge preset selection failed, skipping injection'
         );
-        return null;
+        return diagnosticOutcome('server_error');
+      } finally {
+        capacityGuard.release(selectionLease);
+        selectionLease = undefined;
       }
     }
 
@@ -1267,66 +1396,81 @@ export async function injectStreamMergePresetStreams(
         preset: snapshotStreamMergePreset(preset),
         hls,
       };
-      sessionId = muxRegistry.createPending(
-        async () => {
-          try {
-            // The candidate list was just fetched when the wait-budget path
-            // starts selection; refreshing here would only burn the budget.
-            const refreshedCandidates =
-              options.refreshStreams && !useFreshListDirectly
-                ? await refreshCandidates()
-                : baseCandidates;
-            const selectionTimeoutMs =
-              options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs();
-            const workTimeoutMs =
-              options.selectionTimeoutMs === undefined
-                ? selectionTimeoutMs + SELECTION_WORK_GRACE_MS
-                : selectionTimeoutMs;
-            const selectFrom = (candidates: ParsedStream[]) =>
-              selectMuxPairAsync(candidates, {
-                ...selectionOptions,
-                timeoutMs: workTimeoutMs,
-                waitBudgetMs: options.waitBudgetMs,
-                parallelAudioPrewarm: true,
-              });
-            const startedAt = Date.now();
-            let pair = await selectFrom(refreshedCandidates);
-            if (
-              !pair &&
-              options.selectionTimeoutMs === undefined &&
-              Date.now() - startedAt < SELECTION_RETRY_MAX_FIRST_MS
-            ) {
-              await new Promise((r) => setTimeout(r, SELECTION_RETRY_DELAY_MS));
-              if (isHlsPlaybackActive()) {
-                await waitForHlsIdle(8_000);
+      const blocked = admitSelection(true);
+      if (blocked) return blocked;
+      const selectionLeaseForWork = selectionLease;
+      try {
+        sessionId = muxRegistry.createPending(
+          async () => {
+            try {
+              // The candidate list was just fetched when the wait-budget path
+              // starts selection; refreshing here would only burn the budget.
+              const refreshedCandidates =
+                options.refreshStreams && !useFreshListDirectly
+                  ? await refreshCandidates()
+                  : baseCandidates;
+              const selectionTimeoutMs =
+                options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs();
+              const workTimeoutMs =
+                options.selectionTimeoutMs === undefined
+                  ? selectionTimeoutMs + SELECTION_WORK_GRACE_MS
+                  : selectionTimeoutMs;
+              const selectFrom = (candidates: ParsedStream[]) =>
+                selectMuxPairAsync(candidates, {
+                  ...selectionOptions,
+                  timeoutMs: workTimeoutMs,
+                  waitBudgetMs: options.waitBudgetMs,
+                  parallelAudioPrewarm: true,
+                });
+              const startedAt = Date.now();
+              let pair = await selectFrom(refreshedCandidates);
+              if (
+                !pair &&
+                options.selectionTimeoutMs === undefined &&
+                Date.now() - startedAt < SELECTION_RETRY_MAX_FIRST_MS
+              ) {
+                await new Promise((r) =>
+                  setTimeout(r, SELECTION_RETRY_DELAY_MS)
+                );
+                if (isHlsPlaybackActive()) {
+                  await waitForHlsIdle(8_000);
+                }
+                const retryCandidates = options.refreshStreams
+                  ? await refreshCandidates().catch(() => refreshedCandidates)
+                  : refreshedCandidates;
+                pair = await selectFrom(retryCandidates);
               }
-              const retryCandidates = options.refreshStreams
-                ? await refreshCandidates().catch(() => refreshedCandidates)
-                : refreshedCandidates;
-              pair = await selectFrom(retryCandidates);
+              entry.selectedPair = pair;
+              if (pair && entry.sessionId) {
+                warmConfirmedHlsSession(baseUrl, entry.sessionId, hls.prefetch);
+              }
+              if (
+                !pair &&
+                reuseKey &&
+                selectionReuseCache.get(reuseKey) === entry
+              ) {
+                selectionReuseCache.delete(reuseKey);
+              }
+              return pair;
+            } catch (error) {
+              if (reuseKey && selectionReuseCache.get(reuseKey) === entry) {
+                selectionReuseCache.delete(reuseKey);
+              }
+              throw error;
+            } finally {
+              // Keep the reservation for the whole background selection, even
+              // after the listing wait budget returns a diagnostic card.
+              capacityGuard.release(selectionLeaseForWork);
             }
-            entry.selectedPair = pair;
-            if (pair && entry.sessionId) {
-              warmConfirmedHlsSession(baseUrl, entry.sessionId, hls.prefetch);
-            }
-            if (
-              !pair &&
-              reuseKey &&
-              selectionReuseCache.get(reuseKey) === entry
-            ) {
-              selectionReuseCache.delete(reuseKey);
-            }
-            return pair;
-          } catch (error) {
-            if (reuseKey && selectionReuseCache.get(reuseKey) === entry) {
-              selectionReuseCache.delete(reuseKey);
-            }
-            throw error;
-          }
-        },
-        true,
-        snapshot
-      );
+          },
+          true,
+          snapshot
+        );
+      } catch (error) {
+        capacityGuard.release(selectionLeaseForWork);
+        throw error;
+      }
+      selectionLease = undefined;
       entry.sessionId = sessionId;
       reuseEntry = entry;
       if (reuseKey) rememberSelection(reuseKey, entry);
@@ -1410,7 +1554,7 @@ export async function injectStreamMergePresetStreams(
           },
           'Stream Merge preset selection errored within list wait budget, skipping injection'
         );
-        return null;
+        return diagnosticOutcome('server_error');
       }
 
       logger.info(
@@ -1424,7 +1568,7 @@ export async function injectStreamMergePresetStreams(
         },
         'Stream Merge preset list wait budget elapsed without a confirmed pair, skipping injection while selection continues in background'
       );
-      return null;
+      return diagnosticOutcome('selection_timeout');
     }
 
     logger.info(
@@ -1443,8 +1587,12 @@ export async function injectStreamMergePresetStreams(
   const outcomes = await Promise.all(visible.map(runPreset));
   const cardEntries = outcomes
     .filter(
-      (entry): entry is Extract<PresetInjectionOutcome, { kind: 'card' }> =>
-        entry?.kind === 'card'
+      (
+        entry
+      ): entry is Extract<
+        PresetInjectionOutcome,
+        { kind: 'card' | 'diagnostic' }
+      > => entry?.kind === 'card' || entry?.kind === 'diagnostic'
     )
     .sort((a, b) => a.index - b.index);
   const nativePinIds = new Set(

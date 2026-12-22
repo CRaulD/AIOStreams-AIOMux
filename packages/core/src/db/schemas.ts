@@ -1691,13 +1691,30 @@ export const ParsedFileSchema = z.object({
 
 /** Origin of the two donors behind an AIOMux (Stream Merge) card. */
 export const StreamMergeOriginSchema = z.object({
-  mode: z.enum(['confirmed', 'pending']).optional(),
+  mode: z.enum(['confirmed', 'pending', 'diagnostic']).optional(),
   /** Requested language label, e.g. "Portuguese (Brazil)". */
   label: z.string().nullable().optional(),
   /** Preset that produced this card (multi-preset configs only). */
   presetId: z.string().optional(),
   presetName: z.string().optional(),
   presetIndex: z.number().int().optional(),
+  /** Safe, fixed diagnostic attached to a non-playable AIOMux card. */
+  diagnostic: z
+    .object({
+      code: z.enum([
+        'server_memory',
+        'server_cpu',
+        'session_limit',
+        'disk_full',
+        'ffmpeg_unavailable',
+        'selection_timeout',
+        'server_error',
+      ]),
+      title: z.string(),
+      description: z.string(),
+      retryable: z.boolean(),
+    })
+    .optional(),
   video: z
     .object({
       addonName: z.string().nullable().optional(),
@@ -2284,7 +2301,11 @@ const StatusResponseSchema = z.object({
     /** Whether "stay signed in" is offered when loading a configuration. */
     configSessionsEnabled: z.boolean(),
     /** Stream Merge feature availability (admin-visible boolean only). */
-    streamMerge: z.object({ available: z.boolean() }),
+    streamMerge: z.object({
+      available: z.boolean(),
+      capacityEnabled: z.boolean().optional(),
+      guardEnabled: z.boolean().optional(),
+    }),
     forced: z.object({
       proxy: z.object({
         enabled: z.boolean().or(z.null()),

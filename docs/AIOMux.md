@@ -73,6 +73,43 @@ These switches apply to every preset and card:
 - **Pin cards to the top** — places the cards above the other streams in preset order. With it off, cards keep the positions the global sorter gives them, refilled in preset order.
 - **Only show merged cards** — hides every original stream and lists only the confirmed cards in preset order. A title with no confirmed pair can end up with no playable streams.
 
+### Server capacity and guard
+
+Optional and off by default; with the flags off, every legacy behavior above is preserved. Both flags are server-side environment variables (`=1` to enable).
+
+- **`AIOMUX_CAPACITY_ENABLED=1`** exposes `GET /api/v1/aiomux/capacity` (a sanitized JSON snapshot: hardware summary, raw/safe session budget, bottleneck, reserve, live playback/selection load — no URLs, tokens, paths or IPs) and the **Server capacity** panel in the AIOMux tab. The route is a `404` while the flag is off.
+- **`AIOMUX_GUARD_ENABLED=1`** enforces that budget before preset selection/probing and before opening or serving an HLS playback session. The panel can be shown without enforcement; the guard works with or without the panel.
+
+#### Model
+
+Capacity is expressed in **simultaneous Balanced · 1080p equivalent sessions** (`1.0 eq.`), estimated from the real server/container limits (cgroup v2, cgroup v1, or a host fallback when AIOMux runs bare-metal — never the browser's hardware):
+
+- Per-resource raw ceilings: CPU `floor(cores / 0.5)`, RAM `floor((total − process baseline) / 64 MiB)`, playback cache/disk `floor(free / 128 MiB)`, and bandwidth `floor(AIOMUX_UPLINK_MBPS / 12)` only when `AIOMUX_UPLINK_MBPS` is set. **Without the uplink variable, bandwidth is not evaluated ("Bandwidth not configured") instead of guessed.**
+- `N_bruto` (raw sessions) is the **minimum** of those ceilings; the bottleneck is the resource that sets it. `N_seguro` (safe sessions) is `floor(N_bruto × (1 − reserve))`, with a 25% default reserve (`AIOMUX_CAPACITY_RESERVE_PERCENT`, clamped 0–60%) for the OS and AIOStreams.
+- Each preset's cost is converted to equivalent sessions: `eq = max(cost[resource] / refCost[resource])`, excluding bandwidth when the uplink is not configured. Profile weights (Eco ≈ 0.85, Balanced = 1.0, Fast ≈ 1.6, default ≈ 1.2, custom derived from its read rate/prefetch/background/cache settings) and quality tiers (1080p = 1.0, 1440p, 2160p) multiply the reference costs.
+- A hidden preset contributes **zero** load (no card, probing or playback). Visible presets are counted for the configuration estimate; listing/probing reservations are tracked separately from playback (HLS) reservations.
+- The numbers come from a conservative estimate calibrated on a 2 vCPU / 12 GB ARM64 container (stream copy, 1080p and 4K synthetic media, 1–3 concurrent sessions). Real capacity varies with source bitrate, seek behaviour and audio/video layout; treat the numbers as a planning guide, not a hard measurement.
+
+#### Panel, bar and diagnostics
+
+- The panel shows the colored bar in estimated simultaneous plays: green `0..N_seguro`, amber `N_seguro+1..N_bruto`, red above `N_bruto`. A sky marker shows the current visible configuration; a white marker shows live playback equivalent sessions. Each visible preset row shows its equivalent load and a Low/Medium/High tag; hidden presets show Hidden.
+- When the guard denies work, the preset still gets a card for its slot, but it is **not playable** (no media URL, no HLS session): fixed safe copy, `AIOMux · <name>` title, `Diagnostic card · <code>` and `streamMergeOrigin.mode = "diagnostic"`. Operational codes only: `server_memory`, `server_cpu`, `session_limit`, `disk_full`, `ffmpeg_unavailable` (not retryable), `selection_timeout` (the list wait budget elapsed; selection keeps running in the background and a refresh reuses it) and `server_error`. A normal absence of video/audio simply yields no card, as before.
+- HLS playlist/segment requests blocked by the guard return `503` with `Retry-After: 2` and a safe JSON body `{ "error": "<fixed copy>", "code": "<diagnostic code>", "retryable": <boolean> }`.
+- Leases are synchronous and released in `finally`; a playback lease lasts as long as its follow-seek HLS session and is released on close, idle close, session expiry or shutdown. The legacy stateless path and `?warm=1` preload hold a request-scoped lease only while the request is in flight.
+
+#### Out-of-memory handling
+
+An OOM-killed request cannot report its own failure, so the guard combines proactive admission with after-the-fact detection: it reads the cgroup OOM kill counter (v2 `memory.events`, v1 `memory.oom_control`), persists it in `capacity-oom-state.json` under the HLS cache directory (override with `AIOMUX_OOM_STATE_FILE`), and when the counter grows it marks a recent OOM for `AIOMUX_OOM_COOLDOWN_MS` (default 10 minutes). During the cooldown the temporary budget is halved (`floor(N_seguro × 0.5)`) and denials use `server_memory`; the panel shows a "Recent out-of-memory event" warning. A counter lower than the persisted value means the container was recreated/restarted, so it resets without pretending an OOM happened. Without a readable cgroup counter, OOM status is reported as unavailable.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `AIOMUX_CAPACITY_ENABLED` | off | Enables `GET /api/v1/aiomux/capacity` and the **Server capacity** panel. |
+| `AIOMUX_GUARD_ENABLED` | off | Enforces the safe budget for preset selection/probing and HLS playback; emits diagnostic cards and `503` responses. Off preserves legacy behavior. |
+| `AIOMUX_CAPACITY_RESERVE_PERCENT` | `25` | Safety margin for the OS/AIOStreams (clamped 0–60). |
+| `AIOMUX_UPLINK_MBPS` | unset | Optional uplink ceiling in Mbps; without it bandwidth is not evaluated. |
+| `AIOMUX_OOM_COOLDOWN_MS` | `600000` | Temporary half-budget window after a detected OOM (10 minutes). |
+| `AIOMUX_OOM_STATE_FILE` | `<HLS cache dir>/capacity-oom-state.json` | Persisted OOM counter state (keep it on a persistent volume if the container is recreated). |
+
 ## Requirements
 
 - **Docker (recommended):** the published image already includes `ffmpeg` and `ffprobe` — nothing to install on the host.
@@ -104,3 +141,9 @@ With `STREAM_MERGE_BEST_OF_BOTH` unset/`0`, the legacy selection, card, wait and
 | `MUX_HLS_IDLE_CLOSE_MS` | `20000` | Server default idle milliseconds before an unused HLS session is closed; presets can override it in their profile (Custom: 10–120s). |
 | `MUX_HLS_CACHE_MAX_BYTES` | `5 GiB` | Global HLS cache ceiling. Every per-session cache request is clamped to this value. |
 | `MUX_HLS_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Minimum free disk space before forcing HLS cache eviction. |
+| `AIOMUX_CAPACITY_ENABLED` | off | Enables the capacity endpoint and the **Server capacity** panel. |
+| `AIOMUX_GUARD_ENABLED` | off | Enforces the capacity budget with diagnostic cards and guarded HLS playback. |
+| `AIOMUX_CAPACITY_RESERVE_PERCENT` | `25` | Reserve for OS/AIOStreams (0–60). |
+| `AIOMUX_UPLINK_MBPS` | unset | Optional uplink ceiling in Mbps. |
+| `AIOMUX_OOM_COOLDOWN_MS` | `600000` | Half-budget cooldown after a detected OOM. |
+| `AIOMUX_OOM_STATE_FILE` | `<HLS cache dir>/capacity-oom-state.json` | Persisted OOM counter state. |

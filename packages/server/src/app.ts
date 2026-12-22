@@ -22,6 +22,7 @@ import {
   mediaInfoApi,
   communityApi,
   reportsApi,
+  aiomuxApi,
 } from './routes/api/index.js';
 import {
   configure,
@@ -165,6 +166,7 @@ apiRouter.use('/dashboard', dashboardApi);
 apiRouter.use('/usenet', usenetApi);
 apiRouter.use('/jellyfin', jellyfinApi);
 apiRouter.use('/sabnzbd', sabnzbdRouter);
+apiRouter.use('/aiomux', aiomuxApi);
 apiRouter.use('/newznab', createNabRouter('newznab'));
 apiRouter.use('/torznab', createNabRouter('torznab'));
 apiRouter.use((req, res) => {

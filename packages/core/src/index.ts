@@ -26,6 +26,9 @@ export * from './jellyfin/index.js';
 export * from './sync/index.js';
 export * from './mux/index.js';
 export * from './mux/hls.js';
+export * from './mux/capacity-probe.js';
+export * from './mux/capacity-guard.js';
+export * from './utils/capacity-model.js';
 export {
   createHlsSession,
   muxHlsPrefetchAhead,

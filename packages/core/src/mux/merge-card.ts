@@ -105,7 +105,8 @@ export async function formatStreamForDisplay(
       }
     : await formatter.format(mergeDisplayStream(stream));
   const origin = stream.streamMergeOrigin;
-  if (!origin) return formatted;
+  // Diagnostic cards carry fixed, safe copy and have no media origins to add.
+  if (!origin || origin.mode === 'diagnostic') return formatted;
   return {
     name: formatted.name,
     description: appendOriginLines(formatted.description, origin) ?? '',
