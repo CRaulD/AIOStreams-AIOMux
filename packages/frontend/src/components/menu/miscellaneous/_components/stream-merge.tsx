@@ -468,19 +468,15 @@ export function StreamMergeCard() {
       toast.error(`At most ${STREAM_MERGE_MAX_PRESETS} presets can be saved.`);
       return;
     }
-    const source = presets.find((preset) => preset.enabled) ?? presets[0];
     const id = nextPresetId(presets);
     const enabled = visibleCount < STREAM_MERGE_MAX_VISIBLE_PRESETS;
-    const copy = source
-      ? structuredClone(source)
-      : defaultPreset(id, 'New preset', enabled);
-    copy.id = id;
-    copy.name = uniquePresetName('New preset', presets);
-    copy.enabled = enabled;
-    if (!copy.filters) copy.filters = emptyFilters();
-    if (!copy.hls) copy.hls = defaultHls();
+    const preset = defaultPreset(
+      id,
+      uniquePresetName('New preset', presets),
+      enabled
+    );
     update((draft) => {
-      draft.presets.push(copy);
+      draft.presets.push(preset);
     });
     if (!enabled) {
       toast.info(

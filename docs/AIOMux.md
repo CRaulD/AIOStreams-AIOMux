@@ -41,7 +41,7 @@ When AIOMux is enabled, it always builds its own donor pool independently from A
 
 - **Presets** lists every saved preset (up to 5). Drag a row to change the card order; the order of the list is the order of the cards in Stremio.
 - The switch on each row controls whether the preset is shown as a card. At most 3 presets can be shown at once; turning on a fourth shows an error toast. A hidden preset keeps its position in the list and produces no card.
-- Row actions let you edit, duplicate or delete a preset. Duplicating inserts the copy right after the original, **Add preset** clones the first shown preset and appends it to the end, and the last remaining preset cannot be deleted. Deleting or hiding a preset leaves the others in place.
+- Row actions let you edit, duplicate or delete a preset. Duplicating inserts the copy right after the original, **Add preset** creates a fresh preset with default settings and appends it to the end, and the last remaining preset cannot be deleted. Deleting or hiding a preset leaves the others in place.
 - Click a preset name (or the edit action) to open its editor, split into four groups:
   - **General** — name (card title `AIOMux · <name>`), Show as a card and Language.
   - **HLS playback** — the playback profile for this preset (see below).
