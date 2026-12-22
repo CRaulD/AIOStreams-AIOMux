@@ -133,7 +133,7 @@ The first run pulls the image. The container includes a healthcheck and exposes 
    `http://localhost:3000/stremio/configure`).
 2. Add your debrid/service credentials and addons as usual.
 3. Open the **AIOMux** tab. Under **Presets**, add or edit presets (up to 5 saved, up to 3
-   shown as cards); each preset sets its name, mode, audio language, video/audio addons, pool
+   shown as cards); each preset sets its name, audio language, video/audio addons, pool
    filters and HLS playback profile. Drag presets to change the card order, then use **Card
    display** to enable AIOMux and choose whether cards are pinned to the top and whether only
    merged cards are listed. AIOMux always uses its own donor pool when enabled, regardless of

@@ -118,18 +118,6 @@ const BUCKET_HELP: Record<BucketKey, string> = {
     'Preferred only adds ranking weight; it does not exclude other values, and the order inside the list does not matter.',
 };
 
-const MODE_OPTIONS = [
-  { label: 'Server', value: 'server' },
-  { label: 'HLS', value: 'hls' },
-  { label: 'Client', value: 'client' },
-];
-
-const MODE_LABELS: Record<StreamMergePreset['mode'], string> = {
-  server: 'Server',
-  hls: 'HLS',
-  client: 'Client',
-};
-
 const NUMERIC_LIMITS: Record<
   NumericCustomKey,
   { min: number; max: number; integer: boolean; step?: number }
@@ -225,7 +213,7 @@ const defaultPreset = (
   id,
   name,
   enabled,
-  mode: 'server',
+  mode: 'hls',
   filters: emptyFilters(),
   hls: defaultHls(),
 });
@@ -234,7 +222,7 @@ const baseMerge = (): StreamMergeConfig => ({
   enabled: false,
   pinToTop: false,
   onlyMerged: false,
-  mode: 'server',
+  mode: 'hls',
   filters: emptyFilters(),
   presets: [defaultPreset()],
 });
@@ -277,7 +265,7 @@ function legacyPresetFrom(merge: StreamMergeConfig): StreamMergePreset {
     id: 'default',
     name: 'Default',
     enabled: true,
-    mode: merge.mode ?? 'server',
+    mode: 'hls',
     filters: structuredClone(merge.filters ?? emptyFilters()),
     hls: defaultHls(),
   };
@@ -353,9 +341,7 @@ function presetSummary(preset: StreamMergePreset): string {
     preset.minResolution || preset.maxResolution
       ? `${preset.minResolution ?? 'Any'} – ${preset.maxResolution ?? 'Any'}`
       : 'Any resolution';
-  const parts = [language, resolution, MODE_LABELS[preset.mode]];
-  if (preset.mode !== 'client') parts.push(hlsSummary(preset));
-  return parts.join(' · ');
+  return [language, resolution, hlsSummary(preset)].join(' · ');
 }
 
 const editorView = (id: string) => `preset:${encodeURIComponent(id)}`;
@@ -420,6 +406,8 @@ export function StreamMergeCard() {
         next.presets = [legacyPresetFrom(next)];
       }
       mutate(next);
+      // Playback is always server-side HLS; older presets are upgraded on edit.
+      for (const preset of next.presets) preset.mode = 'hls';
       syncLegacyMirror(next);
       return { ...prev, streamMerge: next };
     });
@@ -552,6 +540,11 @@ export function StreamMergeCard() {
       setPendingRemove(null);
     },
   });
+  const removeDialogProps = {
+    ...removeDialog,
+    isOpen: pendingRemove !== null,
+    close: () => setPendingRemove(null),
+  };
 
   const changeAddonList = (
     id: string,
@@ -665,14 +658,6 @@ export function StreamMergeCard() {
         <DrillIn back={preset.name} title={subTitle} onBack={backToEditor}>
           {parsed.sub === 'hls' && (
             <>
-              {preset.mode === 'client' && (
-                <Alert
-                  intent="info"
-                  title="Client mode"
-                  description="This preset hands the pair to the player in Client mode, so the server HLS engine is not used. These settings stay saved and apply when you switch the preset to Server or HLS."
-                  isClosable={false}
-                />
-              )}
               <SettingsCard
                 title="Playback profile"
                 description="Choose how this preset serves HLS playback. Server-wide cache limits, cache location and cleanup remain controlled by the server."
@@ -1112,22 +1097,6 @@ export function StreamMergeCard() {
               />
               <Combobox
                 multiple={false}
-                label="Mode"
-                help="Server and HLS build the merged stream with the HLS engine using this preset's playback settings. Client hands the pair to the player directly."
-                placeholder="Server"
-                emptyMessage="No mode found."
-                value={[preset.mode]}
-                options={MODE_OPTIONS}
-                onValueChange={(values) => {
-                  const mode = values[0];
-                  if (!mode) return;
-                  updatePreset(preset.id, (next) => {
-                    next.mode = mode as StreamMergePreset['mode'];
-                  });
-                }}
-              />
-              <Combobox
-                multiple={false}
                 label="Language"
                 help="Target audio language. Leave empty to use the Preferred Languages order."
                 placeholder="Preferred languages (default)"
@@ -1150,17 +1119,6 @@ export function StreamMergeCard() {
                   });
                 }}
               />
-              <div className="flex justify-end border-t border-[--border] pt-3">
-                <Button
-                  size="sm"
-                  intent="alert-subtle"
-                  leftIcon={<FiTrash2 />}
-                  disabled={presets.length <= 1}
-                  onClick={() => setPendingRemove(preset.id)}
-                >
-                  Delete preset
-                </Button>
-              </div>
             </SettingsCard>
           </Group>
           <Group title="HLS playback">
@@ -1173,7 +1131,7 @@ export function StreamMergeCard() {
             <RowList rows={audioRows} />
           </Group>
         </DrillIn>
-        <ConfirmationDialog {...removeDialog} />
+        <ConfirmationDialog {...removeDialogProps} />
       </>
     );
   }
@@ -1352,7 +1310,7 @@ export function StreamMergeCard() {
         )}
       </Group>
 
-      <ConfirmationDialog {...removeDialog} />
+      <ConfirmationDialog {...removeDialogProps} />
     </>
   );
 }

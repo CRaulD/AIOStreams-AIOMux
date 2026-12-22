@@ -87,7 +87,9 @@ const LEGACY_STREAM_MERGE_FIELDS = [
  * Normalize a loaded AIOMux config. Configs saved before presets existed (or
  * with an empty presets list) get one Default preset carrying every legacy
  * top-level selection, so the UI and the multi-preset pipeline see the same
- * shape that `UserDataSchema` produces when it parses a config.
+ * shape that `UserDataSchema` produces when it parses a config. Older modes
+ * (`server`, `client`) are normalized to `hls`, the only playback path the app
+ * exposes.
  *
  * Mutates `config.streamMerge` in place and returns true when it changed it.
  */
@@ -100,32 +102,40 @@ export function migrateStreamMergePresets(config: any): boolean {
   ) {
     return false;
   }
-  if (Array.isArray(streamMerge.presets) && streamMerge.presets.length > 0) {
-    return false;
+  let changed = false;
+  if (!Array.isArray(streamMerge.presets) || streamMerge.presets.length === 0) {
+    const preset: Record<string, unknown> = {
+      id: 'default',
+      name: 'Default',
+      enabled: true,
+      mode: 'hls',
+      filters: streamMerge.filters
+        ? structuredClone(streamMerge.filters)
+        : emptyStreamMergeFilters(),
+      hls: {
+        profile: 'default',
+        custom: { ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
+      },
+    };
+    for (const field of LEGACY_STREAM_MERGE_FIELDS) {
+      if (streamMerge[field] !== undefined) {
+        preset[field] = structuredClone(streamMerge[field]);
+      }
+    }
+    streamMerge.presets = [preset];
+    changed = true;
   }
-  const preset: Record<string, unknown> = {
-    id: 'default',
-    name: 'Default',
-    enabled: true,
-    mode:
-      streamMerge.mode === 'client' || streamMerge.mode === 'hls'
-        ? streamMerge.mode
-        : 'server',
-    filters: streamMerge.filters
-      ? structuredClone(streamMerge.filters)
-      : emptyStreamMergeFilters(),
-    hls: {
-      profile: 'default',
-      custom: { ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
-    },
-  };
-  for (const field of LEGACY_STREAM_MERGE_FIELDS) {
-    if (streamMerge[field] !== undefined) {
-      preset[field] = structuredClone(streamMerge[field]);
+  for (const preset of streamMerge.presets) {
+    if (preset && typeof preset === 'object' && preset.mode !== 'hls') {
+      preset.mode = 'hls';
+      changed = true;
     }
   }
-  streamMerge.presets = [preset];
-  return true;
+  if (streamMerge.mode !== 'hls') {
+    streamMerge.mode = 'hls';
+    changed = true;
+  }
+  return changed;
 }
 
 export const STREAM_MERGE_HLS_PROFILE_PRESETS: readonly StreamMergeHlsPreset[] =

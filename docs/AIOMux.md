@@ -8,7 +8,7 @@
 
 ## How It Works
 
-1. **Presets as separate cards:** save up to five AIOMux presets and show up to three of them as their own cards (`AIOMux · <name>`). Each shown preset runs its own selection (language, addons, pool filters, mode and HLS playback profile) in parallel from one shared donor pool and one shared refresh, and the card order follows the preset order (drag rows to reorder). Hidden presets stay saved in their slot and produce no card.
+1. **Presets as separate cards:** save up to five AIOMux presets and show up to three of them as their own cards (`AIOMux · <name>`). Each shown preset runs its own selection (language, addons, pool filters and HLS playback profile) in parallel from one shared donor pool and one shared refresh, and the card order follows the preset order (drag rows to reorder). Hidden presets stay saved in their slot and produce no card.
 2. **Independent donor pool (always active with AIOMux):** AIOMux collects candidates for its own pool before AIOStreams' global content filters run, so global language/quality/regex/Stream Expression filters never starve the audio or video donors. Its pool still applies AIOMux's own filters (target language, resolution bounds, quality, video codecs, visual tags, audio codecs, audio channels, video/audio addons, trusted audio, stream types, `onlyMerged`, `pinToTop`) plus structural validation (title, year, season/episode, release blocklist, valid addon and URL/infoHash). Hidden donors are used only for selection: they never appear in the native stream list, API responses, preload or visible statistics. The native list keeps respecting every global AIOStreams filter. The pool is not user-configurable: whenever AIOMux is enabled with `STREAM_MERGE_BEST_OF_BOTH=1`, it runs; legacy configurations are split by the server flag only.
 3. **Best-of-both selection with strict language filters:** AIOMux picks the best video by your filters (preferred quality, resolution, bitrate, codec, channels) and pairs it with a confirmed audio track in the selected language from another source. The language is a hard filter — no audio in that language means no pair/card and no language fallback. Inside the chosen language, `preferred` filters act as priority and the best available match is used as fallback. Only confirmed pairs are injected as cards.
 4. **Formatter-aware card:** the AIOMux card goes through your configured Formatter, and the real video/audio origins are attached without duplication (or available to custom templates through the `merge.*` fields). The card shows the chosen audio track details without changing sorting.
@@ -43,13 +43,13 @@ When AIOMux is enabled, it always builds its own donor pool independently from A
 - The switch on each row controls whether the preset is shown as a card. At most 3 presets can be shown at once; turning on a fourth shows an error toast. A hidden preset keeps its position in the list and produces no card.
 - Row actions let you edit, duplicate or delete a preset. Duplicating inserts the copy right after the original, **Add preset** clones the first shown preset and appends it to the end, and the last remaining preset cannot be deleted. Deleting or hiding a preset leaves the others in place.
 - Click a preset name (or the edit action) to open its editor, split into four groups:
-  - **General** — name (card title `AIOMux · <name>`), Show as a card, Mode (`Server`, `HLS` or `Client`), Language and Delete.
+  - **General** — name (card title `AIOMux · <name>`), Show as a card and Language.
   - **HLS playback** — the playback profile for this preset (see below).
   - **Video pool** — Resolution bounds, Quality, Video codecs, Visual tags, Video addons and Stream types.
   - **Audio pool** — Audio addons & trusted, Audio codecs and Audio channels.
 - Each filter category opens in the same drill-in list layout used across AIOStreams. Required passes when at least one value matches (candidates without parsed metadata are not restricted), Excluded always wins and Preferred only adds ranking weight.
 - **Language** is a hard filter for that preset: no audio in the language means no pair and no card. Leave it empty to follow the global Preferred Languages order.
-- **Mode**: `Server` and `HLS` build the merged stream with the HLS engine using the preset's playback profile; `Client` hands the video/audio pair to the player (which must support `behaviorHints.audioUrl`).
+- **Playback**: every preset plays through the server-side HLS engine using its playback profile. AIOMux no longer exposes a separate client-side mode; presets saved with an older mode are normalized to HLS when the configuration loads.
 
 ### HLS playback profiles
 

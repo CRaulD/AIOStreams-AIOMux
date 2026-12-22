@@ -64,7 +64,7 @@ describe('applyMigrations AIOMux presets', () => {
     assert.equal(preset.id, 'default');
     assert.equal(preset.name, 'Default');
     assert.equal(preset.enabled, true);
-    assert.equal(preset.mode, 'server');
+    assert.equal(preset.mode, 'hls');
     assert.equal(preset.language, 'Portuguese (Brazil)');
     assert.equal(preset.minResolution, '1080p');
     assert.equal(preset.maxResolution, '2160p');
@@ -74,28 +74,33 @@ describe('applyMigrations AIOMux presets', () => {
     assert.deepEqual(preset.filters.qualities.required, ['BluRay REMUX']);
     assert.equal(preset.hls.profile, 'default');
     // The legacy top-level fields stay in place for the legacy code paths.
-    assert.equal(config.streamMerge.mode, 'server');
+    assert.equal(config.streamMerge.mode, 'hls');
     assert.equal(config.streamMerge.language, 'Portuguese (Brazil)');
     assert.deepEqual(config.streamMerge.videoAddons, ['27a']);
   });
 
-  it('fills an empty presets list and keeps an existing one untouched', () => {
+  it('fills an empty presets list and upgrades legacy modes to HLS', () => {
     const empty: any = {
       streamMerge: { enabled: true, mode: 'client', presets: [] },
     };
     applyMigrations(empty);
     assert.equal(empty.streamMerge.presets.length, 1);
-    assert.equal(empty.streamMerge.presets[0].mode, 'client');
+    assert.equal(empty.streamMerge.presets[0].mode, 'hls');
+    assert.equal(empty.streamMerge.mode, 'hls');
 
     const existing: any = {
       streamMerge: {
         enabled: true,
-        presets: [{ id: 'a', name: 'A', enabled: true, mode: 'hls' }],
+        mode: 'server',
+        presets: [
+          { id: 'a', name: 'A', enabled: true, mode: 'client' },
+          { id: 'b', name: 'B', enabled: false, mode: 'hls' },
+        ],
       },
     };
     applyMigrations(existing);
-    assert.deepEqual(existing.streamMerge.presets, [
-      { id: 'a', name: 'A', enabled: true, mode: 'hls' },
-    ]);
+    assert.equal(existing.streamMerge.presets[0].mode, 'hls');
+    assert.equal(existing.streamMerge.presets[1].mode, 'hls');
+    assert.equal(existing.streamMerge.mode, 'hls');
   });
 });
