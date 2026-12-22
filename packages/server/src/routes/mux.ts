@@ -589,6 +589,47 @@ export function hlsFollowBackgroundReadRate(): number {
   return fallback;
 }
 
+export interface FollowSeekHlsTuning {
+  firstPlaySyncWaitMs: number | undefined;
+  cacheMaxBytes: number;
+  prefetch: boolean;
+  prefetchAhead: number;
+  background: boolean;
+  backgroundSeconds: number;
+  backgroundReadRate: number;
+}
+
+/**
+ * HLS engine options for one mux session. Multi-preset sessions carry their
+ * resolved profile snapshot; legacy sessions keep using the process-wide env
+ * helpers, and a snapshot's `undefined` sync wait never falls back to env.
+ */
+export function followSeekTuningForSession(
+  session: Pick<MuxSession, 'streamMerge'>
+): FollowSeekHlsTuning {
+  const presetHls = session.streamMerge?.hls;
+  if (presetHls) {
+    return {
+      firstPlaySyncWaitMs: presetHls.syncWaitMs,
+      cacheMaxBytes: presetHls.cacheMaxBytes,
+      prefetch: presetHls.prefetch,
+      prefetchAhead: presetHls.prefetchAhead,
+      background: presetHls.background,
+      backgroundSeconds: presetHls.backgroundSeconds,
+      backgroundReadRate: presetHls.backgroundReadRate,
+    };
+  }
+  return {
+    firstPlaySyncWaitMs: hlsFirstPlaySyncWaitMs(),
+    cacheMaxBytes: muxHlsCacheMaxBytes(),
+    prefetch: muxHlsPrefetch(),
+    prefetchAhead: muxHlsPrefetchAhead(),
+    background: true,
+    backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
+    backgroundReadRate: hlsFollowBackgroundReadRate(),
+  };
+}
+
 // muxHlsCacheDir() is read once, like hlsCache: tests set the env before import.
 const hlsFollowCacheRoot = muxHlsCacheDir();
 const hlsFollowCacheDir = join(hlsFollowCacheRoot, 'follow-seek');
@@ -719,7 +760,15 @@ async function getOrOpenFollowSeekSession(
       return null;
     }
     const startedAt = Date.now();
-    const firstPlaySyncWaitMs = hlsFirstPlaySyncWaitMs();
+    const {
+      firstPlaySyncWaitMs,
+      cacheMaxBytes,
+      prefetch,
+      prefetchAhead,
+      background,
+      backgroundSeconds,
+      backgroundReadRate,
+    } = followSeekTuningForSession(session);
     try {
       for (;;) {
         try {
@@ -735,12 +784,12 @@ async function getOrOpenFollowSeekSession(
             syncCacheKey: buildSyncCacheKey(session),
             cacheDirKey: buildFollowHlsCacheKey(session),
             cacheRoot: hlsFollowCacheDir,
-            cacheMaxBytes: muxHlsCacheMaxBytes(),
-            prefetch: muxHlsPrefetch(),
-            prefetchAhead: muxHlsPrefetchAhead(),
-            background: true,
-            backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
-            backgroundReadRate: hlsFollowBackgroundReadRate(),
+            cacheMaxBytes,
+            prefetch,
+            prefetchAhead,
+            background,
+            backgroundSeconds,
+            backgroundReadRate,
             deferBackground,
             warmAudioHead,
             ...(firstPlaySyncWaitMs !== undefined
@@ -834,14 +883,16 @@ function closeHlsSession(sessionId: string): Promise<void> {
 
 /** Sweeps sessions by read-only mux TTL and closes truly idle follow-seek workers. */
 export async function sweepIdleHlsSessions(now = Date.now()): Promise<void> {
-  const idleMs = hlsIdleCloseMs();
+  const defaultIdleMs = hlsIdleCloseMs();
   const toClose: string[] = [];
   for (const sessionId of [...hlsFollowSessions.keys()]) {
-    if (!muxRegistry.peek(sessionId)) {
+    const session = muxRegistry.peek(sessionId);
+    if (!session) {
       toClose.push(sessionId);
       hlsFollowKnown.delete(sessionId);
       continue;
     }
+    const idleMs = session.streamMerge?.hls.idleCloseMs ?? defaultIdleMs;
     const activity = hlsFollowActivity.get(sessionId);
     if (
       activity &&

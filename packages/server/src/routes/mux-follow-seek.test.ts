@@ -14,7 +14,11 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
-import type { MuxPair } from '@aiostreams/core';
+import type {
+  MuxPair,
+  StreamMergePreset,
+  StreamMergeSessionSnapshot,
+} from '@aiostreams/core';
 
 process.env.NODE_ENV ??= 'test';
 process.env.SECRET_KEY ??= '0'.repeat(64);
@@ -36,6 +40,9 @@ let activeHlsFollowSessionCount: typeof import('./mux.js').activeHlsFollowSessio
 let activeHlsFollowOpeningCount: typeof import('./mux.js').activeHlsFollowOpeningCount;
 let hlsFollowBackgroundReadRate: typeof import('./mux.js').hlsFollowBackgroundReadRate;
 let hlsFirstPlaySyncWaitMs: typeof import('./mux.js').hlsFirstPlaySyncWaitMs;
+let followSeekTuningForSession: typeof import('./mux.js').followSeekTuningForSession;
+let StreamMergeSchema: typeof import('@aiostreams/core').StreamMergeSchema;
+let resolveStreamMergeHlsConfig: typeof import('@aiostreams/core').resolveStreamMergeHlsConfig;
 let rangedOrigin: Origin;
 let plainOrigin: Origin;
 
@@ -142,6 +149,8 @@ before(async () => {
   process.env.MUX_HLS_CACHE_DIR = cacheDir;
   const core = await import('@aiostreams/core');
   muxRegistry = core.muxRegistry;
+  StreamMergeSchema = core.StreamMergeSchema;
+  resolveStreamMergeHlsConfig = core.resolveStreamMergeHlsConfig;
   await core.initDb(`sqlite://${join(root, 'db.sqlite')}`);
   await core.initialiseConfig();
   ({
@@ -153,6 +162,7 @@ before(async () => {
     activeHlsFollowOpeningCount,
     hlsFollowBackgroundReadRate,
     hlsFirstPlaySyncWaitMs,
+    followSeekTuningForSession,
   } = await import('./mux.js'));
 
   const videoFile = join(root, 'video.mp4');
@@ -862,3 +872,193 @@ it('uses the long first-open sync wait only for best-of-both sessions', () => {
     else process.env.MUX_HLS_SYNC_WAIT_MS = previousWait;
   }
 });
+
+const TEST_SERVER_HLS = {
+  syncWaitMs: undefined as number | undefined,
+  prefetch: false,
+  prefetchAhead: 1,
+  backgroundSeconds: 180,
+  backgroundReadRate: 1.5,
+  idleCloseMs: 20_000,
+  cacheMaxBytes: 5 * 1024 ** 3,
+};
+
+function presetSnapshot(
+  raw: Record<string, unknown>,
+  server = TEST_SERVER_HLS
+): StreamMergeSessionSnapshot {
+  const config = StreamMergeSchema.parse({
+    presets: [
+      {
+        id: 'pt',
+        name: 'Portuguese',
+        enabled: true,
+        mode: 'hls',
+        filters: {},
+        hls: { profile: 'default' },
+        ...raw,
+      },
+    ],
+  });
+  assert.ok(config);
+  const preset: StreamMergePreset = config.presets[0]!;
+  return {
+    presetId: preset.id,
+    presetName: preset.name,
+    presetIndex: 0,
+    addonName: `AIOMux · ${preset.name}`,
+    onlyMerged: false,
+    pinToTop: false,
+    preset,
+    hls: resolveStreamMergeHlsConfig(preset.hls, server),
+  };
+}
+
+function pairForOrigin(): MuxPair {
+  return {
+    video: { url: rangedOrigin.url('/video.mp4'), filename: 'video.mp4' },
+    audio: { url: rangedOrigin.url('/audio.m4a'), filename: 'audio.m4a' },
+    audioTrackIndex: 0,
+  } as MuxPair;
+}
+
+it('keeps legacy follow-seek tuning for sessions without a preset snapshot', () => {
+  const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
+  const previousWait = process.env.MUX_HLS_SYNC_WAIT_MS;
+  try {
+    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    delete process.env.MUX_HLS_SYNC_WAIT_MS;
+    const tuning = followSeekTuningForSession({});
+    assert.equal(tuning.firstPlaySyncWaitMs, undefined);
+    assert.equal(tuning.prefetch, false);
+    assert.equal(tuning.prefetchAhead, 1);
+    assert.equal(tuning.background, true);
+    assert.equal(tuning.backgroundSeconds, 180);
+    assert.equal(tuning.backgroundReadRate, 1.5);
+    assert.equal(tuning.cacheMaxBytes, 5 * 1024 ** 3);
+  } finally {
+    if (previousFlag === undefined)
+      delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
+    if (previousWait === undefined) delete process.env.MUX_HLS_SYNC_WAIT_MS;
+    else process.env.MUX_HLS_SYNC_WAIT_MS = previousWait;
+  }
+});
+
+it('uses a preset snapshot HLS tuning ahead of process env', () => {
+  const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
+  const previousWait = process.env.MUX_HLS_SYNC_WAIT_MS;
+  try {
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+    process.env.MUX_HLS_SYNC_WAIT_MS = '14000';
+    const snapshot = presetSnapshot(
+      {
+        hls: {
+          profile: 'custom',
+          custom: {
+            syncWaitSec: 9,
+            prefetch: false,
+            prefetchAhead: 4,
+            background: false,
+            backgroundSeconds: 60,
+            backgroundReadRate: 1.5,
+            idleCloseSec: 10,
+            cacheMb: 512,
+          },
+        },
+      },
+      {
+        syncWaitMs: 14_000,
+        prefetch: true,
+        prefetchAhead: 3,
+        backgroundSeconds: 300,
+        backgroundReadRate: 4,
+        idleCloseMs: 60_000,
+        cacheMaxBytes: 5 * 1024 ** 3,
+      }
+    );
+    assert.deepEqual(followSeekTuningForSession({ streamMerge: snapshot }), {
+      firstPlaySyncWaitMs: 9_000,
+      cacheMaxBytes: 512 * 1024 * 1024,
+      prefetch: false,
+      prefetchAhead: 4,
+      background: false,
+      backgroundSeconds: 60,
+      backgroundReadRate: 1.5,
+    });
+  } finally {
+    if (previousFlag === undefined)
+      delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
+    if (previousWait === undefined) delete process.env.MUX_HLS_SYNC_WAIT_MS;
+    else process.env.MUX_HLS_SYNC_WAIT_MS = previousWait;
+  }
+});
+
+it('does not let an undefined snapshot sync wait inherit the env default', () => {
+  const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
+  const previousWait = process.env.MUX_HLS_SYNC_WAIT_MS;
+  try {
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
+    process.env.MUX_HLS_SYNC_WAIT_MS = '13000';
+    const snapshot = presetSnapshot({ hls: { profile: 'default' } });
+    assert.equal(snapshot.hls.syncWaitMs, undefined);
+    assert.equal(
+      followSeekTuningForSession({ streamMerge: snapshot }).firstPlaySyncWaitMs,
+      undefined
+    );
+    assert.equal(hlsFirstPlaySyncWaitMs(), 13_000);
+  } finally {
+    if (previousFlag === undefined)
+      delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
+    if (previousWait === undefined) delete process.env.MUX_HLS_SYNC_WAIT_MS;
+    else process.env.MUX_HLS_SYNC_WAIT_MS = previousWait;
+  }
+});
+
+it(
+  'idle-closes each follow-seek session using its own preset idle close',
+  { timeout: 120_000 },
+  async () => {
+    await closeAllHlsSessions();
+    const short = muxRegistry.createPending(
+      Promise.resolve(pairForOrigin()),
+      true,
+      presetSnapshot({
+        id: 'short',
+        name: 'Short',
+        hls: { profile: 'custom', custom: { idleCloseSec: 10 } },
+      })
+    );
+    const long = muxRegistry.createPending(
+      Promise.resolve(pairForOrigin()),
+      true,
+      presetSnapshot({
+        id: 'long',
+        name: 'Long',
+        hls: { profile: 'custom', custom: { idleCloseSec: 120 } },
+      })
+    );
+    for (const id of [short, long]) {
+      const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+      assert.equal(playlist.status, 200);
+      await playlist.text();
+    }
+    assert.equal(activeHlsFollowSessionCount(), 2);
+    await sleep(30);
+    await sweepIdleHlsSessions(Date.now() + 15_000);
+    assert.equal(
+      activeHlsFollowSessionCount(),
+      1,
+      'only the 10s session closes at +15s'
+    );
+    await sweepIdleHlsSessions(Date.now() + 130_000);
+    assert.equal(
+      activeHlsFollowSessionCount(),
+      0,
+      'the 120s session closes past its own idle window'
+    );
+    await closeAllHlsSessions();
+  }
+);
