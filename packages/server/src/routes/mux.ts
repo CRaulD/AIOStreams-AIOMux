@@ -599,6 +599,14 @@ function routeEnvPositiveMs(name: string, fallback: number): number {
 
 const HLS_SYNC_WAIT_BEST_OF_BOTH_MS = 14_000;
 const HLS_SYNC_WAIT_MAX_MS = 14_000;
+/**
+ * The listing-side warm preload (`?warm=1`, 30s fetch budget) is not tied to
+ * the player's startup watchdog, so it can hold longer than the first-click
+ * wait. Dune's 4K REMUX detection measured 12.4-14.1s: a few extra seconds let
+ * the warm session finish with the confirmed offset applied before the player
+ * asks for its playlist.
+ */
+const HLS_WARM_PRELOAD_SYNC_WAIT_MS = 18_000;
 
 /**
  * First-open sync budget for best-of-both sessions. Legacy/off keeps the
@@ -876,6 +884,12 @@ async function getOrOpenFollowSeekSession(
       backgroundSeconds,
       backgroundReadRate,
     } = followSeekTuningForSession(session);
+    const autoSyncWaitMs =
+      firstPlaySyncWaitMs === undefined
+        ? undefined
+        : warmAudioHead
+          ? Math.max(firstPlaySyncWaitMs, HLS_WARM_PRELOAD_SYNC_WAIT_MS)
+          : firstPlaySyncWaitMs;
     try {
       for (;;) {
         try {
@@ -899,9 +913,7 @@ async function getOrOpenFollowSeekSession(
             backgroundReadRate,
             deferBackground,
             warmAudioHead,
-            ...(firstPlaySyncWaitMs !== undefined
-              ? { autoSyncWaitMs: firstPlaySyncWaitMs }
-              : {}),
+            ...(autoSyncWaitMs !== undefined ? { autoSyncWaitMs } : {}),
           });
           // The mux session may have expired or been closed while the index was
           // being built. peek() is read-only: opening must not renew the TTL.
