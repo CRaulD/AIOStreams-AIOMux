@@ -145,6 +145,49 @@ describe('capacity guard', () => {
     first.lease.release();
   });
 
+  it('charges playback by the selected stream resolution, not the preset ceiling', () => {
+    capacityGuard.setProbeForTesting(fakeProbe());
+    const flexible = {
+      id: 'flexible',
+      name: 'Default',
+      minResolution: '1080p',
+      maxResolution: '2160p',
+      hls: { profile: 'default' },
+    };
+    assert.equal(
+      presetEquivalentSessions(flexible),
+      presetEquivalentSessions({ hls: { profile: 'default' } })
+    );
+
+    // A confirmed 4K stream from the flexible preset exceeds safe 3 on its own.
+    const uhd = capacityGuard.acquirePlayback(flexible, {
+      kind: 'session',
+      qualityTier: '2160p',
+    });
+    assert.equal(uhd.ok, false);
+    if (!uhd.ok) assert.equal(uhd.code, 'session_limit');
+
+    // A 1080p stream from the same preset is charged as 1080p: two fit, a third does not.
+    const first = capacityGuard.acquirePlayback(flexible, {
+      kind: 'session',
+      qualityTier: '1080p',
+    });
+    assert.equal(first.ok, true);
+    if (!first.ok) return;
+    assert.ok(first.weight < 1.3);
+    const second = capacityGuard.acquirePlayback(flexible, {
+      qualityTier: '1080p',
+    });
+    assert.equal(second.ok, true);
+    const third = capacityGuard.acquirePlayback(flexible, {
+      qualityTier: '1080p',
+    });
+    assert.equal(third.ok, false);
+    if (!third.ok) assert.equal(third.code, 'session_limit');
+    if (second.ok) second.lease.release();
+    first.lease.release();
+  });
+
   it('tracks selection/probing load separately from playback load', () => {
     capacityGuard.setProbeForTesting(fakeProbe());
     const playback = capacityGuard.acquirePlayback(balanced);

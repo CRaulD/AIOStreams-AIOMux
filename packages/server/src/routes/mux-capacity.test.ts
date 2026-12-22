@@ -326,6 +326,48 @@ describe('AIOMux HLS playback guard', () => {
     assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
   });
 
+  it('charges HLS playback by the actual video quality stored on the session', async (t: TestContext) => {
+    t.after(restoreEnv);
+    process.env.AIOMUX_GUARD_ENABLED = '1';
+    capacityGuard.setProbeForTesting(fakeProbe());
+    const config = StreamMergeSchema.parse({
+      presets: [
+        {
+          id: 'flex',
+          name: 'Default',
+          enabled: true,
+          mode: 'hls',
+          filters: {},
+          hls: { profile: 'default' },
+          minResolution: '1080p',
+          maxResolution: '2160p',
+        },
+      ],
+    });
+    assert.ok(config);
+    const preset = config.presets[0]!;
+    // The preset estimate is 1080p (~1.2x), so only the actual 4K tier blocks it.
+    const uhdId = createSession({
+      ...balancedSnapshot(preset),
+      playbackQualityTier: '2160p',
+    });
+    const blocked = await fetch(`${baseUrl}/${uhdId}/index.m3u8`);
+    assert.equal(blocked.status, 503);
+    const body = (await blocked.json()) as { code?: string };
+    assert.equal(body.code, 'session_limit');
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
+
+    const hdId = createSession({
+      ...balancedSnapshot(preset),
+      playbackQualityTier: '1080p',
+    });
+    const admitted = await fetch(`${baseUrl}/${hdId}/index.m3u8`);
+    assert.equal(admitted.status, 200);
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 1);
+    await closeAllHlsSessions();
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
+  });
+
   it('reduces the admission budget after a recent OOM and returns server_memory', async (t: TestContext) => {
     t.after(restoreEnv);
     process.env.AIOMUX_GUARD_ENABLED = '1';

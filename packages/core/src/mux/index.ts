@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { ParsedStream } from '../db/schemas.js';
+import { capacityQualityTierForHeight } from '../utils/capacity-model.js';
 import type { StreamMergeSessionSnapshot } from './presets.js';
 import {
   pairingConflictReason,
@@ -744,6 +745,14 @@ function namedResolution(stream: ParsedStream): number {
     resolutionValue(stream.parsedFile?.resolution) ||
     resolutionFromFilename(stream.filename)
   );
+}
+
+/** Confirmed video height (ffprobe cache first, then parsed metadata). */
+function resolvedVideoHeight(stream: ParsedStream): number | undefined {
+  const height =
+    (stream.url ? probeResolutionCache.get(stream.url) : undefined) ??
+    namedResolution(stream);
+  return height > 0 ? height : undefined;
 }
 
 /** One tri-state stream merge bucket, mirroring `UserData.streamMerge.filters`. */
@@ -2924,6 +2933,8 @@ export interface MuxPair {
   audio: ParsedStream;
   audioTrackIndex: number;
   audioLanguage: string;
+  /** Real vertical resolution of the selected video when confirmed or parsed. */
+  videoHeight?: number;
   videoDurationSec?: number;
   audioDurationSec?: number;
   videoFilename?: string;
@@ -3408,11 +3419,13 @@ async function selectMuxPairWithProbe(
         },
         'selectMuxPairAsync: winning video already has target audio, reusing'
       );
+      const videoHeight = resolvedVideoHeight(video);
       return {
         video: resolvedVideo,
         audio: resolvedVideo,
         audioTrackIndex: selfAudio.result.index,
         audioLanguage: selfAudio.result.language,
+        ...(videoHeight !== undefined ? { videoHeight } : {}),
       };
     }
   }
@@ -4200,11 +4213,13 @@ async function selectMuxPairWithProbe(
               headers: selectedVideo.requestHeaders ?? selectedVideo.responseHeaders,
             }]
           : [];
+      const videoHeight = resolvedVideoHeight(selectedVideo);
       return {
         video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url ? { ...winner, url: audioTrack.resolvedUrl } : winner,
         audioTrackIndex: audioTrack.index!,
         audioLanguage: audioTrack.language!,
+        ...(videoHeight !== undefined ? { videoHeight } : {}),
         ...(outcome.audioTrack ? { audioTrack: outcome.audioTrack } : {}),
         ...(outcome.filterFallback ? { filterFallback: outcome.filterFallback } : {}),
         ...(videoDurationSec !== undefined ? { videoDurationSec } : {}),
@@ -4297,11 +4312,13 @@ async function selectMuxPairWithProbe(
           'selectMuxPairAsync: using best available audio after filters'
         );
       }
+      const videoHeight = resolvedVideoHeight(selectedVideo);
       return {
         video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: probe.resolvedUrl && probe.resolvedUrl !== audio.url ? { ...audio, url: probe.resolvedUrl } : audio,
         audioTrackIndex: idx,
         audioLanguage: lang,
+        ...(videoHeight !== undefined ? { videoHeight } : {}),
         ...(consensusDetails ? { audioTrack: consensusDetails } : {}),
         ...(consensusFilterFallback
           ? { filterFallback: consensusFilterFallback }
@@ -4504,6 +4521,7 @@ export class MuxRegistry {
       video,
       audio,
       audioTrackIndex,
+      videoHeight,
       videoDurationSec,
       audioDurationSec,
       backupAudios,
@@ -4520,6 +4538,15 @@ export class MuxRegistry {
     session.audioFilename = audio.filename;
     session.backupAudios = backupAudios;
     session.backupVideos = backupVideos;
+    if (session.streamMerge) {
+      const height = videoHeight ?? namedResolution(video);
+      if (height > 0) {
+        session.streamMerge = {
+          ...session.streamMerge,
+          playbackQualityTier: capacityQualityTierForHeight(height),
+        };
+      }
+    }
     delete session.pending;
     delete session.factory;
     return session;

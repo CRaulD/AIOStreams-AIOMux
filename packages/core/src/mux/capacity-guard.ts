@@ -16,6 +16,7 @@ import {
   type AiomuxCapacitySnapshot,
   type CapacityBudget,
   type CapacityPresetLike,
+  type CapacityQualityTier,
   type CapacityWeights,
 } from '../utils/capacity-model.js';
 import {
@@ -154,6 +155,8 @@ export interface PlaybackAdmissionOptions {
   kind?: 'session' | 'request';
   sessionId?: string;
   presetId?: string;
+  /** Actual selected video quality; omitted falls back to the preset estimate. */
+  qualityTier?: CapacityQualityTier;
 }
 
 export interface SelectionAdmissionOptions {
@@ -240,9 +243,10 @@ class CapacityGuard {
 
   private weightFor(
     preset: CapacityPresetLike | undefined,
-    state: GuardState
+    state: GuardState,
+    qualityTier?: CapacityQualityTier
   ): number {
-    const cost = capacityCostForPreset(preset);
+    const cost = capacityCostForPreset(preset, qualityTier);
     return equivalentSessionsForCost(cost, {
       includeBandwidth: state.bandwidthConfigured,
     });
@@ -262,10 +266,13 @@ class CapacityGuard {
   private precheck(
     preset: CapacityPresetLike | undefined,
     state: GuardState,
-    options: { requireFfmpeg: boolean }
+    options: { requireFfmpeg: boolean; qualityTier?: CapacityQualityTier }
   ): CapacityDenial | null {
     const { probe } = state;
-    const cost: CapacityWeights = capacityCostForPreset(preset);
+    const cost: CapacityWeights = capacityCostForPreset(
+      preset,
+      options.qualityTier
+    );
     if (options.requireFfmpeg && !probe.ffmpegAvailable) {
       return this.denial('ffmpeg_unavailable');
     }
@@ -361,7 +368,7 @@ class CapacityGuard {
     options: PlaybackAdmissionOptions = {}
   ): CapacityAdmission {
     const state = this.buildState();
-    const weight = this.weightFor(preset, state);
+    const weight = this.weightFor(preset, state, options.qualityTier);
     if (!aiomuxGuardEnabled()) {
       return {
         ok: true,
@@ -369,7 +376,10 @@ class CapacityGuard {
         lease: this.noopLease(weight, options.kind ?? 'session', preset?.id),
       };
     }
-    const blocked = this.precheck(preset, state, { requireFfmpeg: true });
+    const blocked = this.precheck(preset, state, {
+      requireFfmpeg: true,
+      qualityTier: options.qualityTier,
+    });
     if (blocked) return blocked;
     const limit = this.perPlaybackLimit(state, weight);
     if (limit) return limit;

@@ -703,6 +703,7 @@ async function ensureHlsPlaybackLease(
     kind: 'session',
     sessionId,
     presetId: session.streamMerge?.presetId,
+    qualityTier: session.streamMerge?.playbackQualityTier,
   });
   if (!admission.ok) {
     logger.warn(
@@ -1187,6 +1188,7 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
         kind: 'request',
         sessionId,
         presetId: session.streamMerge?.presetId,
+        qualityTier: session.streamMerge?.playbackQualityTier,
       }
     );
     if (!admission.ok) {

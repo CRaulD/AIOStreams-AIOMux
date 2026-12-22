@@ -6,6 +6,7 @@ import {
   STREAM_MERGE_HLS_PROFILE_PRESETS,
   type StreamMergeHlsProfile,
 } from '../utils/stream-merge-hls.js';
+import type { CapacityQualityTier } from '../utils/capacity-model.js';
 import { DEFAULT_HLS_CACHE_MAX_BYTES } from './index.js';
 
 const logger = createLogger('mux');
@@ -53,6 +54,8 @@ export interface StreamMergeSessionSnapshot extends StreamMergeCardSnapshot {
   pinToTop: boolean;
   preset: StreamMergePreset;
   hls: ResolvedStreamMergeHlsConfig;
+  /** Quality of the video the selection actually resolved, once known. */
+  playbackQualityTier?: CapacityQualityTier;
 }
 
 function clamp(value: number, min: number, max: number): number {

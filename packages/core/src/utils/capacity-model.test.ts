@@ -4,6 +4,7 @@ import {
   CAPACITY_REFERENCE_COST,
   capacityCostForPreset,
   capacityQualityTier,
+  capacityQualityTierForHeight,
   computeCapacityBudget,
   estimatePresetConfig,
   presetEquivalentSessions,
@@ -138,27 +139,64 @@ describe('capacity model', () => {
     assert.ok(cost.cache > CAPACITY_REFERENCE_COST.cache);
   });
 
-  it('scales 4K presets using the measured quality factors', () => {
-    assert.equal(capacityQualityTier({ maxResolution: '2160p' }), '2160p');
+  it('estimates a flexible 1080p-2160p preset at 1080p and only forces 4K from minResolution', () => {
+    assert.equal(
+      capacityQualityTier({ maxResolution: '2160p' }),
+      '1080p',
+      'allowing 4K alone does not make a preset 4K'
+    );
+    assert.equal(
+      capacityQualityTier({
+        minResolution: '1080p',
+        maxResolution: '2160p',
+      }),
+      '1080p'
+    );
     assert.equal(capacityQualityTier({ minResolution: '2160p' }), '2160p');
-    assert.equal(capacityQualityTier({ maxResolution: '1440p' }), '1440p');
+    assert.equal(capacityQualityTier({ maxResolution: '1440p' }), '1080p');
+    assert.equal(
+      capacityQualityTier({ minResolution: '1440p', maxResolution: '1440p' }),
+      '1440p'
+    );
     assert.equal(capacityQualityTier({ maxResolution: '1080p' }), '1080p');
-    const normalized = capacityCostForPreset({
-      hls: { profile: 'balanced' },
-      maxResolution: '1080p',
-    });
-    const uhd = capacityCostForPreset({
-      hls: { profile: 'balanced' },
+    assert.equal(capacityQualityTierForHeight(2160), '2160p');
+    assert.equal(capacityQualityTierForHeight(1440), '1440p');
+    assert.equal(capacityQualityTierForHeight(1080), '1080p');
+    assert.equal(capacityQualityTierForHeight(undefined), '1080p');
+
+    const flexible = {
+      hls: { profile: 'default' },
+      minResolution: '1080p',
       maxResolution: '2160p',
-    });
+    };
+    assert.equal(
+      presetEquivalentSessions(flexible),
+      presetEquivalentSessions(defaultPreset)
+    );
+    assert.ok(presetEquivalentSessions(flexible) < 1.3);
+    const forced4k = { ...flexible, minResolution: '2160p' };
+    assert.ok(presetEquivalentSessions(forced4k) > 2);
+    assert.ok(estimatePresetConfig([flexible]).presets[0]!.quality === '1080p');
+    assert.ok(estimatePresetConfig([forced4k]).presets[0]!.quality === '2160p');
+  });
+
+  it('scales measured 4K playback using the actual quality tier', () => {
+    const normalized = capacityCostForPreset(
+      { hls: { profile: 'balanced' } },
+      '1080p'
+    );
+    const uhd = capacityCostForPreset(
+      { hls: { profile: 'balanced' } },
+      '2160p'
+    );
     assert.ok(uhd.cpu / normalized.cpu >= 2);
     assert.ok(uhd.cache / normalized.cache >= 2.5);
     assert.ok(uhd.bandwidth / normalized.bandwidth >= 2.8);
     assert.ok(
-      presetEquivalentSessions({
-        hls: { profile: 'balanced' },
-        maxResolution: '2160p',
-      }) > 2
+      presetEquivalentSessions(
+        { hls: { profile: 'balanced' } },
+        { qualityTier: '2160p' }
+      ) > 2
     );
   });
 

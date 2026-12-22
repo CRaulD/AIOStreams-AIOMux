@@ -13,6 +13,7 @@ import {
   injectStreamMergePresetStreams,
 } from './inject.js';
 import { muxProbe, muxRegistry } from './index.js';
+import { resolveStreamMergeHlsConfig } from './presets.js';
 import { formatStreamForDisplay } from './merge-card.js';
 import {
   capacityGuard,
@@ -252,6 +253,35 @@ describe('AIOMux capacity diagnostics in preset injection', () => {
     await new Promise((resolve) => setTimeout(resolve, 160));
     const after = capacityGuard.snapshot();
     assert.equal(after.live.selectionCount, 0);
+  });
+
+  it('records the selected video quality tier on the mux session', async () => {
+    const presetConfig = preset({
+      minResolution: '1080p',
+      maxResolution: '2160p',
+    });
+    const id = muxRegistry.createPending(
+      Promise.resolve({
+        video: makeVideo('https://quality.test/video.mkv'),
+        audio: makeVideo('https://quality.test/audio.mkv'),
+        audioTrackIndex: 0,
+        audioLanguage: 'Portuguese',
+        videoHeight: 2160,
+      }),
+      true,
+      {
+        presetId: presetConfig.id,
+        presetName: presetConfig.name,
+        presetIndex: 0,
+        addonName: 'AIOMux · Balanced',
+        onlyMerged: true,
+        pinToTop: true,
+        preset: presetConfig,
+        hls: resolveStreamMergeHlsConfig(presetConfig.hls),
+      }
+    );
+    const session = await muxRegistry.resolve(id);
+    assert.equal(session?.streamMerge?.playbackQualityTier, '2160p');
   });
 
   it('keeps legacy behavior when the guard flag is off', async (t: TestContext) => {

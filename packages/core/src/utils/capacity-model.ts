@@ -140,23 +140,40 @@ export function capacityProfileWeights(
   return PROFILE_WEIGHTS[profile] ?? PROFILE_WEIGHTS.default!;
 }
 
+/**
+ * Quality tier guaranteed by the preset's minimum resolution. Presets that
+ * merely allow up to 2160p are estimated at 1080p; the guard charges actual
+ * playback by the selected stream's resolution instead.
+ */
 export function capacityQualityTier(
   preset: Pick<CapacityPresetLike, 'minResolution' | 'maxResolution'>
 ): CapacityQualityTier {
-  const resolutions = [preset.maxResolution, preset.minResolution];
-  if (resolutions.includes('2160p')) return '2160p';
-  if (resolutions.includes('1440p')) return '1440p';
-  // Lower explicit ceilings are not scaled down: only 1080p and 4K were
+  if (preset.minResolution === '2160p') return '2160p';
+  if (preset.minResolution === '1440p') return '1440p';
+  // Lower explicit floors are not scaled down: only 1080p, 1440p and 4K were
   // calibrated, and underestimating a lower request is safer than guessing.
+  return '1080p';
+}
+
+/** Quality tier from a confirmed video height (probed or parsed). */
+export function capacityQualityTierForHeight(
+  height: number | null | undefined
+): CapacityQualityTier {
+  if (typeof height === 'number' && Number.isFinite(height)) {
+    if (height >= 1800) return '2160p';
+    if (height >= 1300) return '1440p';
+  }
   return '1080p';
 }
 
 /** Full resource cost of one preset at the calibrated reference unit. */
 export function capacityCostForPreset(
-  preset: CapacityPresetLike | undefined
+  preset: CapacityPresetLike | undefined,
+  qualityTier?: CapacityQualityTier
 ): CapacityWeights {
   const profile = capacityProfileWeights(preset?.hls);
-  const quality = QUALITY_WEIGHTS[capacityQualityTier(preset ?? {})];
+  const quality =
+    QUALITY_WEIGHTS[qualityTier ?? capacityQualityTier(preset ?? {})];
   return {
     cpu: CAPACITY_REFERENCE_COST.cpu * profile.cpu * quality.cpu,
     memory: CAPACITY_REFERENCE_COST.memory * profile.memory * quality.memory,
@@ -190,9 +207,15 @@ export function equivalentSessionsForCost(
  */
 export function presetEquivalentSessions(
   preset: CapacityPresetLike | undefined,
-  options: { includeBandwidth?: boolean } = {}
+  options: {
+    includeBandwidth?: boolean;
+    qualityTier?: CapacityQualityTier;
+  } = {}
 ): number {
-  return equivalentSessionsForCost(capacityCostForPreset(preset), options);
+  return equivalentSessionsForCost(
+    capacityCostForPreset(preset, options.qualityTier),
+    options
+  );
 }
 
 export interface CapacityHardwareInput {

@@ -26,7 +26,6 @@ import { aiomuxCapacityQuery } from '@/lib/queries';
 import {
   estimatePresetConfig,
   type CapacityConfigImpact,
-  type CapacityResource,
 } from '../../../../../../core/src/utils/capacity-model';
 import {
   DrillIn,
@@ -383,153 +382,49 @@ const bucketValues = (
   return filters?.[category]?.[bucket] ?? [];
 };
 
-const CAPACITY_RESOURCE_LABELS: Record<CapacityResource, string> = {
-  cpu: 'CPU',
-  memory: 'RAM',
-  cache: 'Disk / cache',
-  bandwidth: 'Bandwidth',
-};
-
-function formatCapacityGb(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 GB';
+function formatCapacityGbValue(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0';
   const gb = bytes / 1024 ** 3;
-  return gb >= 100 ? `${Math.round(gb)} GB` : `${gb.toFixed(1)} GB`;
-}
-
-function formatCapacityNumber(value: number): string {
-  if (!Number.isFinite(value)) return '—';
-  return Number.isInteger(value) ? String(value) : value.toFixed(1);
-}
-
-function capacityStatus(capacity: AiomuxCapacitySnapshot, configEq: number) {
-  const raw = capacity.budget.rawSessions;
-  const safe = capacity.effectiveSafeSessions;
-  const liveEq = capacity.live.playbackEquivalent;
-  if (liveEq > raw + 1e-9 || configEq > raw + 1e-9) return 'risk' as const;
-  if (liveEq > safe + 1e-9 || configEq > safe + 1e-9 || capacity.recentOom) {
-    return 'tight' as const;
-  }
-  return 'safe' as const;
+  return gb >= 100 ? String(Math.round(gb)) : gb.toFixed(1);
 }
 
 function ImpactBar({
   safe,
   raw,
-  configEq,
   liveEq,
   liveSessions,
 }: {
   safe: number;
   raw: number;
-  configEq: number;
   liveEq: number;
   liveSessions: number;
 }) {
-  const max = Math.max(
-    6,
-    Math.ceil(Math.max(configEq, liveEq, raw + 0.5, safe + 0.5, 3.5)) + 1
-  );
-  const greenEnd = Math.min(max, Math.max(0, safe + 0.5));
-  const amberEnd = Math.min(max, Math.max(greenEnd, raw + 0.5));
-  const greenPct = (greenEnd / max) * 100;
-  const amberPct = ((amberEnd - greenEnd) / max) * 100;
-  const redPct = ((max - amberEnd) / max) * 100;
-  const configPct = Math.min(100, Math.max(0, (configEq / max) * 100));
+  const max = Math.max(6, Math.ceil(Math.max(liveEq, raw, safe, 3)) + 1);
+  const greenPct = Math.min(100, Math.max(0, (safe / max) * 100));
+  const amberPct = Math.min(100, Math.max(0, ((raw - safe) / max) * 100));
+  const redPct = Math.min(100, Math.max(0, ((max - raw) / max) * 100));
   const livePct = Math.min(100, Math.max(0, (liveEq / max) * 100));
 
-  const tickStep = max <= 8 ? 1 : max <= 16 ? 2 : max <= 30 ? 5 : 10;
-  const ticks: number[] = [];
-  for (let value = 0; value <= max; value += tickStep) ticks.push(value);
-  if (ticks[ticks.length - 1] !== max) ticks.push(max);
-
   return (
-    <div className="relative mt-1 pt-6 pb-6" aria-label="AIOMux load bar">
-      <div className="absolute inset-x-0 top-0 h-5">
-        <span
-          className="absolute top-0 -translate-x-1/2 whitespace-nowrap text-[11px] font-semibold text-sky-300"
-          style={{ left: `${Math.min(93, Math.max(7, configPct))}%` }}
-        >
-          ▲ This config: {configEq.toFixed(1)} eq.
-        </span>
+    <div className="relative" aria-label="AIOMux load bar">
+      <div className="flex h-2 overflow-hidden rounded-full border border-[--border] bg-black/30">
+        <div
+          className="h-full bg-emerald-500/90"
+          style={{ width: `${greenPct}%` }}
+        />
+        <div
+          className="h-full bg-amber-400/90"
+          style={{ width: `${amberPct}%` }}
+        />
+        <div className="h-full bg-red-500/90" style={{ width: `${redPct}%` }} />
       </div>
-      <div className="relative">
-        <div className="flex h-7 overflow-hidden rounded-lg border border-[--border] bg-black/30">
-          <div
-            className="h-full bg-gradient-to-b from-emerald-400/90 to-emerald-600/90"
-            style={{ width: `${greenPct}%` }}
-          />
-          <div
-            className="h-full bg-gradient-to-b from-amber-400/90 to-amber-600/90"
-            style={{ width: `${amberPct}%` }}
-          />
-          <div
-            className="h-full bg-gradient-to-b from-red-400/90 to-red-700/90"
-            style={{ width: `${redPct}%` }}
-          />
-        </div>
-        {greenPct >= 10 && (
-          <span
-            className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-950/80"
-            style={{ left: `${greenPct / 2}%` }}
-          >
-            {safe > 0 ? `Safe · 0–${safe}` : 'Safe · 0'}
-          </span>
-        )}
-        {amberPct >= 10 && raw > safe && (
-          <span
-            className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-950/80"
-            style={{ left: `${greenPct + amberPct / 2}%` }}
-          >
-            {raw === safe + 1 ? `Tight · ${raw}` : `Tight · ${safe + 1}–${raw}`}
-          </span>
-        )}
-        {redPct >= 10 && max > raw + 0.5 && (
-          <span
-            className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-950/80"
-            style={{ left: `${greenPct + amberPct + redPct / 2}%` }}
-          >
-            At risk · {raw + 1}+
-          </span>
-        )}
+      {liveSessions > 0 && (
         <span
-          className="pointer-events-none absolute inset-y-0 z-10 w-0 -translate-x-1/2"
-          style={{ left: `${configPct}%` }}
-          title="Estimated load of the visible presets"
-        >
-          <span className="absolute inset-y-0 left-1/2 w-[2px] -translate-x-1/2 bg-sky-300 shadow" />
-          <span className="absolute -top-1 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 rounded-[2px] border border-slate-950 bg-sky-300" />
-        </span>
-        <span
-          className="pointer-events-none absolute inset-y-0 z-10 w-0 -translate-x-1/2"
-          style={{ left: `${livePct}%` }}
+          className="pointer-events-none absolute top-1/2 z-10 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-slate-950 bg-slate-50 shadow"
+          style={{ left: `${Math.min(98, Math.max(2, livePct))}%` }}
           title="Active AIOMux playback load"
-        >
-          <span className="absolute inset-y-0 left-1/2 w-[2px] -translate-x-1/2 bg-slate-50 shadow" />
-          <span className="absolute -bottom-1 left-1/2 h-2.5 w-2.5 -translate-x-1/2 rounded-full border border-slate-950 bg-slate-50" />
-        </span>
-      </div>
-      <div className="relative mt-1 h-4">
-        {ticks.map((tick) => (
-          <span
-            key={tick}
-            className="absolute -translate-x-1/2 text-[10px] text-[--muted]"
-            style={{
-              left: `${Math.min(98, Math.max(2, (tick / max) * 100))}%`,
-            }}
-          >
-            {tick}
-          </span>
-        ))}
-      </div>
-      <div className="relative h-5">
-        <span
-          className="absolute -translate-x-1/2 whitespace-nowrap text-[11px] font-semibold text-slate-100"
-          style={{ left: `${Math.min(93, Math.max(7, livePct))}%` }}
-        >
-          ● Live now: {liveSessions}{' '}
-          {liveSessions === 1 ? 'session' : 'sessions'}
-        </span>
-      </div>
+        />
+      )}
     </div>
   );
 }
@@ -546,189 +441,116 @@ function ServerCapacityPanel({
   const configEq = impact.totalEquivalent;
   const liveEq = capacity.live.playbackEquivalent;
   const liveSessions = capacity.live.playbackSessions;
-  const status = capacityStatus(capacity, configEq);
-  const statusLabel =
-    status === 'safe' ? 'Safe' : status === 'tight' ? 'Tight' : 'At risk';
-  const statusClass =
-    status === 'safe'
-      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+  const status =
+    liveEq > raw + 1e-9 || configEq > raw + 1e-9
+      ? ('risk' as const)
+      : liveEq > safe + 1e-9 || configEq > safe + 1e-9 || capacity.recentOom
+        ? ('tight' as const)
+        : ('safe' as const);
+  const headlineClass =
+    status === 'risk'
+      ? 'text-red-300'
       : status === 'tight'
-        ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
-        : 'border-red-500/35 bg-red-500/10 text-red-300';
-  const bottleneck = capacity.budget.bottleneck
-    ? CAPACITY_RESOURCE_LABELS[capacity.budget.bottleneck]
-    : '—';
-  const reservePercent = Math.round(capacity.reserve * 100);
-  const bandwidthLabel =
-    capacity.bandwidthConfigured && capacity.hardware.bandwidthMbps !== null
-      ? `${formatCapacityNumber(capacity.hardware.bandwidthMbps)} Mbps`
-      : 'not configured';
-  const chipClass =
-    'inline-flex items-center gap-1 rounded-lg border border-[--border] bg-black/20 px-2.5 py-1.5 text-xs text-[--muted]';
-  const chipValueClass = 'font-semibold text-white';
+        ? 'text-amber-300'
+        : 'text-white';
 
-  let alertIntent: 'success' | 'warning' | 'alert' = 'success';
-  let alertTitle = 'Configuration fits within the safe limit.';
-  let alertDescription =
-    'Hidden presets add no card, probing or playback load.';
-  if (liveEq > raw + 1e-9) {
-    alertIntent = 'alert';
-    alertTitle = 'Live load is above raw capacity.';
-    alertDescription = capacity.guardEnabled
-      ? 'The guard will hold new AIOMux sessions and return diagnostic cards for blocked presets.'
-      : 'Playback may degrade until a stream stops.';
-  } else if (liveEq > safe + 1e-9) {
-    alertIntent = 'warning';
-    alertTitle = 'Live load is above the safe limit.';
-    alertDescription = capacity.guardEnabled
-      ? 'The next session or card can be held with a diagnostic card instead of degrading the server.'
-      : 'Playback may degrade until a stream stops.';
-  } else if (configEq > raw + 1e-9) {
-    alertIntent = 'alert';
-    alertTitle =
-      'If every shown preset played at once, this exceeds raw capacity.';
-    alertDescription =
-      'Hide a preset or choose a lighter HLS profile to reduce the peak load.';
-  } else if (configEq > safe + 1e-9) {
-    alertIntent = 'warning';
-    alertTitle =
-      'This configuration fits raw capacity but not the safety margin.';
-    alertDescription =
-      'It is tight when all shown presets play together. Hide a preset or choose a lighter HLS profile.';
+  const cpuCores = capacity.hardware.cpuCores;
+  const cpuPercent =
+    cpuCores > 0
+      ? Math.max(0, (capacity.hardware.cpuUsageCores / cpuCores) * 100)
+      : 0;
+  const liveParts = [
+    `${liveSessions} active ${liveSessions === 1 ? 'play' : 'plays'}`,
+    `CPU ${cpuPercent.toFixed(1)}%`,
+    `RAM ${formatCapacityGbValue(capacity.hardware.memoryUsedBytes)} / ${formatCapacityGbValue(capacity.hardware.memoryTotalBytes)} GB`,
+  ];
+  if (capacity.live.selectionCount > 0) {
+    liveParts.push(`probing ${capacity.live.selectionCount}`);
   }
   if (!capacity.bandwidthConfigured) {
-    alertDescription +=
-      ' Uplink is not configured: bandwidth is not evaluated in this estimate.';
+    liveParts.push('Bandwidth not configured');
+  }
+
+  let riskIntent: 'warning' | 'alert' = 'warning';
+  let riskTitle: string | null = null;
+  let riskDescription = '';
+  if (liveEq > raw + 1e-9) {
+    riskIntent = 'alert';
+    riskTitle = 'Live load is above raw capacity.';
+    riskDescription = capacity.guardEnabled
+      ? 'New playbacks are held before they start.'
+      : 'Playback may degrade until a stream stops.';
+  } else if (liveEq > safe + 1e-9) {
+    riskTitle = 'Live load is above the safe limit.';
+    riskDescription = capacity.guardEnabled
+      ? 'New playbacks may be held until a session ends.'
+      : 'Playback may degrade until a stream stops.';
+  } else if (configEq > raw + 1e-9) {
+    riskIntent = 'alert';
+    riskTitle = 'All shown presets playing at once would exceed raw capacity.';
+    riskDescription =
+      'Hide a preset or pick a lighter HLS profile to lower the peak.';
+  } else if (configEq > safe + 1e-9) {
+    riskTitle =
+      'All shown presets playing at once would exceed the safe margin.';
+    riskDescription =
+      'Hide a preset or pick a lighter HLS profile to lower the peak.';
   }
 
   const oomMinutes = Math.max(
     1,
     Math.ceil(capacity.oomCooldownRemainingMs / 60_000)
   );
-  const oomDescription = capacity.guardEnabled
-    ? `AIOMux restarted or recovered after running out of memory. The admission budget is temporarily reduced to ${safe} safe equivalent ${safe === 1 ? 'session' : 'sessions'} for about ${oomMinutes} more ${oomMinutes === 1 ? 'minute' : 'minutes'}; blocked cards show a server_memory diagnostic.`
-    : `AIOMux restarted or recovered after running out of memory. The safe budget is temporarily reduced to ${safe} equivalent ${safe === 1 ? 'session' : 'sessions'} for about ${oomMinutes} more ${oomMinutes === 1 ? 'minute' : 'minutes'}.`;
-
-  const guardHint = capacity.guardEnabled
-    ? `Guard: admits up to ${safe} safe equivalent ${safe === 1 ? 'session' : 'sessions'} at once; above that, a new card comes with a diagnostic card instead of starting playback.`
-    : 'Guard is disabled: this panel is advisory only. Set AIOMUX_GUARD_ENABLED=1 on the server to hold new sessions and emit diagnostic cards.';
-  const listingHint = `Listing: ${impact.visibleCount} visible ${impact.visibleCount === 1 ? 'preset' : 'presets'} = ${impact.visibleCount} parallel probing ${impact.visibleCount === 1 ? 'pass' : 'passes'} per refresh; hidden presets add no load. Probing now: ${capacity.live.selectionCount} ${capacity.live.selectionCount === 1 ? 'selection' : 'selections'} ≈ ${capacity.live.selectionEquivalent.toFixed(1)} eq. (tracked separately from playback).`;
 
   return (
-    <SettingsCard
-      description="Estimated from the server's real container limits. Values are in simultaneous Balanced · 1080p sessions (1.0 eq.)."
-      action={
-        <span
-          className={cn(
-            'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold',
-            statusClass
-          )}
-        >
-          <span className="h-2 w-2 rounded-full bg-current shadow-[0_0_0_3px_currentColor] opacity-80" />
-          {statusLabel}
-        </span>
-      }
-    >
-      <div className="flex flex-wrap gap-2">
-        <span className={chipClass}>
-          <b className={chipValueClass}>
-            {formatCapacityNumber(capacity.hardware.cpuCores)}
-          </b>{' '}
-          vCPU
-        </span>
-        <span className={chipClass}>
-          <b className={chipValueClass}>
-            {formatCapacityGb(capacity.hardware.memoryTotalBytes)}
-          </b>{' '}
-          RAM
-        </span>
-        <span className={chipClass}>
-          <b className={chipValueClass}>
-            {formatCapacityGb(capacity.hardware.diskFreeBytes)}
-          </b>{' '}
-          free
-        </span>
-        <span className={chipClass}>
-          <b className={chipValueClass}>{bandwidthLabel}</b> uplink
-        </span>
-        <span className={chipClass}>
-          <b className={chipValueClass}>{impact.visibleCount}</b>{' '}
-          {impact.visibleCount === 1 ? 'preset visible' : 'presets visible'}
-        </span>
-        <span className={chipClass}>
-          <b className={chipValueClass}>{liveSessions}</b>{' '}
-          {liveSessions === 1 ? 'session live' : 'sessions live'}
-        </span>
-      </div>
+    <SettingsCard>
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+          <p className={cn('text-sm font-semibold', headlineClass)}>
+            {safe > 0
+              ? `Safe for about ${safe} simultaneous ${safe === 1 ? 'playback' : 'playbacks'}`
+              : 'No safe headroom for new playbacks'}
+          </p>
+          <span className="text-xs text-[--muted]">Balanced · 1080p</span>
+        </div>
 
-      <div>
-        <p className="text-sm font-semibold text-white">
-          {safe > 0
-            ? `Safe for about ${safe} simultaneous ${safe === 1 ? 'playback' : 'playbacks'}`
-            : 'No safe headroom for new playbacks'}{' '}
-          <span className="text-xs font-normal text-[--muted]">
-            (reference: Balanced · 1080p)
-          </span>
-        </p>
-        <p className="mt-1 text-xs leading-relaxed text-[--muted]">
-          Raw capacity: <b className="text-slate-200">{raw}</b> · Bottleneck:{' '}
-          <b className="text-slate-200">{bottleneck}</b> · Reserve:{' '}
-          {reservePercent}% · Visible configuration ≈{' '}
-          <b className="text-slate-200">{configEq.toFixed(1)}</b> eq.{' '}
-          {capacity.recentOom
-            ? `· OOM cooldown active (temporary limit ${safe})`
-            : ''}
-          {!capacity.bandwidthConfigured ? '· Bandwidth not evaluated' : ''}
-        </p>
-      </div>
-
-      <ImpactBar
-        safe={safe}
-        raw={raw}
-        configEq={configEq}
-        liveEq={liveEq}
-        liveSessions={liveSessions}
-      />
-
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[--muted]">
-        <span className="inline-flex items-center gap-1.5">
-          <i className="inline-block h-2 w-2 rotate-45 rounded-[1px] bg-sky-300" />
-          This configuration (visible presets)
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <i className="inline-block h-2 w-2 rounded-full bg-slate-100" />
-          Active sessions now (playback estimate)
-        </span>
-      </div>
-
-      <Alert
-        intent={alertIntent}
-        title={alertTitle}
-        description={alertDescription}
-        isClosable={false}
-      />
-
-      {capacity.recentOom && (
-        <Alert
-          intent="warning"
-          title="Recent out-of-memory event"
-          description={oomDescription}
-          isClosable={false}
+        <ImpactBar
+          safe={safe}
+          raw={raw}
+          liveEq={liveEq}
+          liveSessions={liveSessions}
         />
-      )}
 
-      {!capacity.hardware.ffmpegAvailable && (
-        <Alert
-          intent="alert"
-          title="Playback engine unavailable"
-          description="ffmpeg was not found on the server. AIOMux cards will show a diagnostic card until the administrator fixes the installation."
-          isClosable={false}
-        />
-      )}
+        <p className="text-xs tabular-nums text-[--muted]">
+          {liveParts.join(' · ')}
+        </p>
 
-      <div className="space-y-1 border-t border-[--border] pt-3 text-[11px] leading-relaxed text-[--muted]">
-        <p>{guardHint}</p>
-        <p>{listingHint}</p>
+        {riskTitle && (
+          <Alert
+            intent={riskIntent}
+            title={riskTitle}
+            description={riskDescription}
+            isClosable={false}
+          />
+        )}
+
+        {capacity.recentOom && (
+          <Alert
+            intent="warning"
+            title="Recent out-of-memory event"
+            description={`Safe capacity is temporarily reduced to ${safe} equivalent ${safe === 1 ? 'session' : 'sessions'} for about ${oomMinutes} more ${oomMinutes === 1 ? 'minute' : 'minutes'}.`}
+            isClosable={false}
+          />
+        )}
+
+        {!capacity.hardware.ffmpegAvailable && (
+          <Alert
+            intent="alert"
+            title="Playback engine unavailable"
+            description="ffmpeg was not found on the server. AIOMux cards will show a diagnostic card until this is fixed."
+            isClosable={false}
+          />
+        )}
       </div>
     </SettingsCard>
   );
@@ -1597,29 +1419,6 @@ export function StreamMergeCard() {
               const presetEq = preset.enabled
                 ? (presetImpact?.equivalent ?? 0)
                 : 0;
-              const loadLevel =
-                presetEq <= 0.85 ? 'low' : presetEq <= 1.25 ? 'medium' : 'high';
-              const loadFill = !preset.enabled
-                ? 'bg-slate-500'
-                : loadLevel === 'low'
-                  ? 'bg-gradient-to-r from-emerald-500 to-emerald-400'
-                  : loadLevel === 'medium'
-                    ? 'bg-gradient-to-r from-amber-500 to-amber-300'
-                    : 'bg-gradient-to-r from-red-500 to-red-400';
-              const loadTagClass = !preset.enabled
-                ? 'border-[--border] text-[--muted]'
-                : loadLevel === 'low'
-                  ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
-                  : loadLevel === 'medium'
-                    ? 'border-amber-500/25 bg-amber-500/10 text-amber-300'
-                    : 'border-red-500/25 bg-red-500/10 text-red-300';
-              const loadLabel = !preset.enabled
-                ? 'Hidden'
-                : loadLevel === 'low'
-                  ? 'Low'
-                  : loadLevel === 'medium'
-                    ? 'Medium'
-                    : 'High';
               return (
                 <SortableRow key={key} id={key}>
                   <div className={rowActionsClass}>
@@ -1679,6 +1478,14 @@ export function StreamMergeCard() {
                       <span className="truncate text-sm font-medium text-white">
                         {preset.name}
                       </span>
+                      {capacityEnabled && presetImpact && preset.enabled && (
+                        <span
+                          className="shrink-0 text-[11px] tabular-nums text-[--muted]"
+                          title={`Estimated at ${presetImpact.quality} · ${presetImpact.profile} profile (1.0× = Balanced 1080p). Playback is charged by the selected stream's actual resolution.`}
+                        >
+                          {presetEq.toFixed(1)}×
+                        </span>
+                      )}
                       {!preset.enabled && (
                         <span className="shrink-0 rounded-full border border-[--border] px-2 py-0.5 text-[10px] uppercase tracking-wide text-[--muted]">
                           Hidden
@@ -1688,41 +1495,6 @@ export function StreamMergeCard() {
                     <span className="mt-0.5 block truncate text-xs text-[--muted]">
                       {presetSummary(preset)}
                     </span>
-                    {capacityEnabled && presetImpact && (
-                      <span
-                        className="mt-1.5 flex max-w-xs items-center gap-2"
-                        title={
-                          preset.enabled
-                            ? `Estimated load: ${presetEq.toFixed(2)}× Balanced 1080p (${presetImpact.quality} · ${presetImpact.profile})`
-                            : 'Hidden presets add no card, probing or playback load'
-                        }
-                      >
-                        <span className="h-1.5 min-w-[72px] flex-1 overflow-hidden rounded-full bg-[--border]">
-                          <span
-                            className={cn(
-                              'block h-full rounded-full transition-all',
-                              loadFill
-                            )}
-                            style={{
-                              width: `${Math.min(100, (presetEq / 1.6) * 100)}%`,
-                            }}
-                          />
-                        </span>
-                        <span className="shrink-0 text-[10px] tabular-nums text-[--muted]">
-                          {preset.enabled
-                            ? `${presetEq.toFixed(1)} eq.`
-                            : 'Hidden'}
-                        </span>
-                        <span
-                          className={cn(
-                            'shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide',
-                            loadTagClass
-                          )}
-                        >
-                          {loadLabel}
-                        </span>
-                      </span>
-                    )}
                   </button>
                   <div className={cn(rowControlsClass, 'md:contents')}>
                     <div
