@@ -1,0 +1,37 @@
+name: Cleanup legacy :aiomux image tag
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete GHCR package version carrying the legacy :aiomux tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OWNER="CRaulD"
+          PKG="aiostreams-aiomux"
+          versions=$(gh api --paginate "users/${OWNER}/packages/container/${PKG}/versions?per_page=100")
+          printf '%s\n' "$versions" > /tmp/versions.json
+          ids=$(jq -r '.[] | select((.metadata.container.tags // []) | index("aiomux")) | .id' /tmp/versions.json)
+          if [ -z "$ids" ]; then
+            echo "No package version has the legacy :aiomux tag."
+            exit 0
+          fi
+          for id in $ids; do
+            tags=$(jq -r --argjson id "$id" '.[] | select(.id == $id) | (.metadata.container.tags // []) | join(",")' /tmp/versions.json)
+            echo "Version $id tags: $tags"
+            if printf '%s\n' "$tags" | grep -Eq '(^|,)(v[0-9].*|latest)(,|$)'; then
+              echo "Refusing to delete a version that carries release/stable tags: $tags"
+              exit 1
+            fi
+            gh api -X DELETE "users/${OWNER}/packages/container/${PKG}/versions/${id}"
+            echo "Deleted version $id"
+          done
