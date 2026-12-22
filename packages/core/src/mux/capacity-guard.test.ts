@@ -145,7 +145,7 @@ describe('capacity guard', () => {
     first.lease.release();
   });
 
-  it('charges playback by the selected stream resolution, not the preset ceiling', () => {
+  it('charges playback by the selected stream resolution, with one heavy stream allowed up to raw', () => {
     capacityGuard.setProbeForTesting(fakeProbe());
     const flexible = {
       id: 'flexible',
@@ -159,13 +159,29 @@ describe('capacity guard', () => {
       presetEquivalentSessions({ hls: { profile: 'default' } })
     );
 
-    // A confirmed 4K stream from the flexible preset exceeds safe 3 on its own.
+    // A confirmed 4K stream from the flexible preset exceeds safe 3 on its own,
+    // but fits raw 4 and is admitted once while the server is idle.
     const uhd = capacityGuard.acquirePlayback(flexible, {
       kind: 'session',
       qualityTier: '2160p',
     });
-    assert.equal(uhd.ok, false);
-    if (!uhd.ok) assert.equal(uhd.code, 'session_limit');
+    assert.equal(uhd.ok, true);
+    if (!uhd.ok) return;
+    assert.ok(uhd.weight > 3 && uhd.weight <= 4);
+    const during = capacityGuard.acquirePlayback(flexible, {
+      qualityTier: '1080p',
+    });
+    assert.equal(during.ok, false);
+    if (!during.ok) assert.equal(during.code, 'session_limit');
+    uhd.lease.release();
+
+    // A 4K stream above raw capacity stays blocked even when idle.
+    const tooHeavy = capacityGuard.acquirePlayback(
+      { id: 'fast-uhd', name: 'Fast', hls: { profile: 'fast' } },
+      { kind: 'session', qualityTier: '2160p' }
+    );
+    assert.equal(tooHeavy.ok, false);
+    if (!tooHeavy.ok) assert.equal(tooHeavy.code, 'session_limit');
 
     // A 1080p stream from the same preset is charged as 1080p: two fit, a third does not.
     const first = capacityGuard.acquirePlayback(flexible, {

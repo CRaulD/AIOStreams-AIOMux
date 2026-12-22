@@ -346,19 +346,39 @@ describe('AIOMux HLS playback guard', () => {
     });
     assert.ok(config);
     const preset = config.presets[0]!;
-    // The preset estimate is 1080p (~1.2x), so only the actual 4K tier blocks it.
-    const uhdId = createSession({
+    const fastPreset = {
+      ...preset,
+      id: 'fast-flex',
+      name: 'Fast',
+      hls: { ...preset.hls, profile: 'fast' as const },
+    };
+
+    // A single 4K stream from the idle Default preset fits raw capacity (4) and
+    // is admitted even though it weighs more than the safe budget (3).
+    const defaultUhdId = createSession({
       ...balancedSnapshot(preset),
       playbackQualityTier: '2160p',
     });
-    const blocked = await fetch(`${baseUrl}/${uhdId}/index.m3u8`);
+    const singleHeavy = await fetch(`${baseUrl}/${defaultUhdId}/index.m3u8`);
+    assert.equal(singleHeavy.status, 200);
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 1);
+    await closeAllHlsSessions();
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
+
+    // Fast 4K exceeds raw capacity on its own; the preset estimate (~1.6x at
+    // 1080p) would fit, so only the stored actual quality blocks it.
+    const fastUhdId = createSession({
+      ...balancedSnapshot(fastPreset),
+      playbackQualityTier: '2160p',
+    });
+    const blocked = await fetch(`${baseUrl}/${fastUhdId}/index.m3u8`);
     assert.equal(blocked.status, 503);
     const body = (await blocked.json()) as { code?: string };
     assert.equal(body.code, 'session_limit');
     assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
 
     const hdId = createSession({
-      ...balancedSnapshot(preset),
+      ...balancedSnapshot(fastPreset),
       playbackQualityTier: '1080p',
     });
     const admitted = await fetch(`${baseUrl}/${hdId}/index.m3u8`);

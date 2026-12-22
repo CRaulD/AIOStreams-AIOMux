@@ -381,7 +381,9 @@ class CapacityGuard {
       qualityTier: options.qualityTier,
     });
     if (blocked) return blocked;
-    const limit = this.perPlaybackLimit(state, weight);
+    const limit = this.perPlaybackLimit(state, weight, {
+      allowSingleOverSafe: true,
+    });
     if (limit) return limit;
     const lease = this.addLease(weight, options.kind ?? 'session', {
       sessionId: options.sessionId,
@@ -392,7 +394,8 @@ class CapacityGuard {
 
   private perPlaybackLimit(
     state: GuardState,
-    newWeight: number
+    newWeight: number,
+    options: { allowSingleOverSafe?: boolean } = {}
   ): CapacityDenial | null {
     // Both selections and playback openings must fit the current safe budget.
     // Selection leases themselves are not counted as playback load.
@@ -400,6 +403,17 @@ class CapacityGuard {
       state.playbackEquivalent + newWeight >
       state.effectiveSafeSessions + 1e-9
     ) {
+      // A heavy stream (for example 4K) can weigh more than the safe budget on
+      // its own. On an idle, healthy server it is still allowed as long as it
+      // fits the raw capacity; every following playback must stay within safe.
+      if (
+        options.allowSingleOverSafe &&
+        state.playbackEquivalent <= 1e-9 &&
+        !state.recentOom &&
+        newWeight <= state.budget.rawSessions + 1e-9
+      ) {
+        return null;
+      }
       return this.limitDenial(state);
     }
     return null;
