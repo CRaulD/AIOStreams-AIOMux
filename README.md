@@ -48,6 +48,12 @@ startup and full seeking support.
   hidden donors never appear in the list, API responses, preload or visible statistics. The
   pool is not user-configurable: when AIOMux is enabled with `STREAM_MERGE_BEST_OF_BOTH=1`,
   it always runs.
+- **Presets as separate cards.** Save up to 5 AIOMux presets — each with its own language,
+  addons, pool filters and HLS playback profile — and show up to 3 of them as separate cards
+  (`AIOMux · <name>`). Drag presets to choose the card order. Playback profiles are
+  **Server default**, **Balanced**, **Fast**, **Eco** and **Custom** (sync wait up to 14s,
+  prefetch, background worker, idle close and per-session cache, always clamped to the
+  server's cache ceiling).
 - **Best-of-both selection with strict language filters.** Picks the best video by your
   filters (preferred quality, resolution, bitrate, codec, channels) and pairs it with a
   confirmed audio track in the selected language. Language is a hard filter: no audio in that
@@ -126,8 +132,11 @@ The first run pulls the image. The container includes a healthcheck and exposes 
 1. Open `${BASE_URL}/stremio/configure` (for local tests:
    `http://localhost:3000/stremio/configure`).
 2. Add your debrid/service credentials and addons as usual.
-3. Open the **AIOMux** tab, enable it, and select the audio language, video addons, audio
-   addons and pool filters. AIOMux always uses its own donor pool when enabled, regardless of
+3. Open the **AIOMux** tab. Under **Presets**, add or edit presets (up to 5 saved, up to 3
+   shown as cards); each preset sets its name, mode, audio language, video/audio addons, pool
+   filters and HLS playback profile. Drag presets to change the card order, then use **Card
+   display** to enable AIOMux and choose whether cards are pinned to the top and whether only
+   merged cards are listed. AIOMux always uses its own donor pool when enabled, regardless of
    AIOStreams' global filters; the native stream list keeps respecting those global filters.
 4. Save, then install the addon in Stremio (or another Stremio-compatible app) from the
    Save & Install step.
@@ -180,11 +189,11 @@ The essentials enabled by the sample `.env`:
 | Variable | Default | Description |
 | --- | --- | --- |
 | `STREAM_MERGE_ENABLED` | off | Enables Stream Merge / AIOMux in the server. |
-| `STREAM_MERGE_BEST_OF_BOTH` | off | Best-of-both selection, Formatter-aware card with real origins, strict language pairing, independent donor pool and first-open sync wait. Off keeps legacy behavior including the legacy donor pool. |
+| `STREAM_MERGE_BEST_OF_BOTH` | off | Best-of-both selection, multi-preset cards with per-preset HLS profiles, Formatter-aware card with real origins, strict language pairing, independent donor pool and first-open sync wait. Off keeps legacy behavior including the legacy donor pool. |
 | `MUX_ENABLED` | off | Enables the mux subsystem and session routes. |
 | `MUX_HLS_ENABLED` | off | Enables HLS playback mode. |
 | `MUX_HLS_PREFETCH` | off | Pre-warms confirmed HLS sessions and next-episode indexes. |
-| `MUX_HLS_SYNC_WAIT_MS` | `13000` | First-open sync wait budget in ms (max `14000`); `0` restores the legacy 2s wait. |
+| `MUX_HLS_SYNC_WAIT_MS` | `13000` | Server default first-open sync wait budget in ms (max `14000`); used by presets on **Server default**, while each preset profile can set its own wait. `0` restores the legacy 2s wait. |
 
 ---
 
