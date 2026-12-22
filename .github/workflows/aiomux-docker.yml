@@ -2,8 +2,6 @@ name: AIOMux Docker Image
 
 on:
   push:
-    branches:
-      - aiomux
     tags:
       - 'v*-aiomux*'
   workflow_dispatch:
@@ -26,13 +24,17 @@ jobs:
       - name: Compute image tags
         id: tags
         run: |
-          TAGS="aiomux sha-$(git rev-parse --short HEAD)"
+          TAGS="sha-$(git rev-parse --short HEAD)"
           if [[ "${GITHUB_REF}" == refs/tags/v*-aiomux* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
-            TAGS="${TAGS} ${VERSION} ${GITHUB_REF_NAME}"
+            TAGS="${VERSION} ${GITHUB_REF_NAME} ${TAGS}"
             if [[ "${GITHUB_REF_NAME}" != *-* ]]; then
               TAGS="${TAGS} latest"
             fi
+          else
+            # Manual workflow_dispatch builds are development snapshots only.
+            # They never publish a released version tag or the stable/latest tag.
+            TAGS="edge ${TAGS}"
           fi
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 

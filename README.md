@@ -84,6 +84,9 @@ See [docs/AIOMux.md](docs/AIOMux.md) for screenshots, behavior details and tunin
 The published image already contains everything AIOMux needs (`ffmpeg` and `ffprobe`
 included) and is built for `linux/amd64` and `linux/arm64`.
 
+The sample `compose.yaml` is pinned to the latest tagged release (`v2.38.1-aiomux-beta.4`).
+Changes on the `aiomux` branch that have not been tagged yet are not part of the quick start.
+
 **Requirements**
 
 - Docker Engine 24+ (or Docker Desktop) with Docker Compose v2.
@@ -113,9 +116,7 @@ openssl rand -hex 32
 (Windows PowerShell: `-join ((0..31) | ForEach-Object { '{0:x2}' -f (Get-Random -Minimum 0 -Maximum 255) })`)
 
 The AIOMux flags (`STREAM_MERGE_ENABLED`, `STREAM_MERGE_BEST_OF_BOTH`, `MUX_ENABLED`,
-`MUX_HLS_ENABLED`, `MUX_HLS_PREFETCH`) are already enabled in the sample. The optional
-capacity panel and admission guard (`AIOMUX_CAPACITY_ENABLED`, `AIOMUX_GUARD_ENABLED`)
-are off by default — see [Server capacity and guard](docs/AIOMux.md#server-capacity-and-guard).
+`MUX_HLS_ENABLED`, `MUX_HLS_PREFETCH`) are already enabled in the sample.
 Never commit or share your `.env`.
 
 ### 3. Start the container
@@ -134,12 +135,11 @@ The first run pulls the image. The container includes a healthcheck and exposes 
 1. Open `${BASE_URL}/stremio/configure` (for local tests:
    `http://localhost:3000/stremio/configure`).
 2. Add your debrid/service credentials and addons as usual.
-3. Open the **AIOMux** tab. Under **Presets**, add or edit presets (up to 5 saved, up to 3
-   shown as cards); each preset sets its name, audio language, video/audio addons, pool
-   filters and HLS playback profile. Drag presets to change the card order, then use **Card
-   display** to enable AIOMux and choose whether cards are pinned to the top and whether only
-   merged cards are listed. AIOMux always uses its own donor pool when enabled, regardless of
+3. Open the **AIOMux** tab, enable AIOMux and configure the audio language, video/audio
+   addons and pool filters. AIOMux always uses its own donor pool when enabled, regardless of
    AIOStreams' global filters; the native stream list keeps respecting those global filters.
+   The presets/HLS playback profile layout described in [docs/AIOMux.md](docs/AIOMux.md) is on
+   the `aiomux` branch and is not in the pinned `v2.38.1-aiomux-beta.4` image yet.
 4. Save, then install the addon in Stremio (or another Stremio-compatible app) from the
    Save & Install step.
 
@@ -148,8 +148,8 @@ default wait budget is 13s, capped at 14s); later plays of that pair are fast.
 
 ### 5. Update
 
-New images are published automatically by GitHub Actions on every push to the `aiomux`
-branch (tag `aiomux`) and on release tags (version tags). To update:
+New images are published by GitHub Actions only when a release tag (`v*-aiomux*`) is
+pushed. To update, change the image tag in `compose.yaml` to the new release, then run:
 
 ```bash
 docker compose pull
@@ -160,22 +160,27 @@ docker compose up -d
 
 | Tag | Meaning |
 | --- | --- |
-| `ghcr.io/crauld/aiostreams-aiomux:aiomux` | Latest build from the `aiomux` branch (used by the sample `compose.yaml`). |
-| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.4` | Pinned release version. |
+| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.4` | Latest tagged release (pinned in the sample `compose.yaml`). |
 | `ghcr.io/crauld/aiostreams-aiomux:latest` | Latest stable release (published when a stable tag is created). |
+| `ghcr.io/crauld/aiostreams-aiomux:edge` | Manual development build, not a release; not recommended for regular use. |
+| `ghcr.io/crauld/aiostreams-aiomux:sha-<short>` | Build for a specific commit (release or development). |
 
-Pin a version tag in `compose.yaml` if you prefer only updating on releases.
+The old rolling `:aiomux` tag is deprecated and no longer updated — use a version tag.
 
 <details>
 <summary><strong>Build from source instead</strong></summary>
+
+This tracks the `aiomux` branch (unreleased development code). For the validated release,
+use the pinned image above.
 
 ```bash
 git clone --branch aiomux https://github.com/CRaulD/AIOStreams-AIOMux.git
 cd AIOStreams-AIOMux
 cp .env.sample .env
 # Set BASE_URL and SECRET_KEY in .env, then build the image locally:
-docker build -t ghcr.io/crauld/aiostreams-aiomux:aiomux .
-docker compose up -d
+docker build -t aiostreams-aiomux:local .
+docker run -d --name aiostreams --restart unless-stopped \
+  --env-file .env -p 3000:3000 -v ./data:/app/data aiostreams-aiomux:local
 ```
 
 The first build compiles the app inside Docker and takes several minutes.

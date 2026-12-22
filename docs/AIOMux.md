@@ -22,7 +22,7 @@
 The fork publishes a Docker image with `ffmpeg` and `ffprobe` already included:
 
 ```bash
-docker pull ghcr.io/crauld/aiostreams-aiomux:aiomux
+docker pull ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.4
 ```
 
 Images are built for `linux/amd64` and `linux/arm64`. See the [README Docker Quick Start](../README.md#-docker-quick-start) for the full copy-paste setup and the [latest release](https://github.com/CRaulD/AIOStreams-AIOMux/releases) for pinned version tags.
