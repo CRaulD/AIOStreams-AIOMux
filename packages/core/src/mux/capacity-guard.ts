@@ -245,7 +245,11 @@ class CapacityGuard {
   }
 
   private currentProbe(): CapacityHardwareProbe {
-    return this.testProbe ?? probeCapacityHardwareSync();
+    if (this.testProbe) return this.testProbe;
+    if (!settingsStore.initialised) return probeCapacityHardwareSync();
+    return probeCapacityHardwareSync({
+      uplinkMbpsOverride: settingsStore.current.aiomux.uplinkMbps,
+    });
   }
 
   private configured(): CapacityGuardConfig {

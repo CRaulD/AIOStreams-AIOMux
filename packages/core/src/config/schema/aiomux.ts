@@ -52,6 +52,21 @@ const maxPlaybacks = z
     return n;
   });
 
+/** Uplink in Mbps: 0 disables bandwidth checks; positive finite values enable them. */
+const uplinkMbps = z
+  .union([z.number(), z.string()])
+  .transform((value, ctx) => {
+    const n = typeof value === 'string' ? Number(value.trim()) : value;
+    if (!Number.isFinite(n) || n < 0 || n > 100_000) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Uplink bandwidth must be between 0 and 100000 Mbps, got ${JSON.stringify(value)}.`,
+      });
+      return z.NEVER;
+    }
+    return n;
+  });
+
 export const aiomuxSchema = {
   guardEnabled: {
     schema: booleanFlag,
@@ -85,5 +100,16 @@ export const aiomuxSchema = {
     requiresRestart: false,
     secret: false,
     ui: { kind: 'number' as const, min: 0, max: 64, step: 1 },
+  },
+  uplinkMbps: {
+    schema: uplinkMbps,
+    default: 0,
+    label: 'Uplink bandwidth (Mbps)',
+    description:
+      'Server upload bandwidth in Mbps used by capacity estimates and the bandwidth guard check. `0` leaves bandwidth unconfigured (network ignored, which is optimistic for 4K). When set, the environment variable AIOMUX_UPLINK_MBPS overrides this value.',
+    env: 'AIOMUX_UPLINK_MBPS',
+    requiresRestart: false,
+    secret: false,
+    ui: { kind: 'number' as const, min: 0, max: 100000, step: 1 },
   },
 } as const satisfies RuntimeConfigSection;

@@ -17,7 +17,7 @@ import {
 import { Switch } from '@aiostreams/ui/switch';
 import { TextInput } from '@aiostreams/ui/text-input';
 import { Tooltip } from '@aiostreams/ui/tooltip';
-import { FiCopy, FiEdit2, FiPlus, FiTrash2 } from 'react-icons/fi';
+import { FiCopy, FiEdit2, FiMinus, FiPlus, FiTrash2 } from 'react-icons/fi';
 import { toast } from 'sonner';
 import { useMenu } from '@/context/menu';
 import { useSession } from '@/context/session';
@@ -29,10 +29,18 @@ import {
   useSettings,
 } from '../../../../app/dashboard/settings/queries';
 import {
+  CAPACITY_RESOURCES,
+  capacityBottleneckForLoad,
+  capacityCostForPreset,
+  capacityProjectedEquivalent,
+  estimateAdditionalScreens,
   estimatePresetConfig,
-  estimatePresetFitsNow,
+  estimateScenarioCapacity,
+  type CapacityBudget,
   type CapacityConfigImpact,
   type CapacityQualityTier,
+  type CapacityResource,
+  type CapacityWeights,
 } from '../../../../../../core/src/utils/capacity-model';
 import {
   DrillIn,
@@ -417,97 +425,407 @@ function formatPlaysRange(min: number, max: number): string {
   return `≈${formatPlaysNumber(min)}–${formatPlaysNumber(max)}`;
 }
 
-function formatTierRange(
-  minTier: CapacityQualityTier,
-  maxTier: CapacityQualityTier
+function formatProfileLabel(profile: string): string {
+  if (profile === 'default') return 'Default';
+  return profile.charAt(0).toUpperCase() + profile.slice(1);
+}
+
+const CAPACITY_RESOURCE_LABELS: Record<CapacityResource, string> = {
+  cpu: 'CPU',
+  memory: 'RAM',
+  cache: 'Cache',
+  bandwidth: 'Bandwidth',
+};
+
+function bottleneckLabel(resource: CapacityResource | null): string {
+  return resource ? CAPACITY_RESOURCE_LABELS[resource] : '—';
+}
+
+function formatResourceAmount(
+  resource: CapacityResource,
+  value: number
 ): string {
-  return minTier === maxTier
-    ? QUALITY_TIER_LABELS[minTier]
-    : `${QUALITY_TIER_LABELS[minTier]}–${QUALITY_TIER_LABELS[maxTier]}`;
+  if (resource === 'cpu') return `${formatPlaysNumber(value)} cores`;
+  if (resource === 'bandwidth') return `${formatPlaysNumber(value)} Mbps`;
+  return `${formatCapacityGbValue(value)} GB`;
 }
 
-function formatFitsNow(count: number, tier: CapacityQualityTier): string {
-  const label = QUALITY_TIER_LABELS[tier];
-  return count > 0 ? `≈${count} at ${label}` : `none at ${label}`;
+const BALANCED_HD_COST = capacityCostForPreset(
+  { hls: { profile: 'balanced' } },
+  '1080p'
+);
+const BALANCED_UHD_COST = capacityCostForPreset(
+  { hls: { profile: 'balanced' } },
+  '2160p'
+);
+
+interface CapacityScenario {
+  key: string;
+  label: string;
+  detail: string;
+  cost: CapacityWeights;
+  weight: number;
+  rawScreens: number;
+  safeScreens: number;
+  maxNote?: string;
 }
 
-function ImpactBar({
+function CapacityScaleBar({
   safe,
   raw,
   liveEq,
-  liveSessions,
-  selectionCount,
-  presetMin,
-  presetMax,
+  value,
 }: {
   safe: number;
   raw: number;
   liveEq: number;
-  liveSessions: number;
-  selectionCount: number;
-  presetMin: number;
-  presetMax: number;
+  value?: number;
 }) {
-  const max = Math.max(
-    raw + 1,
-    Math.ceil(Math.max(liveEq, raw, safe, presetMax, 3)) + 1
-  );
-  const pct = (value: number) =>
-    Math.min(100, Math.max(0, (value / max) * 100));
-  const greenPct = pct(Math.min(safe, raw));
-  const amberPct = Math.max(0, pct(raw) - greenPct);
-  const redPct = Math.max(0, 100 - pct(raw));
-  const livePct = pct(liveEq);
-  const bandStart = presetMin > 0 ? pct(presetMin) : null;
-  const bandEnd = presetMax > 0 ? pct(presetMax) : null;
-  const showMarker = liveSessions > 0 || selectionCount > 0 || liveEq > 0.05;
+  const max = Math.max(1, raw + 1, Math.ceil(raw * 1.25), Math.ceil(liveEq + 1));
+  const pct = (v: number) => Math.min(100, Math.max(0, (v / max) * 100));
+  const safePct = pct(Math.min(safe, raw));
+  const rawPct = pct(raw);
+  const valuePct = value === undefined ? null : pct(value);
+  const valueTone =
+    value === undefined
+      ? null
+      : value > raw + 1e-9
+        ? 'bg-red-500/90'
+        : value > safe + 1e-9
+          ? 'bg-amber-400/90'
+          : 'bg-emerald-400/90';
+  const showLive = liveEq > 0.05;
 
   return (
-    <div>
-      <div className="relative" aria-label="AIOMux load bar">
-        <div className="flex h-2 overflow-hidden rounded-full border border-[--border] bg-black/30">
+    <div className="space-y-1">
+      <div
+        className="relative h-2.5 overflow-hidden rounded-full border border-[--border] bg-black/30"
+        aria-label="AIOMux capacity scale"
+      >
+        <div
+          className="absolute inset-y-0 left-0 bg-emerald-500/25"
+          style={{ width: `${safePct}%` }}
+        />
+        <div
+          className="absolute inset-y-0 bg-amber-400/20"
+          style={{
+            left: `${safePct}%`,
+            width: `${Math.max(0, rawPct - safePct)}%`,
+          }}
+        />
+        <div
+          className="absolute inset-y-0 right-0 bg-red-500/20"
+          style={{ left: `${rawPct}%` }}
+        />
+        {valuePct !== null && valueTone && (
           <div
-            className="h-full bg-emerald-500/90"
-            style={{ width: `${greenPct}%` }}
-          />
-          <div
-            className="h-full bg-amber-400/90"
-            style={{ width: `${amberPct}%` }}
-          />
-          <div
-            className="h-full bg-red-500/90"
-            style={{ width: `${redPct}%` }}
-          />
-        </div>
-        {bandStart !== null && bandEnd !== null && bandEnd >= bandStart && (
-          <span
-            className="pointer-events-none absolute inset-y-0 z-[1] rounded-[2px] border-x border-white/40 bg-white/15"
-            style={{
-              left: `${bandStart}%`,
-              width: `${Math.max(0.8, Math.min(100, bandEnd) - bandStart)}%`,
-            }}
-            title="Total weight of the shown presets if they all played at once (1080p to their highest selectable quality)"
+            className={cn('absolute inset-y-0 left-0 rounded-full', valueTone)}
+            style={{ width: `${valuePct}%` }}
+            title={`Simulated load: ≈${formatPlaysNumber(value ?? 0)} equivalent plays`}
           />
         )}
-        {showMarker && (
+        {showLive && (
           <span
             className="pointer-events-none absolute top-1/2 z-10 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-slate-950 bg-slate-50 shadow"
-            style={{ left: `${Math.min(98, Math.max(2, livePct))}%` }}
-            title="Active AIOMux load (measured usage + startup forecast)"
+            style={{ left: `${Math.min(98, Math.max(2, pct(liveEq)))}%` }}
+            title={`Live load: ≈${formatPlaysNumber(liveEq)} equivalent plays`}
           />
         )}
       </div>
-      <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 text-[10px] tabular-nums text-[--muted]">
-        <span className="text-emerald-300">
-          Safe 0–{formatPlaysCount(safe)}
+    </div>
+  );
+}
+
+function CeilingLegend({ safe, raw }: { safe: number; raw: number }) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] tabular-nums text-[--muted]">
+      <span className="text-emerald-300">
+        Safe 0–{formatPlaysCount(safe)}
+      </span>
+      {raw > safe && (
+        <span className="text-amber-300">
+          Tight {formatPlaysCount(safe)}–{formatPlaysCount(raw)}
         </span>
-        {raw > safe && (
-          <span className="text-amber-300">
-            Tight {formatPlaysCount(safe)}–{formatPlaysCount(raw)}
+      )}
+      <span className="text-red-300">Over {formatPlaysCount(raw)}+</span>
+      <span>· 1.0 eq. = Balanced 1080p play</span>
+    </div>
+  );
+}
+
+function ScenarioCapacityRow({ row }: { row: CapacityScenario }) {
+  const total = Math.max(0, row.rawScreens);
+  const useSlots = total > 0 && total <= 12;
+
+  return (
+    <li className="grid grid-cols-1 gap-1.5 py-1.5 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_auto] sm:items-center sm:gap-3">
+      <div className="min-w-0">
+        <p className="truncate text-xs font-medium text-white/90">
+          {row.label}
+        </p>
+        <p className="truncate text-[10px] text-[--muted]">{row.detail}</p>
+      </div>
+      <div
+        className="flex h-3 min-w-0 items-center gap-0.5"
+        title={`${row.safeScreens} safe screens, ${row.rawScreens} raw max`}
+      >
+        {total === 0 ? (
+          <span className="text-[10px] text-[--muted]">—</span>
+        ) : useSlots ? (
+          Array.from({ length: total }, (_, index) => (
+            <span
+              key={index}
+              className={cn(
+                'h-2.5 min-w-0 flex-1 rounded-[2px]',
+                index < row.safeScreens
+                  ? 'bg-emerald-400/90'
+                  : 'bg-amber-400/80'
+              )}
+            />
+          ))
+        ) : (
+          <span className="flex h-2.5 w-full overflow-hidden rounded-full bg-black/30">
+            <span
+              className="h-full bg-emerald-400/90"
+              style={{
+                width: `${(row.safeScreens / Math.max(1, total)) * 100}%`,
+              }}
+            />
+            <span className="h-full flex-1 bg-amber-400/80" />
           </span>
         )}
-        <span className="text-red-300">Over {formatPlaysCount(raw)}+</span>
       </div>
+      <div className="flex flex-wrap items-baseline gap-x-1.5 text-[11px] tabular-nums sm:justify-end">
+        <span
+          className={cn(
+            'font-semibold',
+            row.safeScreens > 0 ? 'text-emerald-300' : 'text-amber-300'
+          )}
+        >
+          {row.safeScreens} safe
+        </span>
+        <span className="text-[--muted]">/ {row.rawScreens} raw max</span>
+        {row.maxNote && (
+          <span className="w-full text-[10px] text-[--muted] sm:text-right">
+            {row.maxNote}
+          </span>
+        )}
+      </div>
+    </li>
+  );
+}
+
+function ScreenStepper({
+  row,
+  count,
+  onChange,
+}: {
+  row: CapacityScenario;
+  count: number;
+  onChange: (next: number) => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[--radius-md] border border-[--border] bg-black/20 px-2.5 py-2">
+      <div className="min-w-0">
+        <p className="truncate text-xs font-medium text-white/90">
+          {row.label}
+        </p>
+        <p className="truncate text-[10px] text-[--muted]">
+          {row.detail} · ≈{formatPlaysNumber(row.weight)} eq./screen
+        </p>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <IconButton
+          size="sm"
+          rounded
+          intent="gray-subtle"
+          icon={<FiMinus />}
+          aria-label={`Remove one ${row.label} screen`}
+          disabled={count <= 0}
+          onClick={() => onChange(Math.max(0, count - 1))}
+        />
+        <span className="w-6 text-center text-sm font-semibold tabular-nums text-white">
+          {count}
+        </span>
+        <IconButton
+          size="sm"
+          rounded
+          intent="primary-subtle"
+          icon={<FiPlus />}
+          aria-label={`Add one ${row.label} screen`}
+          disabled={count >= 99}
+          onClick={() => onChange(Math.min(99, count + 1))}
+        />
+      </div>
+    </div>
+  );
+}
+
+function ResourceUsageGrid({
+  budget,
+  load,
+  safeLimit,
+  includeBandwidth,
+  bottleneck,
+}: {
+  budget: CapacityBudget;
+  load: CapacityWeights;
+  safeLimit: number;
+  includeBandwidth: boolean;
+  bottleneck: CapacityResource | null;
+}) {
+  const safeShare =
+    budget.rawSessions > 0
+      ? Math.min(1, Math.max(0, safeLimit / budget.rawSessions))
+      : 0;
+
+  return (
+    <div className="grid gap-2 sm:grid-cols-2">
+      {CAPACITY_RESOURCES.map((resource) => {
+        const estimate = budget.resources[resource];
+        const configured =
+          resource === 'bandwidth'
+            ? includeBandwidth
+            : Number.isFinite(estimate.rawPool) && estimate.rawPool > 0;
+        const loadValue = Math.max(0, load[resource] ?? 0);
+
+        if (!configured) {
+          return (
+            <div
+              key={resource}
+              className="rounded-[--radius-md] border border-[--border] bg-black/[0.15] px-2 py-1.5 text-[11px]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[--muted]">
+                  {CAPACITY_RESOURCE_LABELS[resource]}
+                </span>
+                <span className="text-[--muted]">
+                  {resource === 'bandwidth'
+                    ? 'Not configured — ignored'
+                    : 'Not available'}
+                </span>
+              </div>
+            </div>
+          );
+        }
+
+        const rawPool = estimate.rawPool;
+        const safePool = rawPool * safeShare;
+        const loadPct = Math.min(100, (loadValue / rawPool) * 100);
+        const safePct = Math.min(100, safeShare * 100);
+        const tone =
+          loadValue > rawPool + 1e-9
+            ? 'bg-red-500/90'
+            : loadValue > safePool + 1e-9
+              ? 'bg-amber-400/90'
+              : 'bg-emerald-400/90';
+        const isLimiting = resource === bottleneck;
+
+        return (
+          <div
+            key={resource}
+            className="rounded-[--radius-md] border border-[--border] bg-black/[0.15] px-2 py-1.5 text-[11px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[--muted]">
+                {CAPACITY_RESOURCE_LABELS[resource]}
+                {isLimiting && (
+                  <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-1.5 py-px text-[9px] font-medium uppercase tracking-wide text-amber-300">
+                    Limit first
+                  </span>
+                )}
+              </span>
+              <span className="tabular-nums text-[--muted]">
+                {formatResourceAmount(resource, loadValue)} /{' '}
+                {formatResourceAmount(resource, rawPool)}
+              </span>
+            </div>
+            <div className="relative mt-1 h-1.5 overflow-hidden rounded-full bg-black/30">
+              <div
+                className="absolute inset-y-0 left-0 bg-emerald-500/20"
+                style={{ width: `${safePct}%` }}
+              />
+              <div
+                className="absolute inset-y-0 bg-amber-400/[0.15]"
+                style={{ left: `${safePct}%`, right: 0 }}
+              />
+              <div
+                className={cn('absolute inset-y-0 left-0 rounded-full', tone)}
+                style={{ width: `${loadPct}%` }}
+              />
+              <span
+                className="absolute inset-y-0 w-px bg-white/40"
+                style={{ left: `${safePct}%` }}
+              />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function BandwidthSettingField() {
+  const qc = useQueryClient();
+  const { data } = useSettings();
+  const saveSettings = useSaveSettings();
+  const entry = data?.keys.find((item) => item.key === 'aiomux.uplinkMbps');
+  const locked = entry?.source === 'environment';
+  const [value, setValue] = React.useState(0);
+
+  React.useEffect(() => {
+    if (!data) return;
+    setValue(Number(entry?.value ?? 0));
+  }, [data, entry?.value]);
+
+  if (!data) return null;
+
+  const save = () => {
+    saveSettings.mutate(
+      { 'aiomux.uplinkMbps': value },
+      {
+        onSuccess: () => {
+          toast.success('Uplink bandwidth saved');
+          qc.invalidateQueries({ queryKey: ['aiomux-capacity'] });
+        },
+        onError: (error) => {
+          toast.error(
+            error instanceof Error
+              ? error.message
+              : 'Could not save uplink bandwidth'
+          );
+        },
+      }
+    );
+  };
+
+  return (
+    <div className="flex flex-wrap items-end gap-2">
+      <div className="min-w-40">
+        <NumberInput
+          label="Uplink (Mbps)"
+          help={
+            locked
+              ? `Locked by environment: ${entry?.env ?? 'AIOMUX_UPLINK_MBPS'}`
+              : '0 = not configured (network ignored)'
+          }
+          value={value}
+          min={0}
+          max={100000}
+          step={1}
+          disabled={locked}
+          onValueChange={setValue}
+        />
+      </div>
+      <Button
+        size="sm"
+        intent="primary"
+        rounded
+        disabled={locked || saveSettings.isPending}
+        onClick={save}
+      >
+        {saveSettings.isPending ? 'Saving...' : 'Save'}
+      </Button>
     </div>
   );
 }
@@ -602,6 +920,12 @@ function GuardSettingsCard() {
             onValueChange={setMaxPlaybacks}
           />
         </div>
+        <div className="border-t border-white/5 pt-3">
+          <p className="mb-2 text-xs font-medium text-[--muted]">
+            Upload bandwidth
+          </p>
+          <BandwidthSettingField />
+        </div>
         {envOverrides.length > 0 && (
           <p className="text-[11px] text-[--muted]">
             Locked by environment: {envOverrides.join(', ')}
@@ -633,10 +957,12 @@ function ServerCapacityPanel({
   capacity,
   impact,
   presets,
+  isAdmin,
 }: {
   capacity: AiomuxCapacitySnapshot;
   impact: CapacityConfigImpact;
   presets: readonly StreamMergePreset[];
+  isAdmin: boolean;
 }) {
   const raw = capacity.budget.rawSessions;
   const safe = capacity.effectiveSafeSessions;
@@ -645,44 +971,145 @@ function ServerCapacityPanel({
   const liveEq = capacity.live.projectedEquivalent;
   const liveSessions = capacity.live.playbackSessions;
   const guardOn = capacity.guardEnabled;
-  const status =
-    liveEq > raw + 1e-9
-      ? ('risk' as const)
-      : liveEq > safe + 1e-9 || capacity.recentOom
-        ? ('tight' as const)
-        : ('safe' as const);
-  const headlineClass =
-    status === 'risk'
-      ? 'text-red-300'
-      : status === 'tight'
-        ? 'text-amber-300'
-        : 'text-white';
+  const includeBandwidth = capacity.bandwidthConfigured;
+  const [counts, setCounts] = React.useState<Record<string, number>>({});
+  const [showBandwidthField, setShowBandwidthField] = React.useState(false);
+
+  const scenarios = React.useMemo<CapacityScenario[]>(() => {
+    const options = { includeBandwidth, safeLimit: safe };
+    const base = [
+      {
+        key: 'balanced-1080p',
+        label: 'Balanced · 1080p',
+        detail: 'Reference profile',
+        cost: BALANCED_HD_COST,
+      },
+      {
+        key: 'balanced-2160p',
+        label: 'Balanced · 4K',
+        detail: 'Balanced profile',
+        cost: BALANCED_UHD_COST,
+      },
+    ].map((row) => {
+      const estimate = estimateScenarioCapacity(
+        row.cost,
+        capacity.budget,
+        options
+      );
+      return {
+        ...row,
+        weight: estimate.weight,
+        rawScreens: estimate.rawScreens,
+        safeScreens: estimate.safeScreens,
+      };
+    });
+
+    const presetScenarios = impact.presets.flatMap((entry) => {
+      if (!entry.enabled) return [];
+      const preset = presets[entry.index];
+      if (!preset) return [];
+      const cost = capacityCostForPreset(preset, entry.quality);
+      const estimate = estimateScenarioCapacity(
+        cost,
+        capacity.budget,
+        options
+      );
+      let maxNote: string | undefined;
+      if (entry.qualityMax !== entry.quality) {
+        const maxEstimate = estimateScenarioCapacity(
+          capacityCostForPreset(preset, entry.qualityMax),
+          capacity.budget,
+          options
+        );
+        maxNote = `${QUALITY_TIER_LABELS[entry.qualityMax]} max: ${maxEstimate.safeScreens} safe / ${maxEstimate.rawScreens} raw`;
+      }
+      return [
+        {
+          key: `preset-${entry.index}`,
+          label: entry.name,
+          detail: `${QUALITY_TIER_LABELS[entry.quality]} · ${formatProfileLabel(entry.profile)}`,
+          cost,
+          weight: estimate.weight,
+          rawScreens: estimate.rawScreens,
+          safeScreens: estimate.safeScreens,
+          maxNote,
+        },
+      ];
+    });
+
+    return [...base, ...presetScenarios];
+  }, [capacity.budget, impact.presets, includeBandwidth, presets, safe]);
+
+  const simulatedLoad = React.useMemo<CapacityWeights>(() => {
+    const load: CapacityWeights = {
+      cpu: 0,
+      memory: 0,
+      cache: 0,
+      bandwidth: 0,
+    };
+    for (const row of scenarios) {
+      const count = counts[row.key] ?? 0;
+      if (count <= 0) continue;
+      for (const resource of CAPACITY_RESOURCES) {
+        load[resource] += row.cost[resource] * count;
+      }
+    }
+    return load;
+  }, [counts, scenarios]);
+
+  const totalScreens = scenarios.reduce(
+    (sum, row) => sum + (counts[row.key] ?? 0),
+    0
+  );
+  const simulatedEquivalent = capacityProjectedEquivalent(
+    capacity.budget,
+    simulatedLoad,
+    { includeBandwidth }
+  );
+  const simStatus: 'safe' | 'tight' | 'over' =
+    simulatedEquivalent > raw + 1e-9
+      ? 'over'
+      : simulatedEquivalent > safe + 1e-9
+        ? 'tight'
+        : 'safe';
+  const activeBottleneck =
+    capacityBottleneckForLoad(simulatedLoad, capacity.budget, {
+      includeBandwidth,
+    }) ?? capacity.budget.bottleneck;
+  const fitsSafeHd = estimateAdditionalScreens(
+    BALANCED_HD_COST,
+    simulatedLoad,
+    capacity.budget,
+    safe,
+    { includeBandwidth }
+  );
+  const fitsSafeUhd = estimateAdditionalScreens(
+    BALANCED_UHD_COST,
+    simulatedLoad,
+    capacity.budget,
+    safe,
+    { includeBandwidth }
+  );
+  const fitsRawHd = estimateAdditionalScreens(
+    BALANCED_HD_COST,
+    simulatedLoad,
+    capacity.budget,
+    raw,
+    { includeBandwidth }
+  );
+  const fitsRawUhd = estimateAdditionalScreens(
+    BALANCED_UHD_COST,
+    simulatedLoad,
+    capacity.budget,
+    raw,
+    { includeBandwidth }
+  );
 
   const cpuCores = capacity.hardware.cpuCores;
   const cpuPercent =
     cpuCores > 0
       ? Math.max(0, (capacity.hardware.cpuUsageCores / cpuCores) * 100)
       : 0;
-  const liveParts = [
-    `${liveSessions} active ${liveSessions === 1 ? 'play' : 'plays'}`,
-    `Load now ≈${formatPlaysCount(liveEq)} plays`,
-    `CPU ${cpuPercent.toFixed(1)}%`,
-    `RAM ${formatCapacityGbValue(capacity.hardware.memoryUsedBytes)} / ${formatCapacityGbValue(capacity.hardware.memoryTotalBytes)} GB`,
-  ];
-  if (capacity.guardMaxPlaybacks > 0) {
-    liveParts.push(`cap ${capacity.guardMaxPlaybacks} plays`);
-  }
-  if (capacity.live.selectionCount > 0) {
-    liveParts.push(`probing ${capacity.live.selectionCount}`);
-  }
-  if (capacity.effectiveReserve > capacity.reserve + 1e-9) {
-    liveParts.push(
-      `reserve tightened to ${Math.round(capacity.effectiveReserve * 100)}%`
-    );
-  }
-  if (!capacity.bandwidthConfigured) {
-    liveParts.push('Bandwidth not configured');
-  }
 
   let riskIntent: 'warning' | 'alert' = 'warning';
   let riskTitle: string | null = null;
@@ -700,7 +1127,7 @@ function ServerCapacityPanel({
     } else if (configEqMax > raw + 1e-9) {
       riskIntent = 'alert';
       riskTitle = 'All shown presets at once could exceed raw capacity.';
-      riskDescription = `At their heaviest selectable resolution they would reach about ${formatPlaysCount(configEqMax)} plays. Hide a preset, lower its max resolution or pick a lighter HLS profile to lower the peak.`;
+      riskDescription = `At their heaviest selectable resolution they would reach about ${formatPlaysCount(configEqMax)} equivalent plays. Hide a preset, lower its max resolution or pick a lighter HLS profile to lower the peak.`;
     } else if (configEq > raw + 1e-9) {
       riskIntent = 'alert';
       riskTitle = 'All shown presets at once would exceed raw capacity.';
@@ -731,111 +1158,202 @@ function ServerCapacityPanel({
       : configEq > safe + 1e-9
         ? 'text-amber-300'
         : 'text-white';
-  const visiblePresets = impact.presets.filter((entry) => entry.enabled);
 
   return (
     <SettingsCard>
       <div className="space-y-2.5">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-          <p className={cn('text-sm font-semibold', headlineClass)}>
-            {guardOn
-              ? safe > 0
-                ? `Safe for about ${safe} simultaneous ${safe === 1 ? 'playback' : 'playbacks'}`
-                : 'No safe headroom for new playbacks'
-              : 'Capacity guard is off'}
-          </p>
-          <span className="text-xs text-[--muted]">Balanced · 1080p</span>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-[--muted]">
+              Capacity ceiling · {capacity.reference}
+            </p>
+            <p className="mt-0.5 text-xl font-semibold tracking-tight text-white tabular-nums">
+              {safe > 0 ? (
+                <>
+                  Safe for about{' '}
+                  <span className="text-emerald-300">{safe}</span>{' '}
+                  simultaneous {safe === 1 ? 'playback' : 'playbacks'}
+                </>
+              ) : (
+                'No safe headroom for new playbacks'
+              )}
+            </p>
+            <p className="mt-0.5 text-[11px] text-[--muted]">
+              Safe limit keeps the {Math.round(capacity.effectiveReserve * 100)}%
+              reserve free; raw max is 100% of the limiting resource.
+            </p>
+            <p className="mt-1 text-xs text-[--muted] tabular-nums">
+              Safe {formatPlaysCount(safe)} · Tight{' '}
+              {formatPlaysCount(safe)}–{formatPlaysCount(raw)} · Raw max{' '}
+              {formatPlaysCount(raw)} · reserve{' '}
+              {Math.round(capacity.effectiveReserve * 100)}%
+              {capacity.guardMaxPlaybacks > 0 &&
+                ` · hard cap ${capacity.guardMaxPlaybacks} plays`}
+            </p>
+          </div>
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[--border] bg-black/20 px-2.5 py-1 text-[11px] text-[--muted]">
+            Limit first:{' '}
+            <span className="font-medium text-white">
+              {bottleneckLabel(capacity.budget.bottleneck)}
+            </span>
+          </span>
         </div>
 
-        <ImpactBar
-          safe={safe}
-          raw={raw}
-          liveEq={liveEq}
-          liveSessions={liveSessions}
-          selectionCount={capacity.live.selectionCount}
-          presetMin={impact.visibleCount > 0 ? configEq : 0}
-          presetMax={impact.visibleCount > 0 ? configEqMax : 0}
-        />
+        <div className="space-y-1.5 rounded-[--radius-md] border border-[--border] bg-gray-950/25 px-3 py-2.5">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+            <p className="text-xs font-semibold uppercase tracking-wide text-[--muted]">
+              Capacity by scenario
+            </p>
+            <p className="text-[10px] text-[--muted]">
+              Scale in equivalent Balanced 1080p plays · live marker shows
+              current load
+            </p>
+          </div>
+          <CapacityScaleBar safe={safe} raw={raw} liveEq={liveEq} />
+          <CeilingLegend safe={safe} raw={raw} />
+          <ul className="mt-1 divide-y divide-white/5 border-t border-white/5 pt-0.5">
+            {scenarios.map((row) => (
+              <ScenarioCapacityRow key={row.key} row={row} />
+            ))}
+          </ul>
+          {impact.visibleCount > 0 && (
+            <p className="border-t border-white/5 pt-1.5 text-[11px] text-[--muted]">
+              If every shown preset plays once:{' '}
+              <span className={cn('font-medium tabular-nums', configPeakClass)}>
+                {formatPlaysRange(configEq, configEqMax)} eq. plays
+              </span>
+            </p>
+          )}
+        </div>
 
-        <p className="text-xs tabular-nums text-[--muted]">
-          {liveParts.join(' · ')}
-        </p>
+        <div className="space-y-2 rounded-[--radius-md] border border-[--border] bg-gray-950/25 px-3 py-2.5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide text-[--muted]">
+                What-if simulator
+              </p>
+              <p className="text-[11px] text-[--muted]">
+                Add or remove screens to see how much of this server's ceiling
+                they use.
+              </p>
+            </div>
+            {totalScreens > 0 && (
+              <Button
+                size="sm"
+                intent="gray-outline"
+                rounded
+                onClick={() => setCounts({})}
+              >
+                Reset
+              </Button>
+            )}
+          </div>
 
-        {impact.visibleCount > 0 && (
-          <div className="space-y-1 rounded-[--radius-md] border border-[--border] bg-gray-950/25 px-2.5 py-2">
-            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs">
-              <span className="text-[--muted]">
-                All shown presets at once:{' '}
-                <span
-                  className={cn('font-medium tabular-nums', configPeakClass)}
-                >
-                  {formatPlaysRange(configEq, configEqMax)} plays
+          <div className="grid gap-1.5 sm:grid-cols-2">
+            {scenarios.map((row) => (
+              <ScreenStepper
+                key={row.key}
+                row={row}
+                count={counts[row.key] ?? 0}
+                onChange={(next) =>
+                  setCounts((prev) => ({
+                    ...prev,
+                    [row.key]: Math.max(0, Math.min(99, next)),
+                  }))
+                }
+              />
+            ))}
+          </div>
+
+          <div className="space-y-1.5 rounded-[--radius-md] border border-[--border] bg-black/20 px-2.5 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-[--muted] tabular-nums">
+                Simulated load{' '}
+                <span className="font-semibold text-white">
+                  ≈{formatPlaysNumber(simulatedEquivalent)} eq. plays
+                </span>{' '}
+                of {formatPlaysCount(safe)} safe / {formatPlaysCount(raw)} raw
+                max
+              </p>
+              <span
+                className={cn(
+                  'rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide',
+                  simStatus === 'over'
+                    ? 'border-red-400/30 bg-red-500/10 text-red-300'
+                    : simStatus === 'tight'
+                      ? 'border-amber-400/30 bg-amber-400/10 text-amber-300'
+                      : 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
+                )}
+              >
+                {simStatus}
+              </span>
+            </div>
+            <CapacityScaleBar
+              safe={safe}
+              raw={raw}
+              liveEq={liveEq}
+              value={simulatedEquivalent}
+            />
+            <p className="text-[11px] text-[--muted] tabular-nums">
+              {totalScreens === 0
+                ? `Add screens above. From idle it fits safely: ${fitsSafeHd} × 1080p or ${fitsSafeUhd} × 4K.`
+                : simStatus === 'over'
+                  ? `Over raw max by ≈${formatPlaysNumber(Math.max(0, simulatedEquivalent - raw))} eq. plays — remove a screen to return under the limit.`
+                  : simStatus === 'tight'
+                    ? `No safe headroom left (≈${formatPlaysNumber(Math.max(0, simulatedEquivalent - safe))} eq. over safe); up to ${fitsRawHd} more 1080p or ${fitsRawUhd} more 4K before raw max.`
+                    : `Fits safely: ${fitsSafeHd} more 1080p or ${fitsSafeUhd} more 4K.`}
+            </p>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[--muted]">
+              <span>Resource use for this mix</span>
+              <span>
+                Limit first:{' '}
+                <span className="font-medium text-white">
+                  {bottleneckLabel(activeBottleneck)}
                 </span>
               </span>
-              {guardOn && (
-                <span className="text-[10px] text-[--muted]">
-                  Right now · refreshes live
-                </span>
-              )}
             </div>
-            <ul className="space-y-0.5">
-              {visiblePresets.map((entry) => {
-                const preset = presets[entry.index];
-                if (!preset) return null;
-                const fitsBase = estimatePresetFitsNow(
-                  capacity,
-                  preset,
-                  entry.quality
-                );
-                const fitsMax =
-                  entry.qualityMax !== entry.quality
-                    ? estimatePresetFitsNow(capacity, preset, entry.qualityMax)
-                    : null;
-                return (
-                  <li
-                    key={entry.id}
-                    className="flex flex-wrap items-baseline justify-between gap-x-2 text-[11px]"
-                  >
-                    <span className="min-w-0 truncate text-[--muted]">
-                      {entry.name}
-                      <span className="ml-1 tabular-nums text-white/80">
-                        {formatPlaysRange(
-                          entry.equivalent,
-                          entry.equivalentMax
-                        )}{' '}
-                        plays
-                      </span>
-                    </span>
-                    {guardOn && (
-                      <span className="tabular-nums text-[--muted]">
-                        Right now:{' '}
-                        <span
-                          className={cn(
-                            fitsBase > 0 ? 'text-emerald-300' : 'text-amber-300'
-                          )}
-                        >
-                          {formatFitsNow(fitsBase, entry.quality)}
-                        </span>
-                        {fitsMax !== null && (
-                          <>
-                            {' · '}
-                            <span
-                              className={cn(
-                                fitsMax > 0
-                                  ? 'text-emerald-300'
-                                  : 'text-amber-300'
-                              )}
-                            >
-                              {formatFitsNow(fitsMax, entry.qualityMax)}
-                            </span>
-                          </>
-                        )}
-                      </span>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+            <ResourceUsageGrid
+              budget={capacity.budget}
+              load={simulatedLoad}
+              safeLimit={safe}
+              includeBandwidth={includeBandwidth}
+              bottleneck={activeBottleneck}
+            />
+          </div>
+        </div>
+
+        {!capacity.bandwidthConfigured && (
+          <div className="space-y-2 rounded-[--radius-md] border border-amber-400/25 bg-amber-400/5 px-2.5 py-2">
+            <p className="text-xs font-semibold text-amber-200">
+              Bandwidth not configured
+            </p>
+            <p className="text-[11px] text-[--muted]">
+              Network is ignored in these estimates, so they are optimistic —
+              especially for 4K. Configure your server upload speed to include
+              bandwidth in the ceiling and guard checks.
+            </p>
+            {isAdmin ? (
+              showBandwidthField ? (
+                <BandwidthSettingField />
+              ) : (
+                <Button
+                  size="sm"
+                  intent="warning-subtle"
+                  rounded
+                  onClick={() => setShowBandwidthField(true)}
+                >
+                  Configure bandwidth
+                </Button>
+              )
+            ) : (
+              <p className="text-[11px] text-[--muted]">
+                Ask an administrator to set Uplink bandwidth or the
+                AIOMUX_UPLINK_MBPS environment variable.
+              </p>
+            )}
           </div>
         )}
 
@@ -852,7 +1370,7 @@ function ServerCapacityPanel({
           <Alert
             intent="info"
             title="Capacity guard is off"
-            description="New playbacks are never held. Live usage is still metered above; enable the guard in Guard settings to hold new plays near the safe margin."
+            description="New playbacks are never held. Live usage is still metered below; enable the guard in Guard settings to hold new plays near the safe margin."
             isClosable={false}
           />
         )}
@@ -874,6 +1392,31 @@ function ServerCapacityPanel({
             isClosable={false}
           />
         )}
+
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[--border] pt-2 text-[11px] tabular-nums text-[--muted]">
+          <span>
+            Live now: {liveSessions} active{' '}
+            {liveSessions === 1 ? 'play' : 'plays'} · CPU{' '}
+            {cpuPercent.toFixed(1)}% · RAM{' '}
+            {formatCapacityGbValue(capacity.hardware.memoryUsedBytes)} /{' '}
+            {formatCapacityGbValue(capacity.hardware.memoryTotalBytes)} GB ·
+            live load ≈{formatPlaysNumber(liveEq)} eq. of{' '}
+            {formatPlaysCount(safe)} safe
+          </span>
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            {capacity.live.selectionCount > 0 && (
+              <span>probing {capacity.live.selectionCount}</span>
+            )}
+            <span>
+              {guardOn
+                ? `Guard on · reserve ${Math.round(capacity.effectiveReserve * 100)}%`
+                : 'Guard off'}
+            </span>
+            {capacity.guardMaxPlaybacks > 0 && (
+              <span>cap {capacity.guardMaxPlaybacks} plays</span>
+            )}
+          </span>
+        </div>
       </div>
     </SettingsCard>
   );
@@ -1704,6 +2247,7 @@ export function StreamMergeCard() {
                 capacity={capacity}
                 impact={capacityImpact}
                 presets={presets}
+                isAdmin={isAdmin}
               />
               {isAdmin && <GuardSettingsCard />}
             </>
@@ -1817,7 +2361,7 @@ export function StreamMergeCard() {
                             presetImpact.equivalent,
                             presetImpact.equivalentMax
                           )}{' '}
-                          plays
+                          eq. load
                         </span>
                       )}
                       {!preset.enabled && (

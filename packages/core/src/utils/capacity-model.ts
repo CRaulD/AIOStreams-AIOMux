@@ -549,6 +549,136 @@ export function capacityProjectedEquivalent(
   return budget.rawSessions * worstShare;
 }
 
+export interface CapacityScenarioEstimate {
+  /** Bottleneck-normalized equivalent sessions of one screen in this scenario. */
+  weight: number;
+  /** Whole simultaneous screens before the safety reserve (raw ceiling). */
+  rawScreens: number;
+  /** Whole simultaneous screens inside the safe limit. */
+  safeScreens: number;
+}
+
+/**
+ * Translate one scenario's per-screen cost into whole simultaneous screens
+ * using the same raw/safe ceilings as the guard. `safeLimit` defaults to the
+ * budget safe limit; pass `effectiveSafeSessions` to reflect an OOM cooldown.
+ */
+export function estimateScenarioCapacity(
+  cost: CapacityWeights,
+  budget: CapacityBudget,
+  options: {
+    includeBandwidth?: boolean;
+    safeLimit?: number;
+  } = {}
+): CapacityScenarioEstimate {
+  const weight = equivalentSessionsForCost(cost, {
+    includeBandwidth: options.includeBandwidth,
+    budget,
+  });
+  const rawLimit = budget.rawSessions;
+  const safeLimit = options.safeLimit ?? budget.safeSessions;
+  if (
+    !Number.isFinite(weight) ||
+    weight <= 0 ||
+    !Number.isFinite(rawLimit) ||
+    rawLimit <= 0
+  ) {
+    return { weight: Math.max(0, weight), rawScreens: 0, safeScreens: 0 };
+  }
+  const rawScreens = Math.floor(rawLimit / weight + 1e-9);
+  const safeScreens = Math.max(
+    0,
+    Math.min(
+      rawScreens,
+      Number.isFinite(safeLimit) && safeLimit > 0
+        ? Math.floor(safeLimit / weight + 1e-9)
+        : 0
+    )
+  );
+  return { weight, rawScreens, safeScreens };
+}
+
+/**
+ * How many more screens of one scenario fit inside an equivalent limit
+ * (usually the safe limit) given an existing simulated load. Uses the exact
+ * per-resource inequality behind capacityProjectedEquivalent, so mixed
+ * scenarios remain consistent with the guard.
+ */
+export function estimateAdditionalScreens(
+  cost: CapacityWeights,
+  load: CapacityWeights,
+  budget: CapacityBudget,
+  limitEquivalent: number,
+  options: { includeBandwidth?: boolean } = {}
+): number {
+  if (
+    !Number.isFinite(budget.rawSessions) ||
+    budget.rawSessions <= 0 ||
+    !Number.isFinite(limitEquivalent) ||
+    limitEquivalent < 0
+  ) {
+    return 0;
+  }
+  const includeBandwidth = options.includeBandwidth === true;
+  const limitShare = limitEquivalent / budget.rawSessions;
+  let maxScreens = Infinity;
+  for (const resource of CAPACITY_RESOURCES) {
+    if (resource === 'bandwidth' && !includeBandwidth) continue;
+    const rawPool = budget.resources[resource]?.rawPool;
+    if (
+      typeof rawPool !== 'number' ||
+      !Number.isFinite(rawPool) ||
+      rawPool <= 0
+    ) {
+      continue;
+    }
+    const costValue = Math.max(0, cost[resource]);
+    if (costValue <= 0) continue;
+    const loadValue = Math.max(0, load[resource] ?? 0);
+    const allowedLoad = limitShare * rawPool - loadValue;
+    maxScreens = Math.min(maxScreens, Math.floor(allowedLoad / costValue + 1e-9));
+  }
+  return Number.isFinite(maxScreens) ? Math.max(0, maxScreens) : 0;
+}
+
+/**
+ * Resource that reaches its ceiling first for a given load mix. Returns null
+ * when there is no configured load; callers can then fall back to the
+ * configuration bottleneck.
+ */
+export function capacityBottleneckForLoad(
+  load: CapacityWeights,
+  budget: CapacityBudget,
+  options: { includeBandwidth?: boolean } = {}
+): CapacityResource | null {
+  if (
+    !Number.isFinite(budget.rawSessions) ||
+    budget.rawSessions <= 0
+  ) {
+    return budget.bottleneck;
+  }
+  const includeBandwidth = options.includeBandwidth === true;
+  let bottleneck: CapacityResource | null = null;
+  let worstShare = 0;
+  for (const resource of CAPACITY_RESOURCES) {
+    if (resource === 'bandwidth' && !includeBandwidth) continue;
+    const rawPool = budget.resources[resource]?.rawPool;
+    if (
+      typeof rawPool !== 'number' ||
+      !Number.isFinite(rawPool) ||
+      rawPool <= 0
+    ) {
+      continue;
+    }
+    const shared = Math.max(0, load[resource] ?? 0) / rawPool;
+    if (shared > worstShare + 1e-12) {
+      worstShare = shared;
+      bottleneck = resource;
+    }
+  }
+  return bottleneck ?? budget.bottleneck;
+}
+
 /** Public capacity payload shared by the endpoint and the configuration UI. */
 export interface AiomuxCapacityHardware {
   source: 'cgroup-v2' | 'cgroup-v1' | 'host';

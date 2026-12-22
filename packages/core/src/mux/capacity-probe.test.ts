@@ -66,6 +66,38 @@ describe('capacity probe', () => {
     assert.ok(probe.diskFreeBytes > 0);
   });
 
+  it('applies a settings uplink override and lets 0 disable the env uplink', () => {
+    const cgroupRoot = writeCgroupV2({
+      'cgroup.controllers': 'cpu memory pids\n',
+      'cpu.max': '150000 100000\n',
+      'cpu.stat': 'usage_usec 1000000\n',
+      'memory.max': String(2 * 1024 ** 3),
+      'memory.current': String(700 * 1024 ** 2),
+      'memory.stat': `inactive_file ${200 * 1024 ** 2}\nfile ${250 * 1024 ** 2}\n`,
+      'memory.events': 'low 0\noom 0\noom_kill 0\n',
+    });
+    const cacheDir = join(root, 'cache');
+    mkdirSync(cacheDir, { recursive: true });
+    const base = {
+      cgroupRoot,
+      cacheDir,
+      stateFile: join(cacheDir, 'oom.json'),
+      env: { AIOMUX_UPLINK_MBPS: '120' },
+      now: 10_000,
+      ffmpegAvailable: true,
+    };
+    const configured = probeCapacityHardwareSync({
+      ...base,
+      uplinkMbpsOverride: 500,
+    });
+    assert.equal(configured.bandwidthMbps, 500);
+    const disabled = probeCapacityHardwareSync({
+      ...base,
+      uplinkMbpsOverride: 0,
+    });
+    assert.equal(disabled.bandwidthMbps, null);
+  });
+
   it('reads cgroup v1 paths like the reference VM and tracks CPU usage deltas', () => {
     const cgroup = join(root, 'cgroup');
     const mem = join(cgroup, 'memory');

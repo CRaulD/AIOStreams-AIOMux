@@ -2,12 +2,15 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CAPACITY_REFERENCE_COST,
+  capacityBottleneckForLoad,
   capacityCostForPreset,
   capacityProjectedEquivalent,
   capacityQualityTier,
   capacityQualityTierForHeight,
   computeCapacityBudget,
+  estimateAdditionalScreens,
   estimatePresetConfig,
+  estimateScenarioCapacity,
   presetEquivalentSessions,
 } from './capacity-model.js';
 
@@ -393,5 +396,136 @@ describe('capacity model', () => {
     );
     assert.equal(withBandwidth.visibleCount, 1);
     assert.equal(withBandwidth.totalEquivalent, presetEquivalentSessions(fast));
+  });
+
+  it('translates scenario costs into whole safe and raw screen counts', () => {
+    const budget = computeCapacityBudget({
+      cpuCores: 2,
+      memoryTotalBytes: 12 * 1024 ** 3,
+      memoryBaselineBytes: 300 * 1024 ** 2,
+      diskFreeBytes: 56 * 1024 ** 3,
+      uplinkMbps: null,
+    });
+    const hd = estimateScenarioCapacity(
+      capacityCostForPreset({ hls: { profile: 'balanced' } }, '1080p'),
+      budget,
+      { includeBandwidth: false }
+    );
+    assert.ok(Math.abs(hd.weight - 1) < 1e-9);
+    assert.equal(hd.rawScreens, 4);
+    assert.equal(hd.safeScreens, 3);
+
+    const uhd = estimateScenarioCapacity(
+      capacityCostForPreset({ hls: { profile: 'balanced' } }, '2160p'),
+      budget,
+      { includeBandwidth: false }
+    );
+    assert.ok(Math.abs(uhd.weight - 2.2) < 1e-9);
+    assert.equal(uhd.rawScreens, 1);
+    assert.equal(uhd.safeScreens, 1);
+
+    const uhdTightened = estimateScenarioCapacity(
+      capacityCostForPreset({ hls: { profile: 'balanced' } }, '2160p'),
+      budget,
+      { includeBandwidth: false, safeLimit: 1 }
+    );
+    assert.equal(uhdTightened.rawScreens, 1);
+    assert.equal(uhdTightened.safeScreens, 0);
+
+    const eco = estimateScenarioCapacity(
+      capacityCostForPreset({ hls: { profile: 'eco' } }, '1080p'),
+      budget,
+      { includeBandwidth: false }
+    );
+    assert.equal(eco.rawScreens, 5);
+    assert.equal(eco.safeScreens, 3);
+  });
+
+  it('counts additional screens that still fit inside a limit for a mixed load', () => {
+    const budget = computeCapacityBudget({
+      cpuCores: 2,
+      memoryTotalBytes: 12 * 1024 ** 3,
+      memoryBaselineBytes: 300 * 1024 ** 2,
+      diskFreeBytes: 56 * 1024 ** 3,
+      uplinkMbps: null,
+    });
+    const hd = capacityCostForPreset(
+      { hls: { profile: 'balanced' } },
+      '1080p'
+    );
+    const uhd = capacityCostForPreset(
+      { hls: { profile: 'balanced' } },
+      '2160p'
+    );
+    const empty = { cpu: 0, memory: 0, cache: 0, bandwidth: 0 };
+    assert.equal(
+      estimateAdditionalScreens(hd, empty, budget, budget.safeSessions),
+      3
+    );
+    assert.equal(
+      estimateAdditionalScreens(uhd, empty, budget, budget.safeSessions),
+      1
+    );
+
+    const oneHd = { ...empty, ...hd };
+    assert.equal(
+      estimateAdditionalScreens(hd, oneHd, budget, budget.safeSessions),
+      2
+    );
+    assert.equal(
+      estimateAdditionalScreens(uhd, oneHd, budget, budget.safeSessions),
+      0
+    );
+    // At the raw ceiling, one 1080p play leaves room for one 4K play (3.2 of 4).
+    assert.equal(
+      estimateAdditionalScreens(uhd, oneHd, budget, budget.rawSessions),
+      1
+    );
+    assert.equal(
+      estimateAdditionalScreens(uhd, empty, budget, budget.rawSessions),
+      1
+    );
+  });
+
+  it('identifies which resource reaches its ceiling first for a simulated mix', () => {
+    const cpuBound = computeCapacityBudget({
+      cpuCores: 2,
+      memoryTotalBytes: 12 * 1024 ** 3,
+      memoryBaselineBytes: 300 * 1024 ** 2,
+      diskFreeBytes: 56 * 1024 ** 3,
+      uplinkMbps: null,
+    });
+    assert.equal(
+      capacityBottleneckForLoad(
+        { cpu: 1, memory: 0, cache: 0, bandwidth: 0 },
+        cpuBound,
+        { includeBandwidth: false }
+      ),
+      'cpu'
+    );
+
+    const netBound = computeCapacityBudget({
+      cpuCores: 8,
+      memoryTotalBytes: 32 * 1024 ** 3,
+      diskFreeBytes: 200 * 1024 ** 3,
+      uplinkMbps: 48,
+    });
+    assert.equal(netBound.bottleneck, 'bandwidth');
+    assert.equal(
+      capacityBottleneckForLoad(
+        { cpu: 0.1, memory: 0, cache: 0, bandwidth: 30 },
+        netBound,
+        { includeBandwidth: true }
+      ),
+      'bandwidth'
+    );
+    assert.equal(
+      capacityBottleneckForLoad(
+        { cpu: 0.1, memory: 0, cache: 0, bandwidth: 30 },
+        netBound,
+        { includeBandwidth: false }
+      ),
+      'cpu'
+    );
   });
 });

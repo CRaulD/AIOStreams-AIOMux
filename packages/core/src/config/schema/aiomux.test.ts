@@ -13,12 +13,15 @@ describe('aiomux runtime settings schema', () => {
       'AIOMUX_CAPACITY_RESERVE_PERCENT'
     );
     assert.equal(aiomuxSchema.maxPlaybacks.env, 'AIOMUX_GUARD_MAX_PLAYBACKS');
+    assert.equal(aiomuxSchema.uplinkMbps.env, 'AIOMUX_UPLINK_MBPS');
     assert.equal(aiomuxSchema.guardEnabled.default, false);
     assert.equal(aiomuxSchema.reservePercent.default, 25);
     assert.equal(aiomuxSchema.maxPlaybacks.default, 0);
+    assert.equal(aiomuxSchema.uplinkMbps.default, 0);
     assert.equal(aiomuxSchema.guardEnabled.requiresRestart, false);
     assert.equal(aiomuxSchema.reservePercent.requiresRestart, false);
     assert.equal(aiomuxSchema.maxPlaybacks.requiresRestart, false);
+    assert.equal(aiomuxSchema.uplinkMbps.requiresRestart, false);
   });
 
   it('accepts booleans and 1/0 env values for the guard flag', () => {
@@ -56,6 +59,14 @@ describe('aiomux runtime settings schema', () => {
     assert.throws(() => max.parse(65));
     assert.throws(() => max.parse(1.5));
     assert.throws(() => max.parse('two'));
+
+    const uplink = aiomuxSchema.uplinkMbps.schema;
+    assert.equal(uplink.parse(0), 0);
+    assert.equal(uplink.parse(120), 120);
+    assert.equal(uplink.parse('50.5'), 50.5);
+    assert.throws(() => uplink.parse(-1));
+    assert.throws(() => uplink.parse(100001));
+    assert.throws(() => uplink.parse('fast'));
   });
 
   it('describes the settings for the dashboard renderer', () => {
@@ -67,5 +78,8 @@ describe('aiomux runtime settings schema', () => {
     assert.equal(hints['aiomux.maxPlaybacks']?.kind, 'number');
     assert.equal(hints['aiomux.maxPlaybacks']?.min, 0);
     assert.equal(hints['aiomux.maxPlaybacks']?.max, 64);
+    assert.equal(hints['aiomux.uplinkMbps']?.kind, 'number');
+    assert.equal(hints['aiomux.uplinkMbps']?.min, 0);
+    assert.equal(hints['aiomux.uplinkMbps']?.max, 100000);
   });
 });

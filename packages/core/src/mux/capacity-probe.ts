@@ -47,6 +47,12 @@ export interface CapacityProbeOptions {
   env?: NodeJS.ProcessEnv;
   now?: number;
   ffmpegAvailable?: boolean;
+  /**
+   * Configured uplink override in Mbps from admin settings. When omitted the
+   * probe falls back to the AIOMUX_UPLINK_MBPS environment variable; 0/null
+   * explicitly disables bandwidth accounting.
+   */
+  uplinkMbpsOverride?: number | null;
 }
 
 export const AIOMUX_OOM_COOLDOWN_MS = 10 * 60 * 1000;
@@ -339,11 +345,19 @@ function diskStats(cacheDir: string): {
   return { totalBytes: 0, freeBytes: 0 };
 }
 
+function normalizeUplinkMbps(value: unknown): number | null {
+  if (typeof value === 'string') {
+    const raw = value.trim();
+    if (!raw) return null;
+    value = Number(raw);
+  }
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : null;
+}
+
 function parseUplinkMbps(env: NodeJS.ProcessEnv): number | null {
-  const raw = env.AIOMUX_UPLINK_MBPS?.trim();
-  if (!raw) return null;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : null;
+  return normalizeUplinkMbps(env.AIOMUX_UPLINK_MBPS);
 }
 
 function parseCooldownMs(env: NodeJS.ProcessEnv): number {
@@ -546,7 +560,10 @@ export function probeCapacityHardwareSync(
     memoryBaselineBytes: baseline,
     diskTotalBytes: disk.totalBytes,
     diskFreeBytes: disk.freeBytes,
-    bandwidthMbps: parseUplinkMbps(env),
+    bandwidthMbps:
+      options.uplinkMbpsOverride !== undefined
+        ? normalizeUplinkMbps(options.uplinkMbpsOverride)
+        : parseUplinkMbps(env),
     ffmpegAvailable: isFfmpegAvailableSync(now, {
       ...(options.ffmpegAvailable !== undefined
         ? { ffmpegAvailable: options.ffmpegAvailable }
