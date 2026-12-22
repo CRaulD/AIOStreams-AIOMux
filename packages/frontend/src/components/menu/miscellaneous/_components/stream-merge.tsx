@@ -36,7 +36,6 @@ import {
   estimateAdditionalScreens,
   estimatePresetConfig,
   estimateScenarioCapacity,
-  type CapacityBudget,
   type CapacityConfigImpact,
   type CapacityQualityTier,
   type CapacityResource,
@@ -467,7 +466,6 @@ interface CapacityScenario {
   weight: number;
   rawScreens: number;
   safeScreens: number;
-  maxNote?: string;
 }
 
 function CapacityScaleBar({
@@ -497,125 +495,47 @@ function CapacityScaleBar({
   const showLive = liveEq > 0.05;
 
   return (
-    <div className="space-y-1">
+    <div
+      className="relative h-2 overflow-hidden rounded-full bg-white/[0.06]"
+      aria-label="AIOMux capacity scale"
+    >
       <div
-        className="relative h-2.5 overflow-hidden rounded-full border border-[--border] bg-black/30"
-        aria-label="AIOMux capacity scale"
-      >
-        <div
-          className="absolute inset-y-0 left-0 bg-emerald-500/25"
-          style={{ width: `${safePct}%` }}
-        />
-        <div
-          className="absolute inset-y-0 bg-amber-400/20"
-          style={{
-            left: `${safePct}%`,
-            width: `${Math.max(0, rawPct - safePct)}%`,
-          }}
-        />
-        <div
-          className="absolute inset-y-0 right-0 bg-red-500/20"
-          style={{ left: `${rawPct}%` }}
-        />
-        {valuePct !== null && valueTone && (
-          <div
-            className={cn('absolute inset-y-0 left-0 rounded-full', valueTone)}
-            style={{ width: `${valuePct}%` }}
-            title={`Simulated load: ≈${formatPlaysNumber(value ?? 0)} equivalent plays`}
-          />
-        )}
-        {showLive && (
-          <span
-            className="pointer-events-none absolute top-1/2 z-10 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-slate-950 bg-slate-50 shadow"
-            style={{ left: `${Math.min(98, Math.max(2, pct(liveEq)))}%` }}
-            title={`Live load: ≈${formatPlaysNumber(liveEq)} equivalent plays`}
-          />
-        )}
-      </div>
-    </div>
-  );
-}
-
-function CeilingLegend({ safe, raw }: { safe: number; raw: number }) {
-  return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] tabular-nums text-[--muted]">
-      <span className="text-emerald-300">
-        Safe 0–{formatPlaysCount(safe)}
-      </span>
-      {raw > safe && (
-        <span className="text-amber-300">
-          Tight {formatPlaysCount(safe)}–{formatPlaysCount(raw)}
-        </span>
-      )}
-      <span className="text-red-300">Over {formatPlaysCount(raw)}+</span>
-      <span>· 1.0 eq. = Balanced 1080p play</span>
-    </div>
-  );
-}
-
-function ScenarioCapacityRow({ row }: { row: CapacityScenario }) {
-  const total = Math.max(0, row.rawScreens);
-  const useSlots = total > 0 && total <= 12;
-
-  return (
-    <li className="grid grid-cols-1 gap-1.5 py-1.5 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_auto] sm:items-center sm:gap-3">
-      <div className="min-w-0">
-        <p className="truncate text-xs font-medium text-white/90">
-          {row.label}
-        </p>
-        <p className="truncate text-[10px] text-[--muted]">{row.detail}</p>
-      </div>
+        className="absolute inset-y-0 left-0 bg-emerald-500/20"
+        style={{ width: `${safePct}%` }}
+      />
       <div
-        className="flex h-3 min-w-0 items-center gap-0.5"
-        title={`${row.safeScreens} safe screens, ${row.rawScreens} raw max`}
-      >
-        {total === 0 ? (
-          <span className="text-[10px] text-[--muted]">—</span>
-        ) : useSlots ? (
-          Array.from({ length: total }, (_, index) => (
-            <span
-              key={index}
-              className={cn(
-                'h-2.5 min-w-0 flex-1 rounded-[2px]',
-                index < row.safeScreens
-                  ? 'bg-emerald-400/90'
-                  : 'bg-amber-400/80'
-              )}
-            />
-          ))
-        ) : (
-          <span className="flex h-2.5 w-full overflow-hidden rounded-full bg-black/30">
-            <span
-              className="h-full bg-emerald-400/90"
-              style={{
-                width: `${(row.safeScreens / Math.max(1, total)) * 100}%`,
-              }}
-            />
-            <span className="h-full flex-1 bg-amber-400/80" />
-          </span>
-        )}
-      </div>
-      <div className="flex flex-wrap items-baseline gap-x-1.5 text-[11px] tabular-nums sm:justify-end">
-        <span
+        className="absolute inset-y-0 bg-amber-400/15"
+        style={{
+          left: `${safePct}%`,
+          width: `${Math.max(0, rawPct - safePct)}%`,
+        }}
+      />
+      <div
+        className="absolute inset-y-0 right-0 bg-red-500/15"
+        style={{ left: `${rawPct}%` }}
+      />
+      {valuePct !== null && valueTone && (
+        <div
           className={cn(
-            'font-semibold',
-            row.safeScreens > 0 ? 'text-emerald-300' : 'text-amber-300'
+            'absolute inset-y-0 left-0 rounded-full transition-[width] duration-150',
+            valueTone
           )}
-        >
-          {row.safeScreens} safe
-        </span>
-        <span className="text-[--muted]">/ {row.rawScreens} raw max</span>
-        {row.maxNote && (
-          <span className="w-full text-[10px] text-[--muted] sm:text-right">
-            {row.maxNote}
-          </span>
-        )}
-      </div>
-    </li>
+          style={{ width: `${valuePct}%` }}
+          title={`Simulated load: ≈${formatPlaysNumber(value ?? 0)} eq. plays`}
+        />
+      )}
+      {showLive && (
+        <span
+          className="pointer-events-none absolute top-1/2 z-10 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-slate-950 bg-slate-50 shadow"
+          style={{ left: `${Math.min(98, Math.max(2, pct(liveEq)))}%` }}
+          title={`Live load: ≈${formatPlaysNumber(liveEq)} eq. plays`}
+        />
+      )}
+    </div>
   );
 }
 
-function ScreenStepper({
+function ScenarioCapacityRow({
   row,
   count,
   onChange,
@@ -624,144 +544,104 @@ function ScreenStepper({
   count: number;
   onChange: (next: number) => void;
 }) {
+  const total = Math.max(0, row.rawScreens);
+  const useSlots = total > 0 && total <= 12;
+  const active = count > 0;
+
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[--radius-md] border border-[--border] bg-black/20 px-2.5 py-2">
+    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 py-2 sm:grid-cols-[minmax(0,10.5rem)_minmax(0,1fr)_auto_auto]">
       <div className="min-w-0">
         <p className="truncate text-xs font-medium text-white/90">
           {row.label}
         </p>
-        <p className="truncate text-[10px] text-[--muted]">
-          {row.detail} · ≈{formatPlaysNumber(row.weight)} eq./screen
-        </p>
+        <p className="truncate text-[10px] text-[--muted]">{row.detail}</p>
       </div>
-      <div className="flex items-center gap-1.5">
-        <IconButton
-          size="sm"
-          rounded
-          intent="gray-subtle"
-          icon={<FiMinus />}
+
+      <div className="flex items-center gap-1 sm:order-4">
+        <button
+          type="button"
           aria-label={`Remove one ${row.label} screen`}
           disabled={count <= 0}
           onClick={() => onChange(Math.max(0, count - 1))}
-        />
-        <span className="w-6 text-center text-sm font-semibold tabular-nums text-white">
+          className="flex h-6 w-6 items-center justify-center rounded-full border border-white/10 text-[--muted] transition-colors hover:border-white/20 hover:text-white disabled:opacity-30"
+        >
+          <FiMinus className="h-3 w-3" />
+        </button>
+        <span
+          className={cn(
+            'w-5 text-center text-xs font-semibold tabular-nums',
+            active ? 'text-white' : 'text-[--muted]'
+          )}
+        >
           {count}
         </span>
-        <IconButton
-          size="sm"
-          rounded
-          intent="primary-subtle"
-          icon={<FiPlus />}
+        <button
+          type="button"
           aria-label={`Add one ${row.label} screen`}
           disabled={count >= 99}
           onClick={() => onChange(Math.min(99, count + 1))}
-        />
+          className="flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-white/[0.04] text-white/90 transition-colors hover:border-white/30 hover:bg-white/10 disabled:opacity-30"
+        >
+          <FiPlus className="h-3 w-3" />
+        </button>
       </div>
-    </div>
-  );
-}
 
-function ResourceUsageGrid({
-  budget,
-  load,
-  safeLimit,
-  includeBandwidth,
-  bottleneck,
-}: {
-  budget: CapacityBudget;
-  load: CapacityWeights;
-  safeLimit: number;
-  includeBandwidth: boolean;
-  bottleneck: CapacityResource | null;
-}) {
-  const safeShare =
-    budget.rawSessions > 0
-      ? Math.min(1, Math.max(0, safeLimit / budget.rawSessions))
-      : 0;
-
-  return (
-    <div className="grid gap-2 sm:grid-cols-2">
-      {CAPACITY_RESOURCES.map((resource) => {
-        const estimate = budget.resources[resource];
-        const configured =
-          resource === 'bandwidth'
-            ? includeBandwidth
-            : Number.isFinite(estimate.rawPool) && estimate.rawPool > 0;
-        const loadValue = Math.max(0, load[resource] ?? 0);
-
-        if (!configured) {
-          return (
-            <div
-              key={resource}
-              className="rounded-[--radius-md] border border-[--border] bg-black/[0.15] px-2 py-1.5 text-[11px]"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[--muted]">
-                  {CAPACITY_RESOURCE_LABELS[resource]}
-                </span>
-                <span className="text-[--muted]">
-                  {resource === 'bandwidth'
-                    ? 'Not configured — ignored'
-                    : 'Not available'}
-                </span>
-              </div>
-            </div>
-          );
-        }
-
-        const rawPool = estimate.rawPool;
-        const safePool = rawPool * safeShare;
-        const loadPct = Math.min(100, (loadValue / rawPool) * 100);
-        const safePct = Math.min(100, safeShare * 100);
-        const tone =
-          loadValue > rawPool + 1e-9
-            ? 'bg-red-500/90'
-            : loadValue > safePool + 1e-9
-              ? 'bg-amber-400/90'
-              : 'bg-emerald-400/90';
-        const isLimiting = resource === bottleneck;
-
-        return (
-          <div
-            key={resource}
-            className="rounded-[--radius-md] border border-[--border] bg-black/[0.15] px-2 py-1.5 text-[11px]"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-[--muted]">
-                {CAPACITY_RESOURCE_LABELS[resource]}
-                {isLimiting && (
-                  <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-1.5 py-px text-[9px] font-medium uppercase tracking-wide text-amber-300">
-                    Limit first
-                  </span>
-                )}
-              </span>
-              <span className="tabular-nums text-[--muted]">
-                {formatResourceAmount(resource, loadValue)} /{' '}
-                {formatResourceAmount(resource, rawPool)}
-              </span>
-            </div>
-            <div className="relative mt-1 h-1.5 overflow-hidden rounded-full bg-black/30">
-              <div
-                className="absolute inset-y-0 left-0 bg-emerald-500/20"
-                style={{ width: `${safePct}%` }}
-              />
-              <div
-                className="absolute inset-y-0 bg-amber-400/[0.15]"
-                style={{ left: `${safePct}%`, right: 0 }}
-              />
-              <div
-                className={cn('absolute inset-y-0 left-0 rounded-full', tone)}
-                style={{ width: `${loadPct}%` }}
-              />
+      <div
+        className="flex h-2 min-w-0 items-center gap-1 sm:order-2"
+        title={`${row.safeScreens} safe / ${row.rawScreens} max · ≈${formatPlaysNumber(row.weight)} eq./screen`}
+      >
+        {total === 0 ? (
+          <span className="h-1.5 w-full rounded-full bg-white/[0.06]" />
+        ) : useSlots ? (
+          Array.from({ length: total }, (_, index) => {
+            const isSafeSlot = index < row.safeScreens;
+            const isFilled = active && index < count;
+            const tone = active
+              ? isFilled
+                ? isSafeSlot
+                  ? 'bg-emerald-400'
+                  : 'bg-amber-400'
+                : isSafeSlot
+                  ? 'bg-emerald-400/20'
+                  : 'bg-amber-400/15'
+              : isSafeSlot
+                ? 'bg-emerald-400/75'
+                : 'bg-amber-400/45';
+            return (
               <span
-                className="absolute inset-y-0 w-px bg-white/40"
-                style={{ left: `${safePct}%` }}
+                key={index}
+                className={cn(
+                  'h-2 min-w-0 flex-1 rounded-full transition-colors',
+                  tone
+                )}
               />
-            </div>
-          </div>
-        );
-      })}
-    </div>
+            );
+          })
+        ) : (
+          <span className="flex h-2 w-full overflow-hidden rounded-full bg-white/[0.06]">
+            <span
+              className="h-full bg-emerald-400/75"
+              style={{
+                width: `${(row.safeScreens / Math.max(1, total)) * 100}%`,
+              }}
+            />
+            <span className="h-full flex-1 bg-amber-400/45" />
+          </span>
+        )}
+      </div>
+
+      <div className="text-right text-[11px] tabular-nums sm:order-3 sm:w-20">
+        <span
+          className={cn(
+            'font-medium',
+            row.safeScreens > 0 ? 'text-emerald-300' : 'text-amber-300'
+          )}
+        >
+          {row.safeScreens} safe
+        </span>
+        <span className="text-[--muted]"> / {row.rawScreens}</span>
+      </div>
+    </li>
   );
 }
 
@@ -977,17 +857,53 @@ function ServerCapacityPanel({
 
   const scenarios = React.useMemo<CapacityScenario[]>(() => {
     const options = { includeBandwidth, safeLimit: safe };
-    const base = [
+    const presetScenarios = impact.presets.flatMap((entry) => {
+      if (!entry.enabled) return [];
+      const preset = presets[entry.index];
+      if (!preset) return [];
+      const profileLabel = formatProfileLabel(entry.profile);
+      const tiers: CapacityQualityTier[] =
+        entry.qualityMax !== entry.quality
+          ? [entry.quality, entry.qualityMax]
+          : [entry.quality];
+      return tiers.map((tier) => {
+        const cost = capacityCostForPreset(preset, tier);
+        const estimate = estimateScenarioCapacity(
+          cost,
+          capacity.budget,
+          options
+        );
+        return {
+          key: `preset-${entry.id}-${tier}`,
+          label:
+            tiers.length > 1
+              ? `${entry.name} · ${QUALITY_TIER_LABELS[tier]}`
+              : entry.name,
+          detail:
+            tiers.length > 1
+              ? profileLabel
+              : `${QUALITY_TIER_LABELS[tier]} · ${profileLabel}`,
+          cost,
+          weight: estimate.weight,
+          rawScreens: estimate.rawScreens,
+          safeScreens: estimate.safeScreens,
+        };
+      });
+    });
+
+    if (presetScenarios.length > 0) return presetScenarios;
+
+    return [
       {
-        key: 'balanced-1080p',
-        label: 'Balanced · 1080p',
-        detail: 'Reference profile',
+        key: 'ref-1080p',
+        label: '1080p',
+        detail: 'Reference (no active presets)',
         cost: BALANCED_HD_COST,
       },
       {
-        key: 'balanced-2160p',
-        label: 'Balanced · 4K',
-        detail: 'Balanced profile',
+        key: 'ref-2160p',
+        label: '4K',
+        detail: 'Reference (no active presets)',
         cost: BALANCED_UHD_COST,
       },
     ].map((row) => {
@@ -1003,41 +919,6 @@ function ServerCapacityPanel({
         safeScreens: estimate.safeScreens,
       };
     });
-
-    const presetScenarios = impact.presets.flatMap((entry) => {
-      if (!entry.enabled) return [];
-      const preset = presets[entry.index];
-      if (!preset) return [];
-      const cost = capacityCostForPreset(preset, entry.quality);
-      const estimate = estimateScenarioCapacity(
-        cost,
-        capacity.budget,
-        options
-      );
-      let maxNote: string | undefined;
-      if (entry.qualityMax !== entry.quality) {
-        const maxEstimate = estimateScenarioCapacity(
-          capacityCostForPreset(preset, entry.qualityMax),
-          capacity.budget,
-          options
-        );
-        maxNote = `${QUALITY_TIER_LABELS[entry.qualityMax]} max: ${maxEstimate.safeScreens} safe / ${maxEstimate.rawScreens} raw`;
-      }
-      return [
-        {
-          key: `preset-${entry.index}`,
-          label: entry.name,
-          detail: `${QUALITY_TIER_LABELS[entry.quality]} · ${formatProfileLabel(entry.profile)}`,
-          cost,
-          weight: estimate.weight,
-          rawScreens: estimate.rawScreens,
-          safeScreens: estimate.safeScreens,
-          maxNote,
-        },
-      ];
-    });
-
-    return [...base, ...presetScenarios];
   }, [capacity.budget, impact.presets, includeBandwidth, presets, safe]);
 
   const simulatedLoad = React.useMemo<CapacityWeights>(() => {
@@ -1076,34 +957,19 @@ function ServerCapacityPanel({
     capacityBottleneckForLoad(simulatedLoad, capacity.budget, {
       includeBandwidth,
     }) ?? capacity.budget.bottleneck;
-  const fitsSafeHd = estimateAdditionalScreens(
-    BALANCED_HD_COST,
-    simulatedLoad,
-    capacity.budget,
-    safe,
-    { includeBandwidth }
-  );
-  const fitsSafeUhd = estimateAdditionalScreens(
-    BALANCED_UHD_COST,
-    simulatedLoad,
-    capacity.budget,
-    safe,
-    { includeBandwidth }
-  );
-  const fitsRawHd = estimateAdditionalScreens(
-    BALANCED_HD_COST,
-    simulatedLoad,
-    capacity.budget,
-    raw,
-    { includeBandwidth }
-  );
-  const fitsRawUhd = estimateAdditionalScreens(
-    BALANCED_UHD_COST,
-    simulatedLoad,
-    capacity.budget,
-    raw,
-    { includeBandwidth }
-  );
+  const remainingFits = scenarios
+    .map((row) => ({
+      label: row.label,
+      count: estimateAdditionalScreens(
+        row.cost,
+        simulatedLoad,
+        capacity.budget,
+        simStatus === 'tight' ? raw : safe,
+        { includeBandwidth }
+      ),
+    }))
+    .filter((item) => item.count > 0)
+    .slice(0, 2);
 
   const cpuCores = capacity.hardware.cpuCores;
   const cpuPercent =
@@ -1152,208 +1018,168 @@ function ServerCapacityPanel({
     1,
     Math.ceil(capacity.oomCooldownRemainingMs / 60_000)
   );
-  const configPeakClass =
-    configEq > raw + 1e-9 || configEqMax > raw + 1e-9
-      ? 'text-red-300'
-      : configEq > safe + 1e-9
-        ? 'text-amber-300'
-        : 'text-white';
+  const reservePct = Math.round(capacity.effectiveReserve * 100);
+  const configuredResources = CAPACITY_RESOURCES.filter((resource) => {
+    if (resource === 'bandwidth') return includeBandwidth;
+    const pool = capacity.budget.resources[resource]?.rawPool;
+    return typeof pool === 'number' && Number.isFinite(pool) && pool > 0;
+  });
 
   return (
     <SettingsCard>
-      <div className="space-y-2.5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-[10px] font-semibold uppercase tracking-wide text-[--muted]">
-              Capacity ceiling · {capacity.reference}
-            </p>
-            <p className="mt-0.5 text-xl font-semibold tracking-tight text-white tabular-nums">
-              {safe > 0 ? (
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-base font-semibold tracking-tight text-white tabular-nums">
+              {totalScreens > 0 ? (
                 <>
-                  Safe for about{' '}
+                  Simulating {totalScreens}{' '}
+                  {totalScreens === 1 ? 'screen' : 'screens'}
+                </>
+              ) : safe > 0 ? (
+                <>
+                  Safe for{' '}
                   <span className="text-emerald-300">{safe}</span>{' '}
-                  simultaneous {safe === 1 ? 'playback' : 'playbacks'}
+                  simultaneous {safe === 1 ? 'play' : 'plays'}
                 </>
               ) : (
-                'No safe headroom for new playbacks'
+                'No safe headroom'
               )}
             </p>
-            <p className="mt-0.5 text-[11px] text-[--muted]">
-              Safe limit keeps the {Math.round(capacity.effectiveReserve * 100)}%
-              reserve free; raw max is 100% of the limiting resource.
-            </p>
-            <p className="mt-1 text-xs text-[--muted] tabular-nums">
-              Safe {formatPlaysCount(safe)} · Tight{' '}
-              {formatPlaysCount(safe)}–{formatPlaysCount(raw)} · Raw max{' '}
-              {formatPlaysCount(raw)} · reserve{' '}
-              {Math.round(capacity.effectiveReserve * 100)}%
-              {capacity.guardMaxPlaybacks > 0 &&
-                ` · hard cap ${capacity.guardMaxPlaybacks} plays`}
-            </p>
+            {totalScreens > 0 && (
+              <>
+                <span
+                  className={cn(
+                    'rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide',
+                    simStatus === 'over'
+                      ? 'border-red-400/30 bg-red-500/10 text-red-300'
+                      : simStatus === 'tight'
+                        ? 'border-amber-400/30 bg-amber-400/10 text-amber-300'
+                        : 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
+                  )}
+                >
+                  {simStatus}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCounts({})}
+                  className="text-[11px] text-[--muted] underline-offset-2 hover:text-white hover:underline"
+                >
+                  Reset
+                </button>
+              </>
+            )}
           </div>
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[--border] bg-black/20 px-2.5 py-1 text-[11px] text-[--muted]">
-            Limit first:{' '}
+          <span className="text-[11px] tabular-nums text-[--muted]">
+            Limit:{' '}
             <span className="font-medium text-white">
-              {bottleneckLabel(capacity.budget.bottleneck)}
+              {bottleneckLabel(activeBottleneck)}
             </span>
           </span>
         </div>
 
-        <div className="space-y-1.5 rounded-[--radius-md] border border-[--border] bg-gray-950/25 px-3 py-2.5">
-          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-            <p className="text-xs font-semibold uppercase tracking-wide text-[--muted]">
-              Capacity by scenario
-            </p>
-            <p className="text-[10px] text-[--muted]">
-              Scale in equivalent Balanced 1080p plays · live marker shows
-              current load
-            </p>
-          </div>
-          <CapacityScaleBar safe={safe} raw={raw} liveEq={liveEq} />
-          <CeilingLegend safe={safe} raw={raw} />
-          <ul className="mt-1 divide-y divide-white/5 border-t border-white/5 pt-0.5">
-            {scenarios.map((row) => (
-              <ScenarioCapacityRow key={row.key} row={row} />
-            ))}
-          </ul>
-          {impact.visibleCount > 0 && (
-            <p className="border-t border-white/5 pt-1.5 text-[11px] text-[--muted]">
-              If every shown preset plays once:{' '}
-              <span className={cn('font-medium tabular-nums', configPeakClass)}>
-                {formatPlaysRange(configEq, configEqMax)} eq. plays
-              </span>
-            </p>
-          )}
-        </div>
-
-        <div className="space-y-2 rounded-[--radius-md] border border-[--border] bg-gray-950/25 px-3 py-2.5">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-wide text-[--muted]">
-                What-if simulator
-              </p>
-              <p className="text-[11px] text-[--muted]">
-                Add or remove screens to see how much of this server's ceiling
-                they use.
-              </p>
-            </div>
-            {totalScreens > 0 && (
-              <Button
-                size="sm"
-                intent="gray-outline"
-                rounded
-                onClick={() => setCounts({})}
-              >
-                Reset
-              </Button>
+        <div className="space-y-1.5">
+          <CapacityScaleBar
+            safe={safe}
+            raw={raw}
+            liveEq={liveEq}
+            value={totalScreens > 0 ? simulatedEquivalent : undefined}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] tabular-nums text-[--muted]">
+            {totalScreens === 0 ? (
+              <>
+                <span>
+                  <span className="text-emerald-300">
+                    Safe 0–{formatPlaysCount(safe)}
+                  </span>
+                  {raw > safe && (
+                    <>
+                      {' · '}
+                      <span className="text-amber-300">
+                        Tight {formatPlaysCount(safe)}–{formatPlaysCount(raw)}
+                      </span>
+                    </>
+                  )}
+                  {' · '}
+                  <span className="text-red-300">
+                    Over {formatPlaysCount(raw)}+
+                  </span>
+                </span>
+                <span>Use + to simulate a mix</span>
+              </>
+            ) : (
+              <>
+                <span>
+                  <span className="font-medium text-white">
+                    ≈{formatPlaysNumber(simulatedEquivalent)}
+                  </span>{' '}
+                  / {formatPlaysCount(safe)} safe ({formatPlaysCount(raw)} max)
+                  {simStatus === 'over'
+                    ? ` · Over by ≈${formatPlaysNumber(Math.max(0, simulatedEquivalent - raw))}`
+                    : remainingFits.length > 0
+                      ? ` · ${simStatus === 'tight' ? 'Raw headroom' : 'Fits'}: ${remainingFits.map((item) => `+${item.count} ${item.label}`).join(' · ')}`
+                      : ` · At ${simStatus === 'tight' ? 'raw' : 'safe'} ceiling`}
+                </span>
+                <span className="flex flex-wrap items-center gap-x-2">
+                  {configuredResources.map((resource) => (
+                    <span
+                      key={resource}
+                      className={
+                        resource === activeBottleneck
+                          ? 'font-medium text-white'
+                          : undefined
+                      }
+                    >
+                      {CAPACITY_RESOURCE_LABELS[resource]}{' '}
+                      {formatResourceAmount(resource, simulatedLoad[resource])}/
+                      {formatResourceAmount(
+                        resource,
+                        capacity.budget.resources[resource].rawPool
+                      )}
+                    </span>
+                  ))}
+                </span>
+              </>
             )}
           </div>
-
-          <div className="grid gap-1.5 sm:grid-cols-2">
-            {scenarios.map((row) => (
-              <ScreenStepper
-                key={row.key}
-                row={row}
-                count={counts[row.key] ?? 0}
-                onChange={(next) =>
-                  setCounts((prev) => ({
-                    ...prev,
-                    [row.key]: Math.max(0, Math.min(99, next)),
-                  }))
-                }
-              />
-            ))}
-          </div>
-
-          <div className="space-y-1.5 rounded-[--radius-md] border border-[--border] bg-black/20 px-2.5 py-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-[--muted] tabular-nums">
-                Simulated load{' '}
-                <span className="font-semibold text-white">
-                  ≈{formatPlaysNumber(simulatedEquivalent)} eq. plays
-                </span>{' '}
-                of {formatPlaysCount(safe)} safe / {formatPlaysCount(raw)} raw
-                max
-              </p>
-              <span
-                className={cn(
-                  'rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide',
-                  simStatus === 'over'
-                    ? 'border-red-400/30 bg-red-500/10 text-red-300'
-                    : simStatus === 'tight'
-                      ? 'border-amber-400/30 bg-amber-400/10 text-amber-300'
-                      : 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
-                )}
-              >
-                {simStatus}
-              </span>
-            </div>
-            <CapacityScaleBar
-              safe={safe}
-              raw={raw}
-              liveEq={liveEq}
-              value={simulatedEquivalent}
-            />
-            <p className="text-[11px] text-[--muted] tabular-nums">
-              {totalScreens === 0
-                ? `Add screens above. From idle it fits safely: ${fitsSafeHd} × 1080p or ${fitsSafeUhd} × 4K.`
-                : simStatus === 'over'
-                  ? `Over raw max by ≈${formatPlaysNumber(Math.max(0, simulatedEquivalent - raw))} eq. plays — remove a screen to return under the limit.`
-                  : simStatus === 'tight'
-                    ? `No safe headroom left (≈${formatPlaysNumber(Math.max(0, simulatedEquivalent - safe))} eq. over safe); up to ${fitsRawHd} more 1080p or ${fitsRawUhd} more 4K before raw max.`
-                    : `Fits safely: ${fitsSafeHd} more 1080p or ${fitsSafeUhd} more 4K.`}
-            </p>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[--muted]">
-              <span>Resource use for this mix</span>
-              <span>
-                Limit first:{' '}
-                <span className="font-medium text-white">
-                  {bottleneckLabel(activeBottleneck)}
-                </span>
-              </span>
-            </div>
-            <ResourceUsageGrid
-              budget={capacity.budget}
-              load={simulatedLoad}
-              safeLimit={safe}
-              includeBandwidth={includeBandwidth}
-              bottleneck={activeBottleneck}
-            />
-          </div>
         </div>
+
+        <ul className="divide-y divide-white/5 border-t border-white/5">
+          {scenarios.map((row) => (
+            <ScenarioCapacityRow
+              key={row.key}
+              row={row}
+              count={counts[row.key] ?? 0}
+              onChange={(next) =>
+                setCounts((prev) => ({
+                  ...prev,
+                  [row.key]: Math.max(0, Math.min(99, next)),
+                }))
+              }
+            />
+          ))}
+        </ul>
 
         {!capacity.bandwidthConfigured && (
-          <div className="space-y-2 rounded-[--radius-md] border border-amber-400/25 bg-amber-400/5 px-2.5 py-2">
-            <p className="text-xs font-semibold text-amber-200">
-              Bandwidth not configured
-            </p>
-            <p className="text-[11px] text-[--muted]">
-              Network is ignored in these estimates, so they are optimistic —
-              especially for 4K. Configure your server upload speed to include
-              bandwidth in the ceiling and guard checks.
-            </p>
-            {isAdmin ? (
-              showBandwidthField ? (
-                <BandwidthSettingField />
-              ) : (
-                <Button
-                  size="sm"
-                  intent="warning-subtle"
-                  rounded
-                  onClick={() => setShowBandwidthField(true)}
+          <div className="space-y-2 border-t border-white/5 pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-amber-300/90">
+                Bandwidth not set — estimates ignore network (optimistic for
+                4K).
+              </span>
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => setShowBandwidthField((prev) => !prev)}
+                  className="font-medium text-amber-200 underline-offset-2 hover:underline"
                 >
-                  Configure bandwidth
-                </Button>
-              )
-            ) : (
-              <p className="text-[11px] text-[--muted]">
-                Ask an administrator to set Uplink bandwidth or the
-                AIOMUX_UPLINK_MBPS environment variable.
-              </p>
-            )}
+                  {showBandwidthField ? 'Hide' : 'Set uplink'}
+                </button>
+              ) : (
+                <span className="text-[--muted]">AIOMUX_UPLINK_MBPS</span>
+              )}
+            </div>
+            {isAdmin && showBandwidthField && <BandwidthSettingField />}
           </div>
         )}
 
@@ -1362,15 +1188,6 @@ function ServerCapacityPanel({
             intent={riskIntent}
             title={riskTitle}
             description={riskDescription}
-            isClosable={false}
-          />
-        )}
-
-        {!guardOn && !riskTitle && (
-          <Alert
-            intent="info"
-            title="Capacity guard is off"
-            description="New playbacks are never held. Live usage is still metered below; enable the guard in Guard settings to hold new plays near the safe margin."
             isClosable={false}
           />
         )}
@@ -1393,28 +1210,16 @@ function ServerCapacityPanel({
           />
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[--border] pt-2 text-[11px] tabular-nums text-[--muted]">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-white/5 pt-2 text-[11px] tabular-nums text-[--muted]">
           <span>
-            Live now: {liveSessions} active{' '}
-            {liveSessions === 1 ? 'play' : 'plays'} · CPU{' '}
-            {cpuPercent.toFixed(1)}% · RAM{' '}
-            {formatCapacityGbValue(capacity.hardware.memoryUsedBytes)} /{' '}
-            {formatCapacityGbValue(capacity.hardware.memoryTotalBytes)} GB ·
-            live load ≈{formatPlaysNumber(liveEq)} eq. of{' '}
-            {formatPlaysCount(safe)} safe
+            Live: {liveSessions} active · CPU {cpuPercent.toFixed(1)}% · RAM{' '}
+            {formatCapacityGbValue(capacity.hardware.memoryUsedBytes)}/
+            {formatCapacityGbValue(capacity.hardware.memoryTotalBytes)} GB
           </span>
-          <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            {capacity.live.selectionCount > 0 && (
-              <span>probing {capacity.live.selectionCount}</span>
-            )}
-            <span>
-              {guardOn
-                ? `Guard on · reserve ${Math.round(capacity.effectiveReserve * 100)}%`
-                : 'Guard off'}
-            </span>
-            {capacity.guardMaxPlaybacks > 0 && (
-              <span>cap {capacity.guardMaxPlaybacks} plays</span>
-            )}
+          <span>
+            {guardOn ? `Guard on (${reservePct}%)` : 'Guard off'}
+            {capacity.guardMaxPlaybacks > 0 &&
+              ` · cap ${capacity.guardMaxPlaybacks}`}
           </span>
         </div>
       </div>
