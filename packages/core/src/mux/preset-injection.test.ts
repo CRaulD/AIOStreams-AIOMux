@@ -514,7 +514,7 @@ describe('injectStreamMergePresetStreams', () => {
     );
   });
 
-  it('skips a native matching video without a card and pins it only when pinToTop is on', async (t) => {
+  it('creates a card even when the winning video already has the target audio', async (t) => {
     t.mock.method(muxProbe, 'open', async (url: string) => hlsFile(url));
     const base = 'https://preset-native.test';
     const native = makeStream({
@@ -568,9 +568,21 @@ describe('injectStreamMergePresetStreams', () => {
         selectionTimeoutMs: 5_000,
       }
     );
-    assert.deepEqual(cardsOf(pinned), []);
-    assert.equal(pinned.length, 1);
-    assert.equal(pinned[0]!.addon.pinPosition, 'top');
+    const pinnedCards = cardsOf(pinned);
+    assert.equal(pinnedCards.length, 1);
+    const pinnedCard = pinnedCards[0]!;
+    assert.equal(pinned.length, 2, 'native stream plus the preset card');
+    assert.equal(pinnedCard.streamMergeOrigin?.presetId, 'pt');
+    assert.equal(pinnedCard.streamMergeOrigin?.presetName, 'Portuguese');
+    assert.equal(pinnedCard.streamMergeOrigin?.presetIndex, 0);
+    assert.equal(pinnedCard.streamMergeOrigin?.mode, 'confirmed');
+    assert.equal(pinnedCard.originalName, 'AIOMux · Portuguese');
+    assert.equal(pinnedCard.addon.name, 'AIOMux · Portuguese');
+    assert.equal(pinnedCard.addon.pinPosition, 'top');
+    assert.equal(
+      pinnedCard.url,
+      'http://127.0.0.1:9/mux/' + sessionIdOf(pinnedCard) + '/index.m3u8'
+    );
     assert.equal(
       native.addon.pinPosition,
       undefined,
@@ -588,8 +600,15 @@ describe('injectStreamMergePresetStreams', () => {
         selectionTimeoutMs: 5_000,
       }
     );
-    assert.deepEqual(cardsOf(unpinned), []);
-    assert.equal(unpinned[0]!.addon.pinPosition, undefined);
+    const unpinnedCards = cardsOf(unpinned);
+    assert.equal(unpinnedCards.length, 1);
+    assert.equal(unpinned.length, 2);
+    assert.equal(unpinnedCards[0]!.addon.pinPosition, undefined);
+    assert.notEqual(
+      sessionIdOf(unpinnedCards[0]!),
+      sessionIdOf(pinnedCard),
+      'each request gets its own preset session'
+    );
   });
 
   it('runs one shared refresh per list request for every preset', async (t) => {

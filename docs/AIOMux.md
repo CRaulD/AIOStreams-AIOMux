@@ -49,7 +49,7 @@ When AIOMux is enabled, it always builds its own donor pool independently from A
   - **Audio pool** — Audio addons & trusted, Audio codecs and Audio channels.
 - Each filter category opens in the same drill-in list layout used across AIOStreams. Required passes when at least one value matches (candidates without parsed metadata are not restricted), Excluded always wins and Preferred only adds ranking weight.
 - **Language** is a hard filter for that preset: no audio in the language means no pair and no card. Leave it empty to follow the global Preferred Languages order.
-- **Playback**: every preset plays through the server-side HLS engine using its playback profile. AIOMux no longer exposes a separate client-side mode; presets saved with an older mode are normalized to HLS when the configuration loads.
+- **Playback**: every preset plays through the server-side HLS engine using its playback profile. When the winning video already carries the target audio, the preset still gets its own HLS card and the session reuses the same file for the audio track. AIOMux no longer exposes a separate client-side mode; presets saved with an older mode are normalized to HLS when the configuration loads.
 
 ### HLS playback profiles
 

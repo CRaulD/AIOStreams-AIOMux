@@ -181,7 +181,9 @@ const AUDIO_CODEC_NAMES: Record<string, string> = {
   opus: 'OPUS',
 };
 
-function audioCodecDisplayName(codec: string | null | undefined): string | null {
+function audioCodecDisplayName(
+  codec: string | null | undefined
+): string | null {
   if (!codec) return null;
   return AUDIO_CODEC_NAMES[codec] ?? codec.toUpperCase();
 }
@@ -511,9 +513,7 @@ export function buildServerOrHlsMergeStream(
   card?: StreamMergeCardSnapshot
 ): ParsedStream {
   const cardLabel =
-    confirmedAudio &&
-    streamMergeBestOfBothEnabled() &&
-    confirmedAudioTrack
+    confirmedAudio && streamMergeBestOfBothEnabled() && confirmedAudioTrack
       ? formatAudioTrackDetails(label, confirmedAudioTrack)
       : label;
   const cardName = card ? streamMergeCardName(card.presetName) : 'AIOMux';
@@ -545,11 +545,7 @@ export function buildServerOrHlsMergeStream(
       video: originPartOf(video),
       ...(confirmedAudio
         ? {
-            audio: audioOriginOf(
-              confirmedAudio,
-              label,
-              confirmedAudioTrack
-            ),
+            audio: audioOriginOf(confirmedAudio, label, confirmedAudioTrack),
           }
         : {}),
     },
@@ -632,9 +628,7 @@ export async function injectStreamMergeStreams(
   mode: 'server' | 'client' | 'hls' = 'server',
   options: StreamMergeInjectionOptions = {}
 ): Promise<ParsedStream[]> {
-  const preferred = language
-    ? [language]
-    : languages?.filter(Boolean) ?? [];
+  const preferred = language ? [language] : (languages?.filter(Boolean) ?? []);
   const isDonor = (stream: ParsedStream): boolean =>
     !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
     !['streammerge', 'streammux'].includes(stream.indexer ?? '');
@@ -664,10 +658,7 @@ export async function injectStreamMergeStreams(
     return [...byId.values()];
   };
   const hiddenCandidates = options.hiddenDonors ?? [];
-  const candidates = combineDonors(
-    streams.filter(isDonor),
-    hiddenCandidates
-  );
+  const candidates = combineDonors(streams.filter(isDonor), hiddenCandidates);
   const label = language ?? preferred[0] ?? 'Portuguese';
   const video = bestMuxVideo(
     candidates,
@@ -929,7 +920,10 @@ export async function injectStreamMergeStreams(
         // No AIOMux card; pin the native winner without mutating its addon.
         return streams.map((stream) =>
           stream.id === resolvedPair.video.id
-            ? { ...stream, addon: { ...stream.addon, pinPosition: 'top' as const } }
+            ? {
+                ...stream,
+                addon: { ...stream.addon, pinPosition: 'top' as const },
+              }
             : stream
         );
       }
@@ -1373,29 +1367,17 @@ export async function injectStreamMergePresetStreams(
           );
           return null;
         }
-        if (resolvedPair.video.url === resolvedPair.audio.url) {
-          logger.info(
-            {
-              sessionId,
-              presetId: preset.id,
-              presetName: preset.name,
-              language: label,
-              videoFilename: resolvedPair.video.filename,
-            },
-            'Stream Merge preset winning video already has target audio, skipping injection'
-          );
-          if (!pinToTop) return null;
-          return { kind: 'native', videoId: resolvedPair.video.id, index };
-        }
+        // Every shown preset owns a card, even when the winning video already
+        // carries the target audio: its HLS session reuses the same input for
+        // the audio track instead of dropping the preset from the list.
         logger.info(
           {
             sessionId,
             presetId: preset.id,
             presetName: preset.name,
             language: label,
-            languages: preferred,
             videoFilename: resolvedPair.video.filename,
-            audioFilename: resolvedPair.audio.filename,
+            nativeAudio: resolvedPair.video.url === resolvedPair.audio.url,
           },
           'injecting confirmed Stream Merge preset stream'
         );

@@ -168,22 +168,72 @@ before(async () => {
   const videoFile = join(root, 'video.mp4');
   const audioFile = join(root, 'audio.m4a');
   execFileSync('ffmpeg', [
-    '-hide_banner', '-loglevel', 'error',
-    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=12:duration=16',
-    '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
-    '-g', '48', '-keyint_min', '48', '-sc_threshold', '0',
-    '-movflags', '+faststart', videoFile,
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc2=size=320x180:rate=12:duration=16',
+    '-an',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-pix_fmt',
+    'yuv420p',
+    '-g',
+    '48',
+    '-keyint_min',
+    '48',
+    '-sc_threshold',
+    '0',
+    '-movflags',
+    '+faststart',
+    videoFile,
   ]);
   execFileSync('ffmpeg', [
-    '-hide_banner', '-loglevel', 'error',
-    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=16',
-    '-vn', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', audioFile,
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:sample_rate=48000:duration=16',
+    '-vn',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-movflags',
+    '+faststart',
+    audioFile,
+  ]);
+  const combinedFile = join(root, 'combined.mp4');
+  execFileSync('ffmpeg', [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-i',
+    videoFile,
+    '-i',
+    audioFile,
+    '-map',
+    '0:v:0',
+    '-map',
+    '1:a:0',
+    '-c',
+    'copy',
+    '-movflags',
+    '+faststart',
+    combinedFile,
   ]);
   // httpReader refuses files under 16 MiB; trailing bytes are ignored by ffmpeg.
   const pad = Buffer.alloc(17 * 1024 * 1024);
   const bodies = new Map<string, Buffer>([
     ['/video.mp4', Buffer.concat([readFileSync(videoFile), pad])],
     ['/audio.m4a', Buffer.concat([readFileSync(audioFile), pad])],
+    ['/combined.mp4', Buffer.concat([readFileSync(combinedFile), pad])],
   ]);
   rangedOrigin = await startOrigin(bodies, true);
   plainOrigin = await startOrigin(bodies, false);
@@ -262,10 +312,7 @@ it(
     assert.equal(segment.status, 200);
     assert.match(segment.headers.get('content-type') ?? '', /^video\/mp2t/);
     assert.equal(segment.headers.get('accept-ranges'), 'bytes');
-    assert.match(
-      segment.headers.get('cache-control') ?? '',
-      /immutable/
-    );
+    assert.match(segment.headers.get('cache-control') ?? '', /immutable/);
     const body = Buffer.from(await segment.arrayBuffer());
     assert.ok(body.length > 0);
     assert.equal(body[0], 0x47);
@@ -286,6 +333,33 @@ it(
       Number(ranged.headers.get('content-length')),
       rangedBody.length
     );
+  }
+);
+
+it(
+  'serves a session whose video already carries the target audio',
+  { timeout: 120_000 },
+  async () => {
+    const id = createSession(
+      rangedOrigin.url('/combined.mp4'),
+      rangedOrigin.url('/combined.mp4')
+    );
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    const text = await playlist.text();
+    assert.match(text, /#EXT-X-PLAYLIST-TYPE:VOD/);
+    assert.match(text, /#EXT-X-ENDLIST/);
+    const positions = [...text.matchAll(/^segment\/(\d+)\.ts$/gm)].map(
+      (match) => Number(match[1])
+    );
+    assert.ok(positions.length >= 2, 'playlist has too few segments');
+    for (const position of [positions[0]!, positions[1]!]) {
+      const segment = await fetch(`${baseUrl}/${id}/segment/${position}.ts`);
+      assert.equal(segment.status, 200);
+      const body = Buffer.from(await segment.arrayBuffer());
+      assert.ok(body.length > 0);
+      assert.equal(body[0], 0x47);
+    }
   }
 );
 
@@ -379,7 +453,10 @@ it(
   async () => {
     const pad = Buffer.alloc(17 * 1024 * 1024);
     const flakyBodies = new Map<string, Buffer>([
-      ['/flaky-video.mp4', Buffer.concat([readFileSync(join(root, 'video.mp4')), pad])],
+      [
+        '/flaky-video.mp4',
+        Buffer.concat([readFileSync(join(root, 'video.mp4')), pad]),
+      ],
     ]);
     const flakyOrigin = await startOrigin(flakyBodies, true);
     try {
@@ -401,7 +478,10 @@ it(
       const body = Buffer.from(await segment.arrayBuffer());
       assert.ok(body.length > 0);
       assert.equal(body[0], 0x47);
-      assert.equal(muxRegistry.get(id)?.videoUrl, rangedOrigin.url('/video.mp4'));
+      assert.equal(
+        muxRegistry.get(id)?.videoUrl,
+        rangedOrigin.url('/video.mp4')
+      );
     } finally {
       await flakyOrigin.close();
     }
@@ -574,7 +654,8 @@ it('reuses the stateless index by content identity across signed URLs and expire
       'an expired index must be rebuilt'
     );
   } finally {
-    if (previousTtl === undefined) delete process.env.MUX_STATELESS_INDEX_TTL_MS;
+    if (previousTtl === undefined)
+      delete process.env.MUX_STATELESS_INDEX_TTL_MS;
     else process.env.MUX_STATELESS_INDEX_TTL_MS = previousTtl;
   }
 });
@@ -595,7 +676,9 @@ it('keeps stateless indexing single-flight when the first client aborts', async 
     if (range === 'bytes=0-0') probes++;
     const match = /^bytes=(\d+)-(\d*)$/.exec(range);
     const start = match ? Number(match[1]) : 0;
-    const end = match?.[2] ? Math.min(body.length - 1, Number(match[2])) : body.length - 1;
+    const end = match?.[2]
+      ? Math.min(body.length - 1, Number(match[2]))
+      : body.length - 1;
     setTimeout(() => {
       if (res.destroyed) return;
       if (!match) {
@@ -634,7 +717,11 @@ it('keeps stateless indexing single-flight when the first client aborts', async 
     const second = await fetch(`${baseUrl}/${secondId}/index.m3u8`);
     assert.equal(second.status, 200);
     assert.match(await second.text(), /#EXT-X-ENDLIST/);
-    assert.equal(probes, 1, 'aborting the first client must not restart indexing');
+    assert.equal(
+      probes,
+      1,
+      'aborting the first client must not restart indexing'
+    );
   } finally {
     slow.closeAllConnections();
     await new Promise<void>((resolve) => slow.close(() => resolve()));
@@ -688,7 +775,8 @@ it(
     const previous = process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
     process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS = '150';
     t.after(() => {
-      if (previous === undefined) delete process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
+      if (previous === undefined)
+        delete process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
       else process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS = previous;
     });
     let release!: (pair: MuxPair | null) => void;
@@ -729,7 +817,8 @@ it(
     const previous = process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
     process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS = '2000';
     t.after(() => {
-      if (previous === undefined) delete process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
+      if (previous === undefined)
+        delete process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS;
       else process.env.STREAM_MERGE_SELECTION_TIMEOUT_MS = previous;
     });
     const id = muxRegistry.createPending(async () => {
@@ -832,9 +921,11 @@ it('raises the background readrate only for best-of-both sessions', () => {
     delete process.env.MUX_HLS_BACKGROUND_READRATE;
     assert.equal(hlsFollowBackgroundReadRate(), 1.5);
   } finally {
-    if (previousFlag === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    if (previousFlag === undefined)
+      delete process.env.STREAM_MERGE_BEST_OF_BOTH;
     else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
-    if (previousRate === undefined) delete process.env.MUX_HLS_BACKGROUND_READRATE;
+    if (previousRate === undefined)
+      delete process.env.MUX_HLS_BACKGROUND_READRATE;
     else process.env.MUX_HLS_BACKGROUND_READRATE = previousRate;
   }
 });
@@ -866,7 +957,8 @@ it('uses the long first-open sync wait only for best-of-both sessions', () => {
     delete process.env.MUX_HLS_SYNC_WAIT_MS;
     assert.equal(hlsFirstPlaySyncWaitMs(), undefined);
   } finally {
-    if (previousFlag === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    if (previousFlag === undefined)
+      delete process.env.STREAM_MERGE_BEST_OF_BOTH;
     else process.env.STREAM_MERGE_BEST_OF_BOTH = previousFlag;
     if (previousWait === undefined) delete process.env.MUX_HLS_SYNC_WAIT_MS;
     else process.env.MUX_HLS_SYNC_WAIT_MS = previousWait;

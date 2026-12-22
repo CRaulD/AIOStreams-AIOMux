@@ -144,16 +144,28 @@ function explicitFinalHost(error: unknown): string | undefined {
 
 function isAudioPromotionError(error: unknown): boolean {
   if (typeof error === 'object' && error !== null) {
-    const status = (error as { statusCode?: number; status?: number }).statusCode
-      ?? (error as { status?: number }).status;
-    if (status && (status === 429 || status === 400 || status === 401 || status === 403 || status === 404 || status === 410 || status >= 500)) {
+    const status =
+      (error as { statusCode?: number; status?: number }).statusCode ??
+      (error as { status?: number }).status;
+    if (
+      status &&
+      (status === 429 ||
+        status === 400 ||
+        status === 401 ||
+        status === 403 ||
+        status === 404 ||
+        status === 410 ||
+        status >= 500)
+    ) {
       return true;
     }
   }
   const message = safeError(error);
   return (
     /\b(400|401|403|404|410|429|502|503|504|[45]xx)\b/i.test(message) ||
-    /too many requests|no ranged reads|missing audio packets|stream ends prematurely|wait timed out|econnreset|etimedout|epipe|broken pipe|invalid data/i.test(message)
+    /too many requests|no ranged reads|missing audio packets|stream ends prematurely|wait timed out|econnreset|etimedout|epipe|broken pipe|invalid data/i.test(
+      message
+    )
   );
 }
 
@@ -284,10 +296,7 @@ async function resolveRouteSession(
     resolved.catch(() => undefined);
     const current = muxRegistry.peek(sessionId) ?? session;
     const startedAt = current.selectionStartedAt ?? current.createdAt;
-    const waitMs = Math.max(
-      0,
-      selectionTimeoutMs - (Date.now() - startedAt)
-    );
+    const waitMs = Math.max(0, selectionTimeoutMs - (Date.now() - startedAt));
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Even with zero remaining wait, race on a real tick so an already
     // settled selection (e.g. resolved before the first click) returns now.
@@ -377,6 +386,16 @@ async function withHlsInput<T>(
   return withLoopbackUrl(input.file, consume, input.sequential);
 }
 
+function sameInputHeaders(
+  a: Record<string, string> | undefined,
+  b: Record<string, string> | undefined
+): boolean {
+  if (a === b) return true;
+  const keys = Object.keys(a ?? {});
+  if (keys.length !== Object.keys(b ?? {}).length) return false;
+  return keys.every((key) => a?.[key] === b?.[key]);
+}
+
 async function withHlsInputs<T>(
   session: MuxSession,
   signal: AbortSignal,
@@ -390,6 +409,14 @@ async function withHlsInputs<T>(
       if (!session.audioUrl) return consume({ url: videoUrl });
       if (session.audioTrackIndex === null) {
         throw new Error('Mux session has no confirmed audio track');
+      }
+      // A video that already carries the target audio uses one input for both
+      // roles; open it once instead of duplicating the reader and loopback.
+      if (
+        session.audioUrl === session.videoUrl &&
+        sameInputHeaders(session.videoHeaders, session.audioHeaders)
+      ) {
+        return consume({ url: videoUrl }, { url: videoUrl });
       }
       return withHlsInput(
         session.audioUrl,
@@ -858,12 +885,14 @@ function closeHlsSession(sessionId: string): Promise<void> {
     const hls = hlsFollowSessions.get(sessionId);
     if (hls) {
       hlsFollowSessions.delete(sessionId);
-      await hls.close().catch((error) =>
-        logger.warn(
-          { sessionId, err: safeError(error) },
-          'HLS follow-seek session close failed'
-        )
-      );
+      await hls
+        .close()
+        .catch((error) =>
+          logger.warn(
+            { sessionId, err: safeError(error) },
+            'HLS follow-seek session close failed'
+          )
+        );
     }
     // An open already in flight sees the epoch change and closes its result.
     const opening = hlsFollowOpening.get(sessionId);
@@ -1075,7 +1104,12 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
     // Warm requests only open the session/index; they never send the playlist.
     // Both warm and normal playlist open deferred: the worker starts on first segment.
     // Only explicit ?warm=1 preloads warm the audio head during that deferral.
-    const follow = await getOrOpenFollowSeekSession(sessionId, session, true, warmOnly);
+    const follow = await getOrOpenFollowSeekSession(
+      sessionId,
+      session,
+      true,
+      warmOnly
+    );
     if (abort.signal.aborted) return;
     if (warmOnly) {
       if (!follow) await getHlsIndex(session, abort.signal);
@@ -1136,7 +1170,9 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
   }
   const requestStartedAt = Date.now();
   let segmentResponseFinished = false;
-  res.once('finish', () => { segmentResponseFinished = true; });
+  res.once('finish', () => {
+    segmentResponseFinished = true;
+  });
   res.once('close', () => {
     if (segmentResponseFinished || res.writableFinished) return;
     logger.info(
