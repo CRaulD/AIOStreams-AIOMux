@@ -19,6 +19,7 @@ import {
   BiPlayCircle,
   BiPlug,
   BiScan,
+  BiServer,
   BiShareAlt,
   BiSitemap,
   BiTachometer,
@@ -412,6 +413,12 @@ export const TAB_MANIFEST: Record<string, Omit<TabDef, 'section'>> = {
     icon: BiPlayCircle,
     group: 'Traffic',
     order: 330,
+  },
+  aiomux: {
+    label: 'AIOMux',
+    icon: BiServer,
+    group: 'Traffic',
+    order: 340,
   },
 
   // --- other apps and services ----------------------------------------------

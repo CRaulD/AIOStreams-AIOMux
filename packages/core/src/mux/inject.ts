@@ -1262,7 +1262,6 @@ export async function injectStreamMergePresetStreams(
           }
         : null;
     const admitSelection = (requireFfmpeg: boolean): PresetInjectionOutcome => {
-      if (!guardEnabled) return null;
       const admission = capacityGuard.acquireSelection(preset, {
         presetId: preset.id,
         requireFfmpeg,

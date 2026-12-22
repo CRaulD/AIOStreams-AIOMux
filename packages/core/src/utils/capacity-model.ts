@@ -46,6 +46,26 @@ export const CAPACITY_REFERENCE_COST: CapacityWeights = {
   bandwidth: 12,
 };
 
+/**
+ * Steady-state incremental cost of one stream, used by the adaptive guard's
+ * live forecast. The planning budget above keeps a deliberately conservative
+ * CPU reference (0.5 core) to absorb startup bursts; once streams are running
+ * the measured CPU is what matters, and the forecast only needs to represent
+ * the incremental steady load while measured samples catch up.
+ */
+export const CAPACITY_FORECAST_REFERENCE_COST: CapacityWeights = {
+  cpu: 0.12,
+  memory: 48 * 1024 * 1024,
+  cache: 96 * 1024 * 1024,
+  bandwidth: 12,
+};
+
+/** Extra CPU reserved while a new stream starts and settles. */
+export const CAPACITY_STARTUP_CPU_REFERENCE_CORES = 0.1;
+
+/** Window over which the startup CPU reservation decays to steady state. */
+export const CAPACITY_STARTUP_WINDOW_MS = 15_000;
+
 export interface CapacityHlsLike {
   profile?: string;
   custom?: Partial<{
@@ -166,6 +186,66 @@ export function capacityQualityTierForHeight(
   return '1080p';
 }
 
+export interface CapacityForecast {
+  /** Incremental steady-state cost of one stream. */
+  steady: CapacityWeights;
+  /** Extra CPU reserved while the stream starts and settles. */
+  startupCpu: number;
+}
+
+/** Forecast cost of one stream, used by the adaptive live-headroom guard. */
+export function capacityForecastForPreset(
+  preset: CapacityPresetLike | undefined,
+  qualityTier?: CapacityQualityTier
+): CapacityForecast {
+  const profile = capacityProfileWeights(preset?.hls);
+  const quality =
+    QUALITY_WEIGHTS[qualityTier ?? capacityQualityTier(preset ?? {})]!;
+  return {
+    steady: {
+      cpu: CAPACITY_FORECAST_REFERENCE_COST.cpu * profile.cpu * quality.cpu,
+      memory:
+        CAPACITY_FORECAST_REFERENCE_COST.memory *
+        profile.memory *
+        quality.memory,
+      cache:
+        CAPACITY_FORECAST_REFERENCE_COST.cache * profile.cache * quality.cache,
+      bandwidth:
+        CAPACITY_FORECAST_REFERENCE_COST.bandwidth *
+        profile.bandwidth *
+        quality.bandwidth,
+    },
+    startupCpu:
+      CAPACITY_STARTUP_CPU_REFERENCE_CORES * profile.cpu * quality.cpu,
+  };
+}
+
+/**
+ * Maximum quality tier a preset can select, for the planning range shown next
+ * to each preset. A missing maxResolution means "Any", which can be 4K.
+ */
+export function capacityQualityTierForPresetMax(
+  preset: Pick<CapacityPresetLike, 'minResolution' | 'maxResolution'>
+): CapacityQualityTier {
+  const minTier = capacityQualityTier(preset);
+  let maxTier: CapacityQualityTier = '2160p';
+  if (preset.maxResolution === '1440p') maxTier = '1440p';
+  else if (
+    preset.maxResolution === '1080p' ||
+    (preset.maxResolution !== undefined &&
+      preset.maxResolution !== '2160p' &&
+      preset.maxResolution !== '1440p')
+  ) {
+    maxTier = '1080p';
+  }
+  const rank: Record<CapacityQualityTier, number> = {
+    '1080p': 0,
+    '1440p': 1,
+    '2160p': 2,
+  };
+  return rank[maxTier] < rank[minTier] ? minTier : maxTier;
+}
+
 /** Full resource cost of one preset at the calibrated reference unit. */
 export function capacityCostForPreset(
   preset: CapacityPresetLike | undefined,
@@ -185,14 +265,40 @@ export function capacityCostForPreset(
 
 export function equivalentSessionsForCost(
   cost: CapacityWeights,
-  options: { includeBandwidth?: boolean } = {}
+  options: {
+    includeBandwidth?: boolean;
+    budget?: CapacityBudget;
+  } = {}
 ): number {
+  const includeBandwidth = options.includeBandwidth !== false;
+  const budget = options.budget;
+  if (budget && Number.isFinite(budget.rawSessions) && budget.rawSessions > 0) {
+    // Bottleneck-aware weight: each resource contributes its share of the
+    // real raw pool, then is expressed in the bottleneck's raw session count.
+    // A disk-rich / CPU-bound host therefore charges a 4K stream by CPU, not
+    // by an idle cache estimate.
+    let worstShare = 0;
+    for (const resource of CAPACITY_RESOURCES) {
+      if (resource === 'bandwidth' && !includeBandwidth) continue;
+      const rawPool = budget.resources[resource]?.rawPool;
+      if (
+        typeof rawPool !== 'number' ||
+        !Number.isFinite(rawPool) ||
+        rawPool <= 0
+      ) {
+        continue;
+      }
+      worstShare = Math.max(worstShare, cost[resource] / rawPool);
+    }
+    if (worstShare > 0) return budget.rawSessions * worstShare;
+  }
+
   let equivalent = Math.max(
     cost.cpu / CAPACITY_REFERENCE_COST.cpu,
     cost.memory / CAPACITY_REFERENCE_COST.memory,
     cost.cache / CAPACITY_REFERENCE_COST.cache
   );
-  if (options.includeBandwidth !== false) {
+  if (includeBandwidth) {
     equivalent = Math.max(
       equivalent,
       cost.bandwidth / CAPACITY_REFERENCE_COST.bandwidth
@@ -204,12 +310,14 @@ export function equivalentSessionsForCost(
 /**
  * Equivalent simultaneous Balanced 1080p sessions for one preset. Bandwidth is
  * ignored when no uplink is configured, so the estimate never guesses a link.
+ * Pass the live budget to normalize by each resource's real raw capacity.
  */
 export function presetEquivalentSessions(
   preset: CapacityPresetLike | undefined,
   options: {
     includeBandwidth?: boolean;
     qualityTier?: CapacityQualityTier;
+    budget?: CapacityBudget;
   } = {}
 ): number {
   return equivalentSessionsForCost(
@@ -230,6 +338,8 @@ export interface CapacityResourceEstimate {
   resource: CapacityResource;
   /** Raw resource amount (cores, bytes, bytes, Mbps). */
   total: number;
+  /** Raw pool available to sessions before the safety reserve. */
+  rawPool: number;
   /** Resource available after the safety reserve (Infinity when unconfigured). */
   usable: number;
   /** Reference cost per Balanced 1080p session. */
@@ -302,6 +412,7 @@ export function computeCapacityBudget(
     resources[resource] = {
       resource,
       total: total[resource],
+      rawPool: rawPool[resource],
       usable: configured ? rawPool[resource] * keep : Infinity,
       perSession,
       rawSessions,
@@ -340,45 +451,102 @@ export interface CapacityPresetImpact {
   name: string;
   enabled: boolean;
   profile: string;
+  /** Guaranteed minimum tier used for the planning estimate. */
   quality: CapacityQualityTier;
+  /** Highest tier this preset can still select (for the displayed range). */
+  qualityMax: CapacityQualityTier;
   weights: CapacityWeights;
   /** Cost in Balanced 1080p equivalent sessions (0 when hidden). */
   equivalent: number;
+  /** Cost at the maximum selectable quality tier (0 when hidden). */
+  equivalentMax: number;
 }
 
 export interface CapacityConfigImpact {
   visibleCount: number;
   totalEquivalent: number;
+  totalEquivalentMax: number;
   presets: CapacityPresetImpact[];
 }
 
 /** Estimate the listing/card load of the visible presets. Hidden = zero. */
 export function estimatePresetConfig(
   presets: readonly CapacityPresetLike[],
-  options: { bandwidthConfigured?: boolean } = {}
+  options: {
+    bandwidthConfigured?: boolean;
+    budget?: CapacityBudget;
+  } = {}
 ): CapacityConfigImpact {
   const includeBandwidth = options.bandwidthConfigured === true;
   const impacts = presets.map((preset, index): CapacityPresetImpact => {
     const weights = capacityCostForPreset(preset);
     const enabled = preset.enabled !== false;
+    const quality = capacityQualityTier(preset);
+    const qualityMax = capacityQualityTierForPresetMax(preset);
+    const equivalent = enabled
+      ? equivalentSessionsForCost(weights, {
+          includeBandwidth,
+          budget: options.budget,
+        })
+      : 0;
+    const equivalentMax = enabled
+      ? equivalentSessionsForCost(capacityCostForPreset(preset, qualityMax), {
+          includeBandwidth,
+          budget: options.budget,
+        })
+      : 0;
     return {
       index,
       id: preset.id ?? `preset-${index}`,
       name: preset.name ?? `Preset ${index + 1}`,
       enabled,
       profile: preset.hls?.profile ?? 'default',
-      quality: capacityQualityTier(preset),
+      quality,
+      qualityMax,
       weights,
-      equivalent: enabled
-        ? equivalentSessionsForCost(weights, { includeBandwidth })
-        : 0,
+      equivalent,
+      equivalentMax,
     };
   });
   return {
     visibleCount: impacts.filter((entry) => entry.enabled).length,
     totalEquivalent: impacts.reduce((sum, entry) => sum + entry.equivalent, 0),
+    totalEquivalentMax: impacts.reduce(
+      (sum, entry) => sum + entry.equivalentMax,
+      0
+    ),
     presets: impacts,
   };
+}
+
+/**
+ * Projected server load expressed in raw-session equivalent units, using the
+ * same bottleneck normalization as preset weights. `rawSessions` is the full
+ * bar, `rawSessions * (1 - reserve)` the adaptive guard's admission target.
+ */
+export function capacityProjectedEquivalent(
+  budget: CapacityBudget,
+  load: CapacityWeights,
+  options: { includeBandwidth?: boolean } = {}
+): number {
+  if (!Number.isFinite(budget.rawSessions) || budget.rawSessions <= 0) {
+    return 0;
+  }
+  let worstShare = 0;
+  for (const resource of CAPACITY_RESOURCES) {
+    if (resource === 'bandwidth' && options.includeBandwidth !== true) continue;
+    const rawPool = budget.resources[resource]?.rawPool;
+    if (
+      typeof rawPool !== 'number' ||
+      !Number.isFinite(rawPool) ||
+      rawPool <= 0
+    ) {
+      continue;
+    }
+    const value = typeof load[resource] === 'number' ? load[resource] : 0;
+    worstShare = Math.max(worstShare, Math.max(0, value) / rawPool);
+  }
+  return budget.rawSessions * worstShare;
 }
 
 /** Public capacity payload shared by the endpoint and the configuration UI. */
@@ -403,6 +571,10 @@ export interface AiomuxCapacityLive {
   playbackEquivalent: number;
   selectionCount: number;
   selectionEquivalent: number;
+  /** Estimated current load per resource (measured or active-stream forecast). */
+  projectedLoad: CapacityWeights;
+  /** Projected load in raw-session equivalent units (for the capacity bar). */
+  projectedEquivalent: number;
 }
 
 export interface AiomuxCapacitySnapshot {
@@ -410,7 +582,12 @@ export interface AiomuxCapacitySnapshot {
   capacityEnabled: boolean;
   guardEnabled: boolean;
   reference: string;
+  /** Configured reserve fraction (0..0.6). */
   reserve: number;
+  /** Reserve currently applied (tightened during a recent-OOM cooldown). */
+  effectiveReserve: number;
+  /** Optional hard count cap; 0 means no extra cap. */
+  guardMaxPlaybacks: number;
   budget: CapacityBudget;
   /** Safe limit after any temporary recent-OOM reduction. */
   effectiveSafeSessions: number;
@@ -419,4 +596,100 @@ export interface AiomuxCapacitySnapshot {
   bandwidthConfigured: boolean;
   hardware: AiomuxCapacityHardware;
   live: AiomuxCapacityLive;
+}
+
+/**
+ * Estimate how many more streams of a preset fit right now under the adaptive
+ * guard, using the same forecast costs and resource checks as admission. The
+ * result is the tightest resource headroom, floored to whole playbacks.
+ */
+export function estimatePresetFitsNow(
+  snapshot: AiomuxCapacitySnapshot,
+  preset: CapacityPresetLike | undefined,
+  qualityTier?: CapacityQualityTier
+): number {
+  if (!snapshot.guardEnabled) return 0;
+  const forecast = capacityForecastForPreset(
+    preset,
+    qualityTier ?? capacityQualityTier(preset ?? {})
+  );
+  const { hardware: hw, budget } = snapshot;
+  const reserve = snapshot.effectiveReserve;
+  const counts: number[] = [];
+
+  if (hw.cpuCores > 0) {
+    const target = hw.cpuCores * (1 - reserve);
+    const remaining = target - snapshot.live.projectedLoad.cpu;
+    const cost = forecast.steady.cpu + forecast.startupCpu;
+    counts.push(
+      cost > 0 ? Math.max(0, Math.floor((remaining + 1e-9) / cost)) : 999
+    );
+  }
+
+  const memoryPool = budget.resources.memory.rawPool;
+  if (typeof memoryPool === 'number' && Number.isFinite(memoryPool)) {
+    const floor = Math.max(128 * 1024 * 1024, memoryPool * reserve);
+    const measuredMemory = Math.max(
+      0,
+      hw.memoryTotalBytes - hw.memoryAvailableBytes
+    );
+    const leasesMemory = Math.max(
+      0,
+      snapshot.live.projectedLoad.memory - measuredMemory
+    );
+    const remaining = hw.memoryAvailableBytes - leasesMemory - floor;
+    counts.push(
+      forecast.steady.memory > 0
+        ? Math.max(0, Math.floor(remaining / forecast.steady.memory))
+        : 999
+    );
+  }
+
+  if (
+    typeof hw.diskFreeBytes === 'number' &&
+    Number.isFinite(hw.diskFreeBytes) &&
+    hw.diskFreeBytes > 0
+  ) {
+    const floor = Math.max(
+      256 * 1024 * 1024,
+      hw.diskFreeBytes * snapshot.reserve
+    );
+    const remaining =
+      hw.diskFreeBytes - snapshot.live.projectedLoad.cache - floor;
+    counts.push(
+      forecast.steady.cache > 0
+        ? Math.max(0, Math.floor(remaining / forecast.steady.cache))
+        : 999
+    );
+  }
+
+  if (
+    snapshot.bandwidthConfigured &&
+    typeof hw.bandwidthMbps === 'number' &&
+    Number.isFinite(hw.bandwidthMbps) &&
+    hw.bandwidthMbps > 0
+  ) {
+    const target = hw.bandwidthMbps * (1 - reserve);
+    const remaining = target - snapshot.live.projectedLoad.bandwidth;
+    counts.push(
+      forecast.steady.bandwidth > 0
+        ? Math.max(0, Math.floor(remaining / forecast.steady.bandwidth))
+        : 999
+    );
+  }
+
+  if (snapshot.guardMaxPlaybacks > 0) {
+    counts.push(
+      Math.max(0, snapshot.guardMaxPlaybacks - snapshot.live.playbackSessions)
+    );
+  }
+  if (snapshot.recentOom) {
+    counts.push(
+      Math.max(
+        0,
+        snapshot.effectiveSafeSessions - snapshot.live.playbackSessions
+      )
+    );
+  }
+  return counts.length > 0 ? Math.max(0, Math.min(...counts)) : 0;
 }

@@ -197,7 +197,7 @@ The essentials enabled by the sample `.env`:
 | `MUX_HLS_PREFETCH` | off | Pre-warms confirmed HLS sessions and next-episode indexes. |
 | `MUX_HLS_SYNC_WAIT_MS` | `13000` | Server default first-open sync wait budget in ms (max `14000`); used by presets on **Server default**, while each preset profile can set its own wait. `0` restores the legacy 2s wait. |
 | `AIOMUX_CAPACITY_ENABLED` | off | Shows the **Server capacity** panel and `GET /api/v1/aiomux/capacity` (sanitized snapshot from the real server/container limits). Off keeps the route as a `404`. |
-| `AIOMUX_GUARD_ENABLED` | off | Enforces the safe simultaneous-session budget before selection/probing and HLS playback, returning fixed diagnostic cards and `503` responses when full. Off keeps legacy behavior. |
+| `AIOMUX_GUARD_ENABLED` | off | Enables the adaptive admission guard before selection/probing and HLS playback, holding new plays only when projected load reaches the reserve target. Also editable by admins in Dashboard → Settings → AIOMux. Off keeps legacy behavior while still metering live plays. |
 
 ---
 

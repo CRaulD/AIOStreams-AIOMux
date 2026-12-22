@@ -105,6 +105,17 @@ describe('capacity probe', () => {
     writeFileSync(join(cpu, 'cpuacct.usage'), '1500000000\n');
     const second = probeCapacityHardwareSync({ ...options, now: 21_000 });
     assert.ok(Math.abs(second.cpuUsageCores - 0.5) < 1e-9);
+
+    // The next sample is smoothed with a short EWMA (alpha 0.4):
+    // raw 1.0 core -> 0.4 * 1.0 + 0.6 * 0.5 = 0.7.
+    writeFileSync(join(cpu, 'cpuacct.usage'), '2500000000\n');
+    const third = probeCapacityHardwareSync({ ...options, now: 22_000 });
+    assert.ok(Math.abs(third.cpuUsageCores - 0.7) < 1e-9);
+
+    // A quiet sample damps the average instead of jumping to zero: raw 0 ->
+    // 0.4 * 0 + 0.6 * 0.7 = 0.42.
+    const fourth = probeCapacityHardwareSync({ ...options, now: 23_000 });
+    assert.ok(Math.abs(fourth.cpuUsageCores - 0.42) < 1e-9);
   });
 
   it('detects a new OOM counter, persists it, and clears it after a container reset', () => {

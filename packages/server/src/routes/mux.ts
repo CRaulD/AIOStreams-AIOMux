@@ -694,7 +694,6 @@ async function ensureHlsPlaybackLease(
   sessionId: string,
   session: MuxSession
 ): Promise<{ ok: true } | CapacityDenial> {
-  if (!capacityGuard.enforcementEnabled()) return { ok: true };
   // A close in progress releases the old lease; wait for it before deciding.
   const closing = hlsFollowClosures.get(sessionId);
   if (closing) await closing.catch(() => undefined);

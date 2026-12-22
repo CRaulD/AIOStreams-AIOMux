@@ -39,6 +39,7 @@ import {
   mediaInfoSchema,
   partySchema,
   appReportsSchema,
+  aiomuxSchema,
 } from './schema/index.js';
 
 export const runtimeSchemas = {
@@ -73,6 +74,7 @@ export const runtimeSchemas = {
   mediaInfo: mediaInfoSchema,
   party: partySchema,
   appReports: appReportsSchema,
+  aiomux: aiomuxSchema,
 } as const;
 
 export const runtimeKeyAliases: Record<string, string> = {

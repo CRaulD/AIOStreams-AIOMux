@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   CAPACITY_REFERENCE_COST,
   capacityCostForPreset,
+  capacityProjectedEquivalent,
   capacityQualityTier,
   capacityQualityTierForHeight,
   computeCapacityBudget,
@@ -46,6 +47,8 @@ describe('capacity model', () => {
     assert.equal(budget.bandwidthConfigured, false);
     assert.equal(budget.resources.bandwidth.rawSessions, Infinity);
     assert.equal(budget.resources.bandwidth.safeSessions, Infinity);
+    assert.equal(budget.resources.cpu.rawPool, 2);
+    assert.equal(budget.resources.bandwidth.rawPool, Infinity);
     assert.equal(budget.reserve, 0.25);
     assert.equal(budget.reference, 'Balanced · 1080p');
   });
@@ -103,7 +106,173 @@ describe('capacity model', () => {
     assert.ok(defaultEq > 1 && defaultEq < fastEq);
     assert.ok(fastEq > defaultEq, `Fast (${fastEq}) should be heaviest`);
     assert.ok(ecoEq >= 0.8 && ecoEq <= 0.9);
+    // Without a hardware budget this is the un-normalized profile fallback
+    // (cache ratio dominates); live weights normalize by each resource pool.
     assert.ok(fastEq >= 1.5 && fastEq <= 1.7);
+  });
+
+  it('normalizes preset weights by each resource raw pool so a disk-rich host charges CPU, not idle cache', () => {
+    const cpuBound = computeCapacityBudget({
+      cpuCores: 2,
+      memoryTotalBytes: 12 * 1024 ** 3,
+      memoryBaselineBytes: 300 * 1024 ** 2,
+      diskFreeBytes: 56 * 1024 ** 3,
+      uplinkMbps: null,
+    });
+    const flexible = {
+      minResolution: '1080p',
+      maxResolution: '2160p',
+      hls: { profile: 'default' },
+    };
+    const hd = presetEquivalentSessions(flexible, { budget: cpuBound });
+    const uhd = presetEquivalentSessions(flexible, {
+      budget: cpuBound,
+      qualityTier: '2160p',
+    });
+    assert.ok(Math.abs(hd - 1.08) < 1e-9);
+    assert.ok(Math.abs(uhd - 2.376) < 1e-9);
+    assert.ok(
+      Math.abs(presetEquivalentSessions(fast, { budget: cpuBound }) - 1.2) <
+        1e-9
+    );
+    assert.ok(
+      Math.abs(
+        presetEquivalentSessions(fast, {
+          budget: cpuBound,
+          qualityTier: '2160p',
+        }) - 2.64
+      ) < 1e-9
+    );
+
+    // A much larger cache pool must not make the same 4K stream look heavier.
+    const diskRich = computeCapacityBudget({
+      cpuCores: 2,
+      memoryTotalBytes: 16 * 1024 ** 3,
+      diskFreeBytes: 500 * 1024 ** 3,
+      uplinkMbps: null,
+    });
+    assert.equal(
+      presetEquivalentSessions(flexible, {
+        budget: diskRich,
+        qualityTier: '2160p',
+      }),
+      uhd
+    );
+    assert.equal(diskRich.bottleneck, 'cpu');
+
+    // On a disk-bound host the cache pool becomes the limiting share.
+    const diskBound = computeCapacityBudget({
+      cpuCores: 8,
+      memoryTotalBytes: 32 * 1024 ** 3,
+      diskFreeBytes: 512 * 1024 ** 2,
+      uplinkMbps: null,
+    });
+    assert.equal(diskBound.bottleneck, 'cache');
+    assert.equal(diskBound.rawSessions, 4);
+    const diskUhd = presetEquivalentSessions(flexible, {
+      budget: diskBound,
+      qualityTier: '2160p',
+    });
+    assert.ok(diskUhd > 3 && diskUhd <= 4);
+    assert.ok(
+      diskUhd >
+        presetEquivalentSessions(flexible, {
+          budget: diskBound,
+          qualityTier: '1080p',
+        })
+    );
+  });
+
+  it('only counts bandwidth when an uplink is configured, normalized against its pool', () => {
+    const noUplink = computeCapacityBudget({
+      cpuCores: 8,
+      memoryTotalBytes: 32 * 1024 ** 3,
+      diskFreeBytes: 200 * 1024 ** 3,
+      uplinkMbps: null,
+    });
+    const withUplink = computeCapacityBudget({
+      cpuCores: 8,
+      memoryTotalBytes: 32 * 1024 ** 3,
+      diskFreeBytes: 200 * 1024 ** 3,
+      uplinkMbps: 48,
+    });
+    const flexible = {
+      minResolution: '1080p',
+      maxResolution: '2160p',
+      hls: { profile: 'default' },
+    };
+    assert.equal(withUplink.bottleneck, 'bandwidth');
+    assert.equal(withUplink.rawSessions, 4);
+    const uhdNoUplink = presetEquivalentSessions(flexible, {
+      budget: noUplink,
+      qualityTier: '2160p',
+    });
+    const uhdWithUplink = presetEquivalentSessions(flexible, {
+      budget: withUplink,
+      qualityTier: '2160p',
+      includeBandwidth: true,
+    });
+    assert.ok(uhdWithUplink > uhdNoUplink);
+    assert.ok(Math.abs(uhdWithUplink - 3.045) < 1e-2);
+  });
+
+  it('projects live load in equivalent units and reports preset min/max ranges', () => {
+    const budget = computeCapacityBudget({
+      cpuCores: 2,
+      memoryTotalBytes: 12 * 1024 ** 3,
+      memoryBaselineBytes: 300 * 1024 ** 2,
+      diskFreeBytes: 56 * 1024 ** 3,
+    });
+    // Half the CPU raw pool used -> half of the raw sessions.
+    assert.equal(
+      capacityProjectedEquivalent(budget, {
+        cpu: 1,
+        memory: 0,
+        cache: 0,
+        bandwidth: 0,
+      }),
+      2
+    );
+    // Unconfigured bandwidth is ignored even if a value is present.
+    assert.equal(
+      capacityProjectedEquivalent(budget, {
+        cpu: 1,
+        memory: 0,
+        cache: 0,
+        bandwidth: 999,
+      }),
+      2
+    );
+
+    const flexible = {
+      id: 'flex',
+      name: 'Default',
+      enabled: true,
+      minResolution: '1080p',
+      maxResolution: '2160p',
+      hls: { profile: 'default' },
+    };
+    const fixed = {
+      id: 'hd',
+      name: 'Balanced',
+      enabled: true,
+      minResolution: '1080p',
+      maxResolution: '1080p',
+      hls: { profile: 'balanced' },
+    };
+    const impact = estimatePresetConfig([flexible, fixed], {
+      budget,
+      bandwidthConfigured: false,
+    });
+    assert.equal(impact.presets[0]!.quality, '1080p');
+    assert.equal(impact.presets[0]!.qualityMax, '2160p');
+    assert.ok(impact.presets[0]!.equivalentMax > impact.presets[0]!.equivalent);
+    assert.equal(impact.presets[1]!.qualityMax, '1080p');
+    assert.equal(
+      impact.presets[1]!.equivalentMax,
+      impact.presets[1]!.equivalent
+    );
+    assert.equal(impact.totalEquivalentMax > impact.totalEquivalent, true);
   });
 
   it('derives custom profile weights from its HLS controls', () => {

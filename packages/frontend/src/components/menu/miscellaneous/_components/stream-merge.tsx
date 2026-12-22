@@ -1,5 +1,5 @@
 import React from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   AiomuxCapacitySnapshot,
   StreamMergePreset,
@@ -20,12 +20,19 @@ import { Tooltip } from '@aiostreams/ui/tooltip';
 import { FiCopy, FiEdit2, FiPlus, FiTrash2 } from 'react-icons/fi';
 import { toast } from 'sonner';
 import { useMenu } from '@/context/menu';
+import { useSession } from '@/context/session';
 import { useStatus } from '@/context/status';
 import { useUserData } from '@/context/userData';
 import { aiomuxCapacityQuery } from '@/lib/queries';
 import {
+  useSaveSettings,
+  useSettings,
+} from '../../../../app/dashboard/settings/queries';
+import {
   estimatePresetConfig,
+  estimatePresetFitsNow,
   type CapacityConfigImpact,
+  type CapacityQualityTier,
 } from '../../../../../../core/src/utils/capacity-model';
 import {
   DrillIn,
@@ -388,63 +395,260 @@ function formatCapacityGbValue(bytes: number): string {
   return gb >= 100 ? String(Math.round(gb)) : gb.toFixed(1);
 }
 
+const QUALITY_TIER_LABELS: Record<CapacityQualityTier, string> = {
+  '1080p': '1080p',
+  '1440p': '1440p',
+  '2160p': '4K',
+};
+
+function formatPlaysNumber(value: number): string {
+  return (Math.round(value * 10) / 10).toFixed(1);
+}
+
+function formatPlaysCount(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function formatPlaysRange(min: number, max: number): string {
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return '—';
+  if (Math.abs(max - min) < 0.05) return `≈${formatPlaysNumber(min)}`;
+  return `≈${formatPlaysNumber(min)}–${formatPlaysNumber(max)}`;
+}
+
+function formatTierRange(
+  minTier: CapacityQualityTier,
+  maxTier: CapacityQualityTier
+): string {
+  return minTier === maxTier
+    ? QUALITY_TIER_LABELS[minTier]
+    : `${QUALITY_TIER_LABELS[minTier]}–${QUALITY_TIER_LABELS[maxTier]}`;
+}
+
+function formatFitsNow(count: number, tier: CapacityQualityTier): string {
+  const label = QUALITY_TIER_LABELS[tier];
+  return count > 0 ? `≈${count} at ${label}` : `none at ${label}`;
+}
+
 function ImpactBar({
   safe,
   raw,
   liveEq,
   liveSessions,
+  selectionCount,
+  presetMin,
+  presetMax,
 }: {
   safe: number;
   raw: number;
   liveEq: number;
   liveSessions: number;
+  selectionCount: number;
+  presetMin: number;
+  presetMax: number;
 }) {
-  const max = Math.max(6, Math.ceil(Math.max(liveEq, raw, safe, 3)) + 1);
-  const greenPct = Math.min(100, Math.max(0, (safe / max) * 100));
-  const amberPct = Math.min(100, Math.max(0, ((raw - safe) / max) * 100));
-  const redPct = Math.min(100, Math.max(0, ((max - raw) / max) * 100));
-  const livePct = Math.min(100, Math.max(0, (liveEq / max) * 100));
+  const max = Math.max(
+    raw + 1,
+    Math.ceil(Math.max(liveEq, raw, safe, presetMax, 3)) + 1
+  );
+  const pct = (value: number) =>
+    Math.min(100, Math.max(0, (value / max) * 100));
+  const greenPct = pct(Math.min(safe, raw));
+  const amberPct = Math.max(0, pct(raw) - greenPct);
+  const redPct = Math.max(0, 100 - pct(raw));
+  const livePct = pct(liveEq);
+  const bandStart = presetMin > 0 ? pct(presetMin) : null;
+  const bandEnd = presetMax > 0 ? pct(presetMax) : null;
+  const showMarker = liveSessions > 0 || selectionCount > 0 || liveEq > 0.05;
 
   return (
-    <div className="relative" aria-label="AIOMux load bar">
-      <div className="flex h-2 overflow-hidden rounded-full border border-[--border] bg-black/30">
-        <div
-          className="h-full bg-emerald-500/90"
-          style={{ width: `${greenPct}%` }}
-        />
-        <div
-          className="h-full bg-amber-400/90"
-          style={{ width: `${amberPct}%` }}
-        />
-        <div className="h-full bg-red-500/90" style={{ width: `${redPct}%` }} />
+    <div>
+      <div className="relative" aria-label="AIOMux load bar">
+        <div className="flex h-2 overflow-hidden rounded-full border border-[--border] bg-black/30">
+          <div
+            className="h-full bg-emerald-500/90"
+            style={{ width: `${greenPct}%` }}
+          />
+          <div
+            className="h-full bg-amber-400/90"
+            style={{ width: `${amberPct}%` }}
+          />
+          <div
+            className="h-full bg-red-500/90"
+            style={{ width: `${redPct}%` }}
+          />
+        </div>
+        {bandStart !== null && bandEnd !== null && bandEnd >= bandStart && (
+          <span
+            className="pointer-events-none absolute inset-y-0 z-[1] rounded-[2px] border-x border-white/40 bg-white/15"
+            style={{
+              left: `${bandStart}%`,
+              width: `${Math.max(0.8, Math.min(100, bandEnd) - bandStart)}%`,
+            }}
+            title="Total weight of the shown presets if they all played at once (1080p to their highest selectable quality)"
+          />
+        )}
+        {showMarker && (
+          <span
+            className="pointer-events-none absolute top-1/2 z-10 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-slate-950 bg-slate-50 shadow"
+            style={{ left: `${Math.min(98, Math.max(2, livePct))}%` }}
+            title="Active AIOMux load (measured usage + startup forecast)"
+          />
+        )}
       </div>
-      {liveSessions > 0 && (
-        <span
-          className="pointer-events-none absolute top-1/2 z-10 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-slate-950 bg-slate-50 shadow"
-          style={{ left: `${Math.min(98, Math.max(2, livePct))}%` }}
-          title="Active AIOMux playback load"
-        />
-      )}
+      <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 text-[10px] tabular-nums text-[--muted]">
+        <span className="text-emerald-300">
+          Safe 0–{formatPlaysCount(safe)}
+        </span>
+        {raw > safe && (
+          <span className="text-amber-300">
+            Tight {formatPlaysCount(safe)}–{formatPlaysCount(raw)}
+          </span>
+        )}
+        <span className="text-red-300">Over {formatPlaysCount(raw)}+</span>
+      </div>
     </div>
+  );
+}
+
+function GuardSettingsCard() {
+  const qc = useQueryClient();
+  const { data } = useSettings();
+  const saveSettings = useSaveSettings();
+  const [guardEnabled, setGuardEnabled] = React.useState(false);
+  const [reservePercent, setReservePercent] = React.useState(25);
+  const [maxPlaybacks, setMaxPlaybacks] = React.useState(0);
+
+  const byKey = React.useMemo(
+    () =>
+      new Map((data?.keys ?? []).map((entry) => [entry.key, entry] as const)),
+    [data]
+  );
+  const guardKey = byKey.get('aiomux.guardEnabled');
+  const reserveKey = byKey.get('aiomux.reservePercent');
+  const maxKey = byKey.get('aiomux.maxPlaybacks');
+
+  React.useEffect(() => {
+    if (!data) return;
+    setGuardEnabled(Boolean(byKey.get('aiomux.guardEnabled')?.value ?? false));
+    setReservePercent(Number(byKey.get('aiomux.reservePercent')?.value ?? 25));
+    setMaxPlaybacks(Number(byKey.get('aiomux.maxPlaybacks')?.value ?? 0));
+  }, [data, byKey]);
+
+  const guardLocked = guardKey?.source === 'environment';
+  const reserveLocked = reserveKey?.source === 'environment';
+  const maxLocked = maxKey?.source === 'environment';
+  const envOverrides = [
+    guardLocked ? guardKey?.env : null,
+    reserveLocked ? reserveKey?.env : null,
+    maxLocked ? maxKey?.env : null,
+  ].filter(Boolean) as string[];
+
+  const save = () => {
+    const patch: Record<string, unknown> = {};
+    if (!guardLocked) patch['aiomux.guardEnabled'] = guardEnabled;
+    if (!reserveLocked) patch['aiomux.reservePercent'] = reservePercent;
+    if (!maxLocked) patch['aiomux.maxPlaybacks'] = maxPlaybacks;
+    if (Object.keys(patch).length === 0) return;
+    saveSettings.mutate(patch, {
+      onSuccess: () => {
+        toast.success('Guard settings saved');
+        qc.invalidateQueries({ queryKey: ['aiomux-capacity'] });
+      },
+      onError: (error) => {
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : 'Could not save guard settings'
+        );
+      },
+    });
+  };
+
+  return (
+    <SettingsCard
+      title="Guard settings"
+      description="Admin only. Changes apply immediately to new playbacks; running plays are never interrupted."
+    >
+      <div className="space-y-3">
+        <Switch
+          label="Enable capacity guard"
+          help="Hold new playbacks and selections only when projected CPU, memory, disk or configured bandwidth reaches the reserve threshold."
+          side="right"
+          value={guardEnabled}
+          disabled={guardLocked}
+          onValueChange={setGuardEnabled}
+        />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <NumberInput
+            label="Reserve (%)"
+            help="Headroom kept free. New playbacks are held at 100% minus this reserve (25% targets 75%)."
+            value={reservePercent}
+            min={0}
+            max={60}
+            step={1}
+            disabled={reserveLocked}
+            onValueChange={setReservePercent}
+          />
+          <NumberInput
+            label="Max simultaneous playbacks"
+            help="Optional hard count cap on top of live headroom. 0 disables the extra cap."
+            value={maxPlaybacks}
+            min={0}
+            max={64}
+            step={1}
+            disabled={maxLocked}
+            onValueChange={setMaxPlaybacks}
+          />
+        </div>
+        {envOverrides.length > 0 && (
+          <p className="text-[11px] text-[--muted]">
+            Locked by environment: {envOverrides.join(', ')}
+          </p>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11px] text-[--muted]">
+            Lower limits only affect new admissions.
+          </p>
+          <Button
+            size="sm"
+            intent="primary"
+            rounded
+            disabled={
+              saveSettings.isPending ||
+              (guardLocked && reserveLocked && maxLocked)
+            }
+            onClick={save}
+          >
+            {saveSettings.isPending ? 'Saving...' : 'Save guard settings'}
+          </Button>
+        </div>
+      </div>
+    </SettingsCard>
   );
 }
 
 function ServerCapacityPanel({
   capacity,
   impact,
+  presets,
 }: {
   capacity: AiomuxCapacitySnapshot;
   impact: CapacityConfigImpact;
+  presets: readonly StreamMergePreset[];
 }) {
   const raw = capacity.budget.rawSessions;
   const safe = capacity.effectiveSafeSessions;
   const configEq = impact.totalEquivalent;
-  const liveEq = capacity.live.playbackEquivalent;
+  const configEqMax = impact.totalEquivalentMax;
+  const liveEq = capacity.live.projectedEquivalent;
   const liveSessions = capacity.live.playbackSessions;
+  const guardOn = capacity.guardEnabled;
   const status =
-    liveEq > raw + 1e-9 || configEq > raw + 1e-9
+    liveEq > raw + 1e-9
       ? ('risk' as const)
-      : liveEq > safe + 1e-9 || configEq > safe + 1e-9 || capacity.recentOom
+      : liveEq > safe + 1e-9 || capacity.recentOom
         ? ('tight' as const)
         : ('safe' as const);
   const headlineClass =
@@ -461,11 +665,20 @@ function ServerCapacityPanel({
       : 0;
   const liveParts = [
     `${liveSessions} active ${liveSessions === 1 ? 'play' : 'plays'}`,
+    `Load now ≈${formatPlaysCount(liveEq)} plays`,
     `CPU ${cpuPercent.toFixed(1)}%`,
     `RAM ${formatCapacityGbValue(capacity.hardware.memoryUsedBytes)} / ${formatCapacityGbValue(capacity.hardware.memoryTotalBytes)} GB`,
   ];
+  if (capacity.guardMaxPlaybacks > 0) {
+    liveParts.push(`cap ${capacity.guardMaxPlaybacks} plays`);
+  }
   if (capacity.live.selectionCount > 0) {
     liveParts.push(`probing ${capacity.live.selectionCount}`);
+  }
+  if (capacity.effectiveReserve > capacity.reserve + 1e-9) {
+    liveParts.push(
+      `reserve tightened to ${Math.round(capacity.effectiveReserve * 100)}%`
+    );
   }
   if (!capacity.bandwidthConfigured) {
     liveParts.push('Bandwidth not configured');
@@ -474,42 +687,62 @@ function ServerCapacityPanel({
   let riskIntent: 'warning' | 'alert' = 'warning';
   let riskTitle: string | null = null;
   let riskDescription = '';
-  if (liveEq > raw + 1e-9) {
+  if (guardOn) {
+    if (liveEq > raw + 1e-9) {
+      riskIntent = 'alert';
+      riskTitle = 'Projected load is above raw capacity.';
+      riskDescription =
+        'New playbacks and selections are held until active load falls. Running plays are never interrupted.';
+    } else if (liveEq > safe + 1e-9) {
+      riskTitle = 'Projected load reached the guard threshold.';
+      riskDescription =
+        'New playbacks and selections are held until projected load falls below the safe margin.';
+    } else if (configEqMax > raw + 1e-9) {
+      riskIntent = 'alert';
+      riskTitle = 'All shown presets at once could exceed raw capacity.';
+      riskDescription = `At their heaviest selectable resolution they would reach about ${formatPlaysCount(configEqMax)} plays. Hide a preset, lower its max resolution or pick a lighter HLS profile to lower the peak.`;
+    } else if (configEq > raw + 1e-9) {
+      riskIntent = 'alert';
+      riskTitle = 'All shown presets at once would exceed raw capacity.';
+      riskDescription =
+        'Hide a preset or pick a lighter HLS profile to lower the peak.';
+    } else if (configEq > safe + 1e-9) {
+      riskTitle = 'All shown presets at once would pass the safe margin.';
+      riskDescription =
+        'New plays may be held while they run together. Hide a preset or pick a lighter HLS profile if you want all of them to start at once.';
+    }
+  } else if (liveEq > raw + 1e-9) {
     riskIntent = 'alert';
     riskTitle = 'Live load is above raw capacity.';
-    riskDescription = capacity.guardEnabled
-      ? 'New playbacks are held before they start.'
-      : 'Playback may degrade until a stream stops.';
+    riskDescription = 'Playback may degrade until a stream stops.';
   } else if (liveEq > safe + 1e-9) {
-    riskTitle = 'Live load is above the safe limit.';
-    riskDescription = capacity.guardEnabled
-      ? 'New playbacks may be held until a session ends.'
-      : 'Playback may degrade until a stream stops.';
-  } else if (configEq > raw + 1e-9) {
-    riskIntent = 'alert';
-    riskTitle = 'All shown presets playing at once would exceed raw capacity.';
+    riskTitle = 'Live load is above the safe margin.';
     riskDescription =
-      'Hide a preset or pick a lighter HLS profile to lower the peak.';
-  } else if (configEq > safe + 1e-9) {
-    riskTitle =
-      'All shown presets playing at once would exceed the safe margin.';
-    riskDescription =
-      'Hide a preset or pick a lighter HLS profile to lower the peak.';
+      'Playback may degrade while the server is above its safe margin.';
   }
 
   const oomMinutes = Math.max(
     1,
     Math.ceil(capacity.oomCooldownRemainingMs / 60_000)
   );
+  const configPeakClass =
+    configEq > raw + 1e-9 || configEqMax > raw + 1e-9
+      ? 'text-red-300'
+      : configEq > safe + 1e-9
+        ? 'text-amber-300'
+        : 'text-white';
+  const visiblePresets = impact.presets.filter((entry) => entry.enabled);
 
   return (
     <SettingsCard>
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
           <p className={cn('text-sm font-semibold', headlineClass)}>
-            {safe > 0
-              ? `Safe for about ${safe} simultaneous ${safe === 1 ? 'playback' : 'playbacks'}`
-              : 'No safe headroom for new playbacks'}
+            {guardOn
+              ? safe > 0
+                ? `Safe for about ${safe} simultaneous ${safe === 1 ? 'playback' : 'playbacks'}`
+                : 'No safe headroom for new playbacks'
+              : 'Capacity guard is off'}
           </p>
           <span className="text-xs text-[--muted]">Balanced · 1080p</span>
         </div>
@@ -519,17 +752,107 @@ function ServerCapacityPanel({
           raw={raw}
           liveEq={liveEq}
           liveSessions={liveSessions}
+          selectionCount={capacity.live.selectionCount}
+          presetMin={impact.visibleCount > 0 ? configEq : 0}
+          presetMax={impact.visibleCount > 0 ? configEqMax : 0}
         />
 
         <p className="text-xs tabular-nums text-[--muted]">
           {liveParts.join(' · ')}
         </p>
 
+        {impact.visibleCount > 0 && (
+          <div className="space-y-1 rounded-[--radius-md] border border-[--border] bg-gray-950/25 px-2.5 py-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs">
+              <span className="text-[--muted]">
+                All shown presets at once:{' '}
+                <span
+                  className={cn('font-medium tabular-nums', configPeakClass)}
+                >
+                  {formatPlaysRange(configEq, configEqMax)} plays
+                </span>
+              </span>
+              {guardOn && (
+                <span className="text-[10px] text-[--muted]">
+                  Right now · refreshes live
+                </span>
+              )}
+            </div>
+            <ul className="space-y-0.5">
+              {visiblePresets.map((entry) => {
+                const preset = presets[entry.index];
+                if (!preset) return null;
+                const fitsBase = estimatePresetFitsNow(
+                  capacity,
+                  preset,
+                  entry.quality
+                );
+                const fitsMax =
+                  entry.qualityMax !== entry.quality
+                    ? estimatePresetFitsNow(capacity, preset, entry.qualityMax)
+                    : null;
+                return (
+                  <li
+                    key={entry.id}
+                    className="flex flex-wrap items-baseline justify-between gap-x-2 text-[11px]"
+                  >
+                    <span className="min-w-0 truncate text-[--muted]">
+                      {entry.name}
+                      <span className="ml-1 tabular-nums text-white/80">
+                        {formatPlaysRange(
+                          entry.equivalent,
+                          entry.equivalentMax
+                        )}{' '}
+                        plays
+                      </span>
+                    </span>
+                    {guardOn && (
+                      <span className="tabular-nums text-[--muted]">
+                        Right now:{' '}
+                        <span
+                          className={cn(
+                            fitsBase > 0 ? 'text-emerald-300' : 'text-amber-300'
+                          )}
+                        >
+                          {formatFitsNow(fitsBase, entry.quality)}
+                        </span>
+                        {fitsMax !== null && (
+                          <>
+                            {' · '}
+                            <span
+                              className={cn(
+                                fitsMax > 0
+                                  ? 'text-emerald-300'
+                                  : 'text-amber-300'
+                              )}
+                            >
+                              {formatFitsNow(fitsMax, entry.qualityMax)}
+                            </span>
+                          </>
+                        )}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+
         {riskTitle && (
           <Alert
             intent={riskIntent}
             title={riskTitle}
             description={riskDescription}
+            isClosable={false}
+          />
+        )}
+
+        {!guardOn && !riskTitle && (
+          <Alert
+            intent="info"
+            title="Capacity guard is off"
+            description="New playbacks are never held. Live usage is still metered above; enable the guard in Guard settings to hold new plays near the safe margin."
             isClosable={false}
           />
         )}
@@ -557,6 +880,8 @@ function ServerCapacityPanel({
 }
 
 export function StreamMergeCard() {
+  const { user } = useSession();
+  const isAdmin = user?.isAdmin === true;
   const { userData, setUserData } = useUserData();
   const { status } = useStatus();
   const { pageTab, setPage, back } = useMenu();
@@ -581,6 +906,7 @@ export function StreamMergeCard() {
   const visibleCount = presets.filter((preset) => preset.enabled).length;
   const capacityImpact = estimatePresetConfig(presets, {
     bandwidthConfigured: capacity?.bandwidthConfigured === true,
+    budget: capacity?.budget,
   });
 
   /**
@@ -1373,7 +1699,14 @@ export function StreamMergeCard() {
       {capacityEnabled && (
         <Group title="Server capacity">
           {capacity ? (
-            <ServerCapacityPanel capacity={capacity} impact={capacityImpact} />
+            <>
+              <ServerCapacityPanel
+                capacity={capacity}
+                impact={capacityImpact}
+                presets={presets}
+              />
+              {isAdmin && <GuardSettingsCard />}
+            </>
           ) : (
             <SettingsCard description="Estimated from the server's real container limits.">
               <p className="text-sm text-[--muted]">
@@ -1416,9 +1749,6 @@ export function StreamMergeCard() {
             {presets.map((preset, index) => {
               const key = sortable.keyAt(index);
               const presetImpact = capacityImpact.presets[index];
-              const presetEq = preset.enabled
-                ? (presetImpact?.equivalent ?? 0)
-                : 0;
               return (
                 <SortableRow key={key} id={key}>
                   <div className={rowActionsClass}>
@@ -1481,9 +1811,13 @@ export function StreamMergeCard() {
                       {capacityEnabled && presetImpact && preset.enabled && (
                         <span
                           className="shrink-0 text-[11px] tabular-nums text-[--muted]"
-                          title={`Estimated at ${presetImpact.quality} · ${presetImpact.profile} profile (1.0× = Balanced 1080p). Playback is charged by the selected stream's actual resolution.`}
+                          title={`Load relative to a Balanced 1080p play, from this preset's guaranteed ${presetImpact.quality} up to its highest selectable ${presetImpact.qualityMax} (${presetImpact.profile} profile). Playback is charged by the selected stream's actual resolution.`}
                         >
-                          {presetEq.toFixed(1)}×
+                          {formatPlaysRange(
+                            presetImpact.equivalent,
+                            presetImpact.equivalentMax
+                          )}{' '}
+                          plays
                         </span>
                       )}
                       {!preset.enabled && (

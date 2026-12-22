@@ -184,6 +184,7 @@ const ENV_KEYS = [
   'AIOMUX_GUARD_ENABLED',
   'AIOMUX_CAPACITY_ENABLED',
   'AIOMUX_CAPACITY_RESERVE_PERCENT',
+  'AIOMUX_GUARD_MAX_PLAYBACKS',
 ] as const;
 const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
 for (const key of ENV_KEYS) {
@@ -223,29 +224,47 @@ describe('AIOMux capacity API route', () => {
       data: {
         capacityEnabled: boolean;
         guardEnabled: boolean;
+        reserve: number;
+        effectiveReserve: number;
+        guardMaxPlaybacks: number;
         bandwidthConfigured: boolean;
         budget: {
           rawSessions: number;
           safeSessions: number;
           bottleneck: string;
+          resources: {
+            cpu: { rawPool: number; rawSessions: number };
+          };
         };
         effectiveSafeSessions: number;
         hardware: { source: string; cpuCores: number };
-        live: { playbackSessions: number; selectionCount: number };
+        live: {
+          playbackSessions: number;
+          selectionCount: number;
+          projectedLoad: { cpu: number };
+          projectedEquivalent: number;
+        };
       };
     };
     assert.equal(body.success, true);
     assert.equal(body.data.capacityEnabled, true);
     assert.equal(body.data.guardEnabled, true);
+    assert.equal(body.data.reserve, 0.25);
+    assert.equal(body.data.effectiveReserve, 0.25);
+    assert.equal(body.data.guardMaxPlaybacks, 0);
     assert.equal(body.data.budget.rawSessions, 4);
     assert.equal(body.data.budget.safeSessions, 3);
     assert.equal(body.data.budget.bottleneck, 'cpu');
+    assert.equal(body.data.budget.resources.cpu.rawPool, 2);
+    assert.equal(body.data.budget.resources.cpu.rawSessions, 4);
     assert.equal(body.data.effectiveSafeSessions, 3);
     assert.equal(body.data.bandwidthConfigured, false);
     assert.equal(body.data.hardware.source, 'cgroup-v1');
     assert.equal(body.data.hardware.cpuCores, 2);
     assert.equal(body.data.live.playbackSessions, 0);
     assert.equal(body.data.live.selectionCount, 0);
+    assert.equal(body.data.live.projectedLoad.cpu, 0);
+    assert.ok(body.data.live.projectedEquivalent >= 0);
     const serialized = JSON.stringify(body);
     assert.doesNotMatch(serialized, /\/sys\//);
     assert.doesNotMatch(serialized, /\/home\//);
@@ -254,21 +273,13 @@ describe('AIOMux capacity API route', () => {
 });
 
 describe('AIOMux HLS playback guard', () => {
-  it('returns a safe 503 before opening a session when the safe budget is full, then admits after release', async (t: TestContext) => {
+  it('returns a safe 503 when projected CPU is over target, then admits after load drops', async (t: TestContext) => {
     t.after(restoreEnv);
     process.env.AIOMUX_GUARD_ENABLED = '1';
-    const probe = fakeProbe();
-    capacityGuard.setProbeForTesting(probe);
+    capacityGuard.setNowForTesting(5_000_000);
+    capacityGuard.setProbeForTesting(fakeProbe({ cpuUsageCores: 1.4 }));
     const preset = balancedPreset();
     const snapshot = balancedSnapshot(preset);
-
-    const held = [0, 1, 2].map((index) =>
-      capacityGuard.acquirePlayback(preset, {
-        kind: 'session',
-        sessionId: `other-${index}`,
-      })
-    );
-    assert.ok(held.every((entry) => entry.ok));
 
     const blockedId = createSession(snapshot);
     const blocked = await fetch(`${baseUrl}/${blockedId}/index.m3u8`);
@@ -281,8 +292,8 @@ describe('AIOMux HLS playback guard', () => {
       retryable?: boolean;
     };
     assert.deepEqual(blockedBody, {
-      error: CAPACITY_DIAGNOSTIC_MESSAGES.session_limit.description,
-      code: 'session_limit',
+      error: CAPACITY_DIAGNOSTIC_MESSAGES.server_cpu.description,
+      code: 'server_cpu',
       retryable: true,
     });
     assert.doesNotMatch(
@@ -292,7 +303,7 @@ describe('AIOMux HLS playback guard', () => {
     assert.equal(activeHlsFollowSessionCount(), 0);
     assert.equal(activeHlsFollowOpeningCount(), 0);
     // The denied request never reserved a slot.
-    assert.equal(capacityGuard.snapshot().live.playbackSessions, 3);
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
 
     // A direct segment request for another session is also denied up front.
     const segmentBlockedId = createSession(snapshot);
@@ -302,13 +313,11 @@ describe('AIOMux HLS playback guard', () => {
     assert.equal(segmentBlocked.status, 503);
     assert.equal(
       ((await segmentBlocked.json()) as { code?: string }).code,
-      'session_limit'
+      'server_cpu'
     );
 
-    // Free one slot: 2 held + 1 balanced session = the safe limit of 3.
-    const first = held[0]!;
-    assert.equal(first.ok, true);
-    if (first.ok) first.lease.release();
+    // With more measured headroom the same session is admitted.
+    capacityGuard.setProbeForTesting(fakeProbe({ cpuUsageCores: 1.2 }));
     const admitted = await fetch(`${baseUrl}/${blockedId}/index.m3u8`);
     assert.equal(admitted.status, 200);
     assert.match(
@@ -316,19 +325,19 @@ describe('AIOMux HLS playback guard', () => {
       /mpegurl|octet-stream|text\/plain/
     );
     const during = capacityGuard.snapshot();
-    assert.equal(during.live.playbackSessions, 3);
-    assert.equal(during.live.playbackEquivalent, 3);
+    assert.equal(during.live.playbackSessions, 1);
+    assert.equal(during.live.playbackEquivalent, 1);
+    assert.ok(Math.abs(during.live.projectedLoad.cpu - 1.42) < 1e-6);
 
     // Closing the follow-seek session releases its playback lease.
     await closeAllHlsSessions();
-    assert.equal(capacityGuard.snapshot().live.playbackSessions, 2);
-    for (const entry of held) if (entry.ok) entry.lease.release();
     assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
   });
 
   it('charges HLS playback by the actual video quality stored on the session', async (t: TestContext) => {
     t.after(restoreEnv);
     process.env.AIOMUX_GUARD_ENABLED = '1';
+    capacityGuard.setNowForTesting(5_000_000);
     capacityGuard.setProbeForTesting(fakeProbe());
     const config = StreamMergeSchema.parse({
       presets: [
@@ -353,44 +362,105 @@ describe('AIOMux HLS playback guard', () => {
       hls: { ...preset.hls, profile: 'fast' as const },
     };
 
-    // A single 4K stream from the idle Default preset fits raw capacity (4) and
-    // is admitted even though it weighs more than the safe budget (3).
+    // A single 4K Default stream fits idle headroom and is charged 2.376x.
     const defaultUhdId = createSession({
       ...balancedSnapshot(preset),
       playbackQualityTier: '2160p',
     });
     const singleHeavy = await fetch(`${baseUrl}/${defaultUhdId}/index.m3u8`);
     assert.equal(singleHeavy.status, 200);
-    assert.equal(capacityGuard.snapshot().live.playbackSessions, 1);
+    const oneHeavy = capacityGuard.snapshot();
+    assert.equal(oneHeavy.live.playbackSessions, 1);
+    assert.ok(Math.abs(oneHeavy.live.playbackEquivalent - 2.376) < 1e-9);
     await closeAllHlsSessions();
     assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
 
-    // Fast 4K exceeds raw capacity on its own; the preset estimate (~1.6x at
-    // 1080p) would fit, so only the stored actual quality blocks it.
+    // Two 4K Default playbacks fit at idle; a third is held by startup reserve.
+    const firstUhd = createSession({
+      ...balancedSnapshot(preset),
+      playbackQualityTier: '2160p',
+    });
+    const secondUhd = createSession({
+      ...balancedSnapshot(preset),
+      playbackQualityTier: '2160p',
+    });
+    const thirdUhd = createSession({
+      ...balancedSnapshot(preset),
+      playbackQualityTier: '2160p',
+    });
+    assert.equal(
+      (await fetch(`${baseUrl}/${firstUhd}/index.m3u8`)).status,
+      200
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/${secondUhd}/index.m3u8`)).status,
+      200
+    );
+    const third = await fetch(`${baseUrl}/${thirdUhd}/index.m3u8`);
+    assert.equal(third.status, 503);
+    assert.equal(
+      ((await third.json()) as { code?: string }).code,
+      'server_cpu'
+    );
+    const twoHeavy = capacityGuard.snapshot();
+    assert.equal(twoHeavy.live.playbackSessions, 2);
+    assert.ok(Math.abs(twoHeavy.live.playbackEquivalent - 4.752) < 1e-9);
+    assert.ok(twoHeavy.live.projectedEquivalent < twoHeavy.budget.safeSessions);
+    await closeAllHlsSessions();
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
+
+    // Fast 4K weighs more than Fast 1080p; both are metered by actual quality.
     const fastUhdId = createSession({
       ...balancedSnapshot(fastPreset),
       playbackQualityTier: '2160p',
     });
-    const blocked = await fetch(`${baseUrl}/${fastUhdId}/index.m3u8`);
-    assert.equal(blocked.status, 503);
-    const body = (await blocked.json()) as { code?: string };
-    assert.equal(body.code, 'session_limit');
-    assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
+    assert.equal(
+      (await fetch(`${baseUrl}/${fastUhdId}/index.m3u8`)).status,
+      200
+    );
+    const fastUhd = capacityGuard.snapshot();
+    assert.ok(Math.abs(fastUhd.live.playbackEquivalent - 2.64) < 1e-9);
+    await closeAllHlsSessions();
 
-    const hdId = createSession({
+    const fastHdId = createSession({
       ...balancedSnapshot(fastPreset),
       playbackQualityTier: '1080p',
     });
-    const admitted = await fetch(`${baseUrl}/${hdId}/index.m3u8`);
-    assert.equal(admitted.status, 200);
+    assert.equal(
+      (await fetch(`${baseUrl}/${fastHdId}/index.m3u8`)).status,
+      200
+    );
+    const fastHd = capacityGuard.snapshot();
+    assert.ok(Math.abs(fastHd.live.playbackEquivalent - 1.2) < 1e-9);
+    await closeAllHlsSessions();
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
+  });
+
+  it('honors AIOMUX_GUARD_MAX_PLAYBACKS as an optional hard count cap', async (t: TestContext) => {
+    t.after(restoreEnv);
+    process.env.AIOMUX_GUARD_ENABLED = '1';
+    process.env.AIOMUX_GUARD_MAX_PLAYBACKS = '1';
+    capacityGuard.setNowForTesting(5_000_000);
+    capacityGuard.setProbeForTesting(fakeProbe());
+    const preset = balancedPreset();
+    const snapshot = balancedSnapshot(preset);
+    const firstId = createSession(snapshot);
+    const secondId = createSession(snapshot);
+    assert.equal((await fetch(`${baseUrl}/${firstId}/index.m3u8`)).status, 200);
+    const capped = await fetch(`${baseUrl}/${secondId}/index.m3u8`);
+    assert.equal(capped.status, 503);
+    const body = (await capped.json()) as { code?: string };
+    assert.equal(body.code, 'session_limit');
+    assert.equal(capacityGuard.snapshot().guardMaxPlaybacks, 1);
     assert.equal(capacityGuard.snapshot().live.playbackSessions, 1);
     await closeAllHlsSessions();
     assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
   });
 
-  it('reduces the admission budget after a recent OOM and returns server_memory', async (t: TestContext) => {
+  it('tightens CPU and memory headroom after a recent OOM and returns server_memory', async (t: TestContext) => {
     t.after(restoreEnv);
     process.env.AIOMUX_GUARD_ENABLED = '1';
+    capacityGuard.setNowForTesting(5_000_000);
     capacityGuard.setProbeForTesting(
       fakeProbe({
         ts: 1_000_000,
@@ -415,13 +485,14 @@ describe('AIOMux HLS playback guard', () => {
     if (first.ok) first.lease.release();
   });
 
-  it('keeps legacy playback when AIOMUX_GUARD_ENABLED is off', async (t: TestContext) => {
+  it('keeps legacy playback when AIOMUX_GUARD_ENABLED is off, while still metering active plays', async (t: TestContext) => {
     t.after(restoreEnv);
     delete process.env.AIOMUX_GUARD_ENABLED;
+    capacityGuard.setNowForTesting(5_000_000);
     capacityGuard.setProbeForTesting(
       fakeProbe({
         ffmpegAvailable: false,
-        diskFreeBytes: 1024,
+        diskFreeBytes: 4 * 1024 ** 3,
         memoryAvailableBytes: 1024,
         cpuUsageCores: 2,
       })
@@ -430,6 +501,10 @@ describe('AIOMux HLS playback guard', () => {
     const response = await fetch(`${baseUrl}/${id}/index.m3u8`);
     assert.equal(response.status, 200);
     assert.equal(capacityGuard.enforcementEnabled(), false);
+    const during = capacityGuard.snapshot();
+    assert.equal(during.guardEnabled, false);
+    assert.equal(during.live.playbackSessions, 1);
+    await closeAllHlsSessions();
     assert.equal(capacityGuard.snapshot().live.playbackSessions, 0);
   });
 });

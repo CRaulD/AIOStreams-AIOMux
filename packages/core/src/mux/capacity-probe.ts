@@ -60,6 +60,14 @@ let lastCpuSample: {
   at: number;
 } | null = null;
 
+/**
+ * Short EWMA of CPU usage. A single probe delta can be noisy when requests
+ * arrive close together (or include a burst); smoothing keeps the adaptive
+ * admission decision stable while still reacting within a few samples.
+ */
+const CPU_USAGE_EWMA_ALPHA = 0.4;
+let smoothedCpuUsage: { key: string; value: number } | null = null;
+
 function readText(filePath: string): string | null {
   try {
     return readFileSync(filePath, 'utf8');
@@ -174,15 +182,31 @@ function cpuUsageCores(
 ): number {
   if (usageSeconds === null) {
     lastCpuSample = null;
+    smoothedCpuUsage = null;
     return 0;
   }
   const previous = lastCpuSample;
   lastCpuSample = { key: sampleKey, usageSeconds, at };
-  if (!previous || previous.key !== sampleKey) return 0;
+  if (!previous || previous.key !== sampleKey) {
+    smoothedCpuUsage = null;
+    return 0;
+  }
   const elapsedSeconds = (at - previous.at) / 1000;
   const usedSeconds = usageSeconds - previous.usageSeconds;
-  if (elapsedSeconds <= 0 || usedSeconds < 0) return 0;
-  return Math.min(cores, Math.max(0, usedSeconds / elapsedSeconds));
+  if (elapsedSeconds <= 0 || usedSeconds < 0)
+    return smoothedCpuUsage?.value ?? 0;
+  const raw = Math.min(cores, Math.max(0, usedSeconds / elapsedSeconds));
+  if (!smoothedCpuUsage || smoothedCpuUsage.key !== sampleKey) {
+    smoothedCpuUsage = { key: sampleKey, value: raw };
+  } else {
+    smoothedCpuUsage = {
+      key: sampleKey,
+      value:
+        CPU_USAGE_EWMA_ALPHA * raw +
+        (1 - CPU_USAGE_EWMA_ALPHA) * smoothedCpuUsage.value,
+    };
+  }
+  return smoothedCpuUsage.value;
 }
 
 function cgroupMemory(
@@ -470,6 +494,7 @@ export function isFfmpegAvailableSync(
 /** Reset cached probe state (CPU delta + ffmpeg check). Tests only. */
 export function resetCapacityProbeState(): void {
   lastCpuSample = null;
+  smoothedCpuUsage = null;
   ffmpegCache = null;
 }
 

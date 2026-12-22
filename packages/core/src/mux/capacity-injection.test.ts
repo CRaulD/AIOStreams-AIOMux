@@ -188,15 +188,40 @@ describe('AIOMux capacity diagnostics in preset injection', () => {
     assert.ok(!formatted.description?.includes('Áudio'));
   });
 
-  it('emits session_limit without probing when playback already fills the safe budget', async (t: TestContext) => {
+  it('emits server_cpu without probing when the server is already busy', async (t: TestContext) => {
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      return hlsFile(url);
+    });
+    capacityGuard.setProbeForTesting(fakeProbe({ cpuUsageCores: 1.95 }));
+    const video = makeVideo('https://guard.test/video.mkv');
+    const result = await injectStreamMergePresetStreams(
+      [video],
+      'http://127.0.0.1:9',
+      {
+        presets: [{ preset: preset(), index: 0 }],
+        waitBudgetMs: 200,
+        onlyMerged: true,
+      }
+    );
+    assert.equal(opened.length, 0);
+    assert.equal(result.length, 1);
+    assert.equal(result[0]!.url, undefined);
+    assert.equal(result[0]!.streamMergeOrigin?.diagnostic?.code, 'server_cpu');
+    assert.equal(capacityGuard.snapshot().live.selectionCount, 0);
+  });
+
+  it('emits server_cpu without probing when all selection slots are reserved', async (t: TestContext) => {
     const opened: string[] = [];
     t.mock.method(muxProbe, 'open', async (url: string) => {
       opened.push(url);
       return hlsFile(url);
     });
     capacityGuard.setProbeForTesting(fakeProbe());
-    const leases = [0, 1, 2].map(() =>
-      capacityGuard.acquirePlayback(preset(), { kind: 'session' })
+    // 2 vCPU -> 4 concurrent probing slots; fill them all with other cards.
+    const leases = [0, 1, 2, 3].map(() =>
+      capacityGuard.acquireSelection(preset(), { presetId: 'other' })
     );
     assert.ok(leases.every((entry) => entry.ok));
     const video = makeVideo('https://guard.test/video.mkv');
@@ -212,11 +237,9 @@ describe('AIOMux capacity diagnostics in preset injection', () => {
     assert.equal(opened.length, 0);
     assert.equal(result.length, 1);
     assert.equal(result[0]!.url, undefined);
-    assert.equal(
-      result[0]!.streamMergeOrigin?.diagnostic?.code,
-      'session_limit'
-    );
+    assert.equal(result[0]!.streamMergeOrigin?.diagnostic?.code, 'server_cpu');
     for (const entry of leases) if (entry.ok) entry.lease.release();
+    assert.equal(capacityGuard.snapshot().live.selectionCount, 0);
   });
 
   it('turns an unfinished list wait into selection_timeout while selection keeps its reservation', async (t: TestContext) => {
