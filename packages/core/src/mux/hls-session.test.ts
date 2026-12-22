@@ -1512,7 +1512,7 @@ describe('HLS VOD controller (fase 8B)', () => {
       JSON.stringify([
         [
           'release-key-offset-persist',
-          { offsetSec: 1.25, state: 'ok', syncVersion: 2, updatedAt: Date.now() },
+          { offsetSec: 1.25, state: 'ok', syncVersion: 3, updatedAt: Date.now() },
         ],
       ])
     );
@@ -1547,7 +1547,7 @@ describe('HLS VOD controller (fase 8B)', () => {
     const good = JSON.stringify([
       [
         'release-key-recover',
-        { offsetSec: 1.25, state: 'ok', syncVersion: 2, updatedAt: Date.now() },
+        { offsetSec: 1.25, state: 'ok', syncVersion: 3, updatedAt: Date.now() },
       ],
     ]);
     writeFileSync(primary, '{corrupt', 'utf8');
@@ -1647,7 +1647,7 @@ describe('release sync offset cache', () => {
         JSON.stringify([
           [
             'release-key-1',
-            { offsetSec: 1.75, state: 'ok', syncVersion: 2, updatedAt: Date.now() },
+            { offsetSec: 1.75, state: 'ok', syncVersion: 3, updatedAt: Date.now() },
           ],
         ])
       );

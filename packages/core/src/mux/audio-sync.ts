@@ -14,13 +14,19 @@ const MAX_FREQ_HZ = 3_800;
 const INITIAL_WINDOW_FRACTIONS = [0.18, 0.5, 0.8];
 const EXTRA_WINDOW_FRACTIONS = [0.08, 0.34, 0.66, 0.9];
 /**
- * Both tracks of one window are decoded in one ffmpeg process. Keep one window
- * in flight at a time: video alignment runs beside this and first-open waits
- * have only ~0.5s of headroom on a 2-vCPU box.
+ * Both tracks of one window are decoded in one ffmpeg process (audio only,
+ * negligible CPU); two windows overlap the remote seek latency so real
+ * releases settle inside the initial round's share of the first-open wait.
  */
-const WINDOW_CONCURRENCY = 1;
+const WINDOW_CONCURRENCY = 2;
 const MIN_WINDOW_SCORE = 0.16;
-const MIN_WINDOW_PROMINENCE = 0.03;
+/**
+ * Real dual-audio web releases can have a broad rival peak on top of a re-encoded
+ * M&E bed (Dune 1080p peaked at 0.025 prominence with a 0.29 score while all
+ * three windows agreed within 11ms), so prominence is a noise floor, not a
+ * substitute for cross-window agreement.
+ */
+const MIN_WINDOW_PROMINENCE = 0.02;
 const MIN_AGREEING_WINDOWS = 3;
 const MAX_CLUSTER_SPREAD_SEC = 0.03;
 /** Frames either side of the best lag that do not count as a rival peak. */

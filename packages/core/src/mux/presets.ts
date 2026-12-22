@@ -11,7 +11,7 @@ import { DEFAULT_HLS_CACHE_MAX_BYTES } from './index.js';
 
 const logger = createLogger('mux');
 
-export const STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS = 13_000;
+export const STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS = 14_000;
 export const STREAM_MERGE_HLS_SYNC_WAIT_MAX_MS = 14_000;
 export const STREAM_MERGE_HLS_FOLLOW_WINDOW_SECONDS = 180;
 export const STREAM_MERGE_HLS_IDLE_CLOSE_DEFAULT_MS = 20_000;

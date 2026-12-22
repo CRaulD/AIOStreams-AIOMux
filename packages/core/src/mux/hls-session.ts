@@ -49,7 +49,7 @@ import { detectDubOffsetSec } from './audio-sync.js';
 
 const CACHE_VERSION = 2;
 /** Bumped when a cached sync result must be re-evaluated (dub-track alignment). */
-const SYNC_OFFSET_CACHE_VERSION = 2;
+const SYNC_OFFSET_CACHE_VERSION = 3;
 const DUB_SYNC_TIMEOUT_MS = 8_000;
 /** Error code carried across sanitized errors when a donor cut is unusable. */
 export const MUX_SYNC_INCOMPATIBLE_CODE = 'MUX_SYNC_INCOMPATIBLE';
@@ -82,7 +82,9 @@ const DEFAULT_READ_TIMEOUT_MS = 30_000;
 const DEFAULT_JOB_TIMEOUT_MS = 180_000;
 const FIRST_SEGMENT_TIMEOUT_MS = 25_000;
 // Dexter 4K+1080p matched in 8.0s on a good run and timed out on the next; 8s left no margin.
-const AUTO_SYNC_TIMEOUT_MS = 14_000;
+// Dune REMUX measured 12.4-13.1s; keep a little slack past the 14s first-open wait
+// so a slow run still finishes in the deferred fallback instead of a hard timeout.
+const AUTO_SYNC_TIMEOUT_MS = 16_000;
 /** Playlist open waits at most this long for auto-sync, then plays with the last known offset. */
 const AUTO_SYNC_CRITICAL_WAIT_MS = 2_000;
 const DEFAULT_BACKGROUND_SECONDS = 120;

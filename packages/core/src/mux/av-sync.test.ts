@@ -513,7 +513,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     assert.equal(cached.state, 'incompatible');
     assert.equal(cached.incompatibleCut, true);
     assert.equal(cached.offsetSec, 0);
-    assert.equal(cached.syncVersion, 2);
+    assert.equal(cached.syncVersion, 3);
     const index = JSON.parse(
       readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
     ) as { audioOffsetSec?: number };
@@ -540,7 +540,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
             offsetSec: 0,
             state: 'incompatible',
             incompatibleCut: true,
-            syncVersion: 2,
+            syncVersion: 3,
             updatedAt: Date.now(),
           },
         ],

@@ -597,7 +597,7 @@ function routeEnvPositiveMs(name: string, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-const HLS_SYNC_WAIT_BEST_OF_BOTH_MS = 13_000;
+const HLS_SYNC_WAIT_BEST_OF_BOTH_MS = 14_000;
 const HLS_SYNC_WAIT_MAX_MS = 14_000;
 
 /**

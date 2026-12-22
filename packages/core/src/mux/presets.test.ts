@@ -31,7 +31,7 @@ describe('streamMergeHlsServerDefaults', () => {
     const defaults = streamMergeHlsServerDefaults({
       STREAM_MERGE_BEST_OF_BOTH: '1',
     });
-    assert.equal(defaults.syncWaitMs, 13_000);
+    assert.equal(defaults.syncWaitMs, 14_000);
     assert.equal(defaults.backgroundReadRate, 4);
   });
 
@@ -62,7 +62,7 @@ describe('streamMergeHlsServerDefaults', () => {
         STREAM_MERGE_BEST_OF_BOTH: '1',
         MUX_HLS_SYNC_WAIT_MS: 'soon',
       }).syncWaitMs,
-      13_000
+      14_000
     );
   });
 

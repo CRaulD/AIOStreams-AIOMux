@@ -159,7 +159,7 @@ function seedIncompatibleSyncEntry(
       offsetSec: 0,
       state: 'incompatible',
       incompatibleCut: true,
-      syncVersion: 2,
+      syncVersion: 3,
       updatedAt: Date.now(),
     },
   ]);
@@ -1115,7 +1115,7 @@ it('uses the long first-open sync wait only for best-of-both sessions', () => {
     assert.equal(hlsFirstPlaySyncWaitMs(), undefined);
 
     process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
-    assert.equal(hlsFirstPlaySyncWaitMs(), 13_000);
+    assert.equal(hlsFirstPlaySyncWaitMs(), 14_000);
 
     process.env.MUX_HLS_SYNC_WAIT_MS = '4000';
     assert.equal(hlsFirstPlaySyncWaitMs(), 4_000);
@@ -1127,7 +1127,7 @@ it('uses the long first-open sync wait only for best-of-both sessions', () => {
     assert.equal(hlsFirstPlaySyncWaitMs(), 14_000);
 
     process.env.MUX_HLS_SYNC_WAIT_MS = 'abc';
-    assert.equal(hlsFirstPlaySyncWaitMs(), 13_000);
+    assert.equal(hlsFirstPlaySyncWaitMs(), 14_000);
 
     delete process.env.STREAM_MERGE_BEST_OF_BOTH;
     delete process.env.MUX_HLS_SYNC_WAIT_MS;

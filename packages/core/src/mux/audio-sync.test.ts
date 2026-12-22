@@ -578,7 +578,7 @@ describe('dubbed audio track auto-sync', () => {
       const cached = rows.find(([key]) => key === 'release-dub-integration')?.[1];
       assert.ok(cached, 'expected a persisted release sync entry');
       assert.equal(cached.dubVerified, true);
-      assert.equal(cached.syncVersion, 2);
+      assert.equal(cached.syncVersion, 3);
       assert.ok(
         typeof cached.videoOffsetSec === 'number' &&
           Math.abs(cached.videoOffsetSec + 2.0) <= 0.12,
