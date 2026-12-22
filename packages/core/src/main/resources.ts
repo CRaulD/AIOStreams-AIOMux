@@ -20,7 +20,9 @@ import { resolveServiceWrappedStreams } from './serviceWrapper.js';
 import { resolveRemuxDbMediaInfo } from '../remuxdb/wrap.js';
 import { resolveStoredMediaInfo } from '../media-info/lookup.js';
 import {
+  injectStreamMergePresetStreams,
   injectStreamMergeStreams,
+  orderStreamMergeCards,
   streamMergeListWaitBudgetMs,
 } from '../mux/inject.js';
 import { muxRegistry, streamMergeBestOfBothEnabled } from '../mux/index.js';
@@ -351,6 +353,7 @@ export async function processStreams(
   let processedStreams = streams;
   let hiddenDonors: ParsedStream[] = [];
   let errors: AIOStreamsError[] = [];
+  let presetCardOrder: { pinToTop: boolean; onlyMerged: boolean } | undefined;
 
   let metaFilterMs = 0;
   let serviceWrapMs = 0;
@@ -474,33 +477,63 @@ export async function processStreams(
       }
     }
     const preferredLanguages = ctx.userData.preferredLanguages ?? [];
+    const useMultiPreset =
+      bestOfBoth &&
+      Array.isArray(streamMerge.presets) &&
+      streamMerge.presets.length > 0;
     try {
       // The Sorter decides the donor order; selection must not re-score it.
       const preSorted = await ctx.sorter.sort(processedStreams, context);
-      processedStreams = await injectStreamMergeStreams(
-        preSorted,
-        appConfig.bootstrap.baseUrl,
-        streamMerge.language,
-        streamMerge.language !== undefined
-          ? undefined
-          : [...new Set([...preferredLanguages, 'Portuguese' as const])],
-        streamMerge.pinToTop === true,
-        streamMerge.trustedAudioAddons,
-        refreshStreams,
-        streamMerge.mode === 'client' ? 'client' : 'hls',
-        {
+      if (useMultiPreset) {
+        processedStreams = await injectStreamMergePresetStreams(
+          preSorted,
+          appConfig.bootstrap.baseUrl,
+          {
+            presets: streamMerge.presets.map((preset, index) => ({
+              preset,
+              index,
+            })),
+            onlyMerged: streamMerge.onlyMerged === true,
+            pinToTop: streamMerge.pinToTop === true,
+            waitBudgetMs: streamMergeWaitBudgetMs,
+            preserveVideoOrder: true,
+            hiddenDonors,
+            preferredLanguages: [
+              ...new Set([...preferredLanguages, 'Portuguese' as const]),
+            ],
+            refreshStreams,
+          }
+        );
+        presetCardOrder = {
+          pinToTop: streamMerge.pinToTop === true,
           onlyMerged: streamMerge.onlyMerged === true,
-          waitBudgetMs: streamMergeWaitBudgetMs,
-          preserveVideoOrder: true,
-          minResolution: streamMerge.minResolution,
-          maxResolution: streamMerge.maxResolution,
-          videoAddons: streamMerge.videoAddons,
-          audioAddons: streamMerge.audioAddons,
-          streamTypes: streamMerge.streamTypes,
-          filters: streamMerge.filters,
-          hiddenDonors: bestOfBoth ? hiddenDonors : undefined,
-        }
-      );
+        };
+      } else {
+        processedStreams = await injectStreamMergeStreams(
+          preSorted,
+          appConfig.bootstrap.baseUrl,
+          streamMerge.language,
+          streamMerge.language !== undefined
+            ? undefined
+            : [...new Set([...preferredLanguages, 'Portuguese' as const])],
+          streamMerge.pinToTop === true,
+          streamMerge.trustedAudioAddons,
+          refreshStreams,
+          streamMerge.mode === 'client' ? 'client' : 'hls',
+          {
+            onlyMerged: streamMerge.onlyMerged === true,
+            waitBudgetMs: streamMergeWaitBudgetMs,
+            preserveVideoOrder: true,
+            minResolution: streamMerge.minResolution,
+            maxResolution: streamMerge.maxResolution,
+            videoAddons: streamMerge.videoAddons,
+            audioAddons: streamMerge.audioAddons,
+            streamTypes: streamMerge.streamTypes,
+            filters: streamMerge.filters,
+            hiddenDonors: bestOfBoth ? hiddenDonors : undefined,
+          }
+        );
+      }
     } catch (error) {
       logger.error(
         { err: error instanceof Error ? error.message : String(error) },
@@ -511,6 +544,9 @@ export async function processStreams(
 
   const sortStart = Date.now();
   let finalStreams = await ctx.sorter.sort(processedStreams, context);
+  if (presetCardOrder) {
+    finalStreams = orderStreamMergeCards(finalStreams, presetCardOrder);
+  }
   sortMs = Date.now() - sortStart;
 
   if (failoverOpts?.position === 'beforeSEL') {
@@ -1134,7 +1170,14 @@ export async function getStreams(
         });
       }
 
-      if (ctx.userData.streamMerge?.mode === 'hls') {
+      const streamMergeConfig = ctx.userData.streamMerge;
+      const preloadStreamMergeHls =
+        streamMergeConfig?.mode === 'hls' ||
+        (streamMergeBestOfBothEnabled() &&
+          streamMergeConfig?.presets?.some(
+            (preset) => preset.enabled !== false && preset.mode !== 'client'
+          ) === true);
+      if (preloadStreamMergeHls) {
         // Fire-and-forget: warm the keyframe index only, never block the list.
         setImmediate(() => {
           preloadMuxResolutions(finalStreams).catch((error) => {

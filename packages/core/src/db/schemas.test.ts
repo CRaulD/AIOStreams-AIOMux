@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import '../index.js';
 import { UserDataSchema, type StatusResponse } from './schemas.js';
 import { FORMATTERS } from '../utils/constants.js';
+import { STREAM_MERGE_HLS_CUSTOM_DEFAULTS } from '../utils/stream-merge-hls.js';
 
 const BASE = {
   sortCriteria: { global: [] },
@@ -151,7 +152,206 @@ describe('UserDataSchema streamMerge', () => {
       },
     };
     const parsed = UserDataSchema.parse({ ...BASE, streamMerge });
-    assert.deepEqual(parsed.streamMerge, streamMerge);
+    assert.deepEqual(parsed.streamMerge, {
+      ...streamMerge,
+      presets: [
+        {
+          id: 'default',
+          name: 'Default',
+          enabled: true,
+          mode: 'hls',
+          language: 'Portuguese',
+          trustedAudioAddons: ['trusted-addon'],
+          minResolution: '1080p',
+          maxResolution: '2160p',
+          videoAddons: ['video-addon'],
+          audioAddons: ['audio-addon'],
+          streamTypes: ['http', 'debrid'],
+          filters: streamMerge.filters,
+          hls: {
+            profile: 'default',
+            custom: { ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
+          },
+        },
+      ],
+    });
+  });
+
+  it('keeps every legacy field inside the migrated default preset', () => {
+    const parsed = UserDataSchema.parse({
+      ...BASE,
+      streamMerge: {
+        enabled: true,
+        mode: 'hls',
+        language: 'Portuguese (Brazil)',
+        pinToTop: true,
+        minResolution: '1080p',
+        maxResolution: '2160p',
+        videoAddons: ['video-a'],
+        audioAddons: ['audio-a'],
+        streamTypes: ['debrid', 'http'],
+      },
+    });
+    assert.equal(parsed.streamMerge?.presets.length, 1);
+    const preset = parsed.streamMerge?.presets[0];
+    assert.equal(preset?.id, 'default');
+    assert.equal(preset?.enabled, true);
+    assert.equal(preset?.mode, 'hls');
+    assert.equal(preset?.language, 'Portuguese (Brazil)');
+    assert.deepEqual(preset?.videoAddons, ['video-a']);
+    assert.deepEqual(preset?.audioAddons, ['audio-a']);
+    assert.deepEqual(preset?.streamTypes, ['debrid', 'http']);
+    assert.equal(preset?.minResolution, '1080p');
+    assert.equal(preset?.maxResolution, '2160p');
+    assert.equal(preset?.hls.profile, 'default');
+    assert.equal(parsed.streamMerge?.pinToTop, true);
+  });
+
+  it('accepts multiple presets and mirrors the first enabled one', () => {
+    const parsed = UserDataSchema.parse({
+      ...BASE,
+      streamMerge: {
+        enabled: true,
+        pinToTop: true,
+        onlyMerged: false,
+        // Stale legacy mirror values must be replaced by the first enabled preset.
+        mode: 'client',
+        language: 'English',
+        minResolution: '720p',
+        presets: [
+          {
+            id: 'hidden-first',
+            name: 'Hidden',
+            enabled: false,
+            mode: 'hls',
+            language: 'English',
+            minResolution: '720p',
+            filters: {},
+            hls: { profile: 'eco' },
+          },
+          {
+            id: 'full-hd',
+            name: 'Full HD',
+            enabled: true,
+            mode: 'server',
+            language: 'Portuguese (Brazil)',
+            minResolution: '1080p',
+            maxResolution: '2160p',
+            videoAddons: ['v1'],
+            filters: { qualities: { required: ['BluRay REMUX'] } },
+            hls: { profile: 'balanced' },
+          },
+          {
+            id: 'four-k',
+            name: '4K',
+            enabled: true,
+            mode: 'hls',
+            language: 'Portuguese',
+            minResolution: '2160p',
+            filters: {},
+            hls: {
+              profile: 'custom',
+              custom: { syncWaitSec: 9, cacheMb: 512, prefetch: false },
+            },
+          },
+        ],
+      },
+    });
+    const merge = parsed.streamMerge;
+    assert.equal(merge?.presets.length, 3);
+    assert.equal(merge?.mode, 'server');
+    assert.equal(merge?.language, 'Portuguese (Brazil)');
+    assert.equal(merge?.minResolution, '1080p');
+    assert.equal(merge?.maxResolution, '2160p');
+    assert.deepEqual(merge?.videoAddons, ['v1']);
+    assert.deepEqual(merge?.filters.qualities?.required, ['BluRay REMUX']);
+    const custom = merge?.presets[2]?.hls.custom;
+    assert.equal(custom?.syncWaitSec, 9);
+    assert.equal(custom?.cacheMb, 512);
+    assert.equal(custom?.prefetch, false);
+    // Unspecified custom values keep their defaults.
+    assert.equal(custom?.prefetchAhead, 2);
+    assert.equal(custom?.backgroundSeconds, 180);
+    assert.equal(merge?.presets[0]?.hls.custom.syncWaitSec, 12);
+  });
+
+  it('rejects invalid preset collections and HLS custom values', () => {
+    const preset = (id: string, enabled = true) => ({
+      id,
+      name: id,
+      enabled,
+      mode: 'server',
+      filters: {},
+      hls: { profile: 'default' },
+    });
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: { presets: [] },
+      })
+    );
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: {
+          presets: ['1', '2', '3', '4', '5', '6'].map((id) => preset(id)),
+        },
+      })
+    );
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: { presets: [preset('same'), preset('same')] },
+      })
+    );
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: {
+          presets: [preset('a'), preset('b'), preset('c'), preset('d')],
+        },
+      })
+    );
+    // Five saved presets are accepted as long as at most three are shown.
+    const saved = UserDataSchema.parse({
+      ...BASE,
+      streamMerge: {
+        presets: [
+          preset('a'),
+          preset('b'),
+          preset('c'),
+          preset('d', false),
+          preset('e', false),
+        ],
+      },
+    });
+    assert.equal(saved.streamMerge?.presets.length, 5);
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: {
+          presets: [
+            {
+              ...preset('a'),
+              hls: { profile: 'custom', custom: { syncWaitSec: 15 } },
+            },
+          ],
+        },
+      })
+    );
+    assert.throws(() =>
+      UserDataSchema.parse({
+        ...BASE,
+        streamMerge: {
+          presets: [
+            {
+              ...preset('a'),
+              hls: { profile: 'custom', custom: { cacheMb: 128 } },
+            },
+          ],
+        },
+      })
+    );
   });
 
   it('defaults missing filter buckets to empty lists', () => {

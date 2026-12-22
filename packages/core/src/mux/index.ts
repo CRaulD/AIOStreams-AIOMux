@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { ParsedStream } from '../db/schemas.js';
+import type { StreamMergeSessionSnapshot } from './presets.js';
 import {
   pairingConflictReason,
   pendingDownloadReason,
@@ -4370,6 +4371,8 @@ interface MuxSession {
   pending?: Promise<PendingMuxSelection>;
   factory?: () => Promise<MuxPair | null>;
   hls?: boolean;
+  /** Preset + resolved HLS config captured when this session was created. */
+  streamMerge?: StreamMergeSessionSnapshot;
   expiry?: NodeJS.Timeout;
 }
 
@@ -4397,7 +4400,8 @@ export class MuxRegistry {
 
   createPending(
     selection: Promise<MuxPair | null> | (() => Promise<MuxPair | null>),
-    hls = false
+    hls = false,
+    streamMerge?: StreamMergeSessionSnapshot
   ): string {
     const sessionId = randomUUID();
     const session: MuxSession = {
@@ -4406,6 +4410,7 @@ export class MuxRegistry {
       audioTrackIndex: null,
       createdAt: Date.now(),
       hls,
+      ...(streamMerge ? { streamMerge } : {}),
     };
     if (typeof selection === 'function') {
       session.factory = selection;

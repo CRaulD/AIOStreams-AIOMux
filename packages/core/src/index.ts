@@ -36,9 +36,15 @@ export {
 } from './mux/hls-session.js';
 export {
   injectMuxStreams,
+  injectStreamMergePresetStreams,
+  orderStreamMergeCards,
   shouldInjectLegacyMux,
   streamMergeSelectionTimeoutMs,
+  type StreamMergePresetInjection,
+  type StreamMergePresetInjectionOptions,
 } from './mux/inject.js';
+export * from './mux/presets.js';
+export * from './utils/stream-merge-hls.js';
 export { requestTitleMetadata } from './media-info/lookup.js';
 export {
   httpReader,

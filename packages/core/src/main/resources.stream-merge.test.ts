@@ -10,7 +10,11 @@ import { join } from 'node:path';
 import '../index.js';
 import { processStreams } from './resources.js';
 import type { AIOStreamsContext } from './types.js';
-import type { ParsedStream, UserData } from '../db/schemas.js';
+import {
+  StreamMergeSchema,
+  type ParsedStream,
+  type UserData,
+} from '../db/schemas.js';
 import type { StreamContext } from '../streams/index.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
@@ -2101,6 +2105,107 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     assert.equal(ready.audioUrl, freshHiddenAudio.url);
     assert.ok(opened.includes(freshHiddenVideo.url!));
     assert.ok(opened.includes(freshHiddenAudio.url!));
+  });
+});
+
+describe('AIOMux presets pipeline', () => {
+  function hlsFile(url: string) {
+    return {
+      file: {
+        size: 1_048_576,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    };
+  }
+
+  it('injects every visible preset and pins the cards in preset order', async (t) => {
+    setServerGate(t, true);
+    setBestOfBothGate(t, true);
+    const base = 'https://preset-pipeline.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const ptAudio = port1Audio('Portuguese', 'por');
+    ptAudio.url = `${base}/audio-pt.mkv`;
+    const enAudio = port1Audio('English', 'eng');
+    enAudio.url = `${base}/audio-en.mkv`;
+    t.mock.method(muxProbe, 'open', async (url: string) => hlsFile(url));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+      if (url.endsWith('/video.mkv')) {
+        return {
+          chapters: false,
+          tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+        };
+      }
+      return {
+        chapters: false,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: url.endsWith('/audio-pt.mkv') ? 'por' : 'eng',
+            codec: 'aac',
+            channels: 2,
+          },
+        ],
+      };
+    });
+    const streamMerge = StreamMergeSchema.parse({
+      enabled: true,
+      pinToTop: true,
+      mode: 'hls',
+      presets: [
+        {
+          id: 'pt',
+          name: 'Full HD',
+          enabled: true,
+          mode: 'hls',
+          language: 'Portuguese',
+          filters: {},
+          hls: { profile: 'balanced' },
+        },
+        {
+          id: 'en',
+          name: 'English',
+          enabled: true,
+          mode: 'hls',
+          language: 'English',
+          filters: {},
+          hls: { profile: 'eco' },
+        },
+      ],
+    });
+    assert.ok(streamMerge);
+    const { result } = await runPipeline(
+      [video, ptAudio, enAudio],
+      streamMerge
+    );
+    const cards = result.streams.filter(
+      (stream) => stream.indexer === 'streammerge'
+    );
+    assert.equal(cards.length, 2);
+    assert.deepEqual(
+      cards.map((card) => card.streamMergeOrigin?.presetId),
+      ['pt', 'en']
+    );
+    assert.deepEqual(
+      cards.map((card) => card.originalName),
+      ['AIOMux · Full HD', 'AIOMux · English']
+    );
+    assert.deepEqual(
+      result.streams.slice(0, 2),
+      cards,
+      'pinToTop puts the cards above every original stream'
+    );
+    assert.equal(result.streams.length, 5);
+
+    const sessions = cards.map((card) =>
+      muxRegistry.peek(card.id.slice('stream-merge-'.length))
+    );
+    assert.equal(sessions[0]?.streamMerge?.hls.profile, 'balanced');
+    assert.equal(sessions[0]?.streamMerge?.hls.syncWaitMs, 12_000);
+    assert.equal(sessions[1]?.streamMerge?.hls.profile, 'eco');
+    assert.equal(sessions[1]?.streamMerge?.hls.syncWaitMs, 6_000);
   });
 });
 

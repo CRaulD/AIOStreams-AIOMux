@@ -1,0 +1,704 @@
+import { beforeEach, describe, it, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import '../index.js';
+import {
+  clearStreamMergeSelectionCache,
+  injectStreamMergePresetStreams,
+  orderStreamMergeCards,
+} from './inject.js';
+import { muxProbe, muxRegistry } from './index.js';
+import {
+  StreamMergeSchema,
+  type ParsedStream,
+  type StreamMergePreset,
+} from '../db/schemas.js';
+
+function makeStream(overrides: Partial<ParsedStream> = {}): ParsedStream {
+  return {
+    id: Math.random().toString(),
+    type: 'http',
+    url: 'http://127.0.0.1:1/video.mkv',
+    filename: 'Movie.1080p.WEB-DL.mkv',
+    size: 1_000,
+    addon: {
+      instanceId: 'video',
+      preset: { id: 'video', type: 'test', options: {} },
+      manifestUrl: 'https://example.com/video/manifest.json',
+      enabled: true,
+      name: 'Video Addon',
+      timeout: 60,
+      formatPassthrough: true,
+    },
+    parsedFile: {
+      resolution: '1080p',
+      quality: 'WEB-DL',
+      audioChannels: [],
+      visualTags: [],
+      audioTags: [],
+      languages: ['English'],
+    },
+    ...overrides,
+  };
+}
+
+function parsedFile(
+  overrides: Partial<NonNullable<ParsedStream['parsedFile']>> = {}
+): NonNullable<ParsedStream['parsedFile']> {
+  return {
+    audioChannels: [],
+    visualTags: [],
+    audioTags: [],
+    languages: ['English'],
+    ...overrides,
+  };
+}
+
+function audioStream(
+  url: string,
+  language: string,
+  code: string
+): ParsedStream {
+  return makeStream({
+    url,
+    filename: `Movie.${code}.mkv`,
+    addon: {
+      instanceId: 'audio',
+      preset: { id: 'audio', type: 'test', options: {} },
+      manifestUrl: 'https://example.com/audio/manifest.json',
+      enabled: true,
+      name: 'Audio Addon',
+      timeout: 60,
+      formatPassthrough: true,
+    },
+    parsedFile: {
+      audioChannels: [],
+      visualTags: [],
+      audioTags: [],
+      languages: [language],
+      audioTracks: [{ lang: code, channels: '2.0' }],
+    },
+  });
+}
+
+function hlsFile(url: string) {
+  return {
+    file: {
+      size: 1_048_576,
+      hlsUrl: url,
+      open: async () => Readable.from([]),
+    },
+    sequential: false,
+  };
+}
+
+const AUDIO_LANGUAGES: Record<string, string> = {
+  'audio-pt.mkv': 'por',
+  'audio-en.mkv': 'eng',
+  'audio-es.mkv': 'spa',
+};
+
+function mockProbe(t: TestContext) {
+  const opened: string[] = [];
+  t.mock.method(muxProbe, 'open', async (url: string) => {
+    opened.push(url);
+    return hlsFile(url);
+  });
+  t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+    const file = new URL(url).pathname.split('/').pop() ?? '';
+    if (file === 'audio.mkv') {
+      return {
+        chapters: false,
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'aac',
+            channels: 2,
+          },
+        ],
+      };
+    }
+    const lang = AUDIO_LANGUAGES[file];
+    if (lang) {
+      return {
+        chapters: false,
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: lang,
+            codec: 'aac',
+            channels: 2,
+          },
+        ],
+      };
+    }
+    return {
+      chapters: false,
+      duration: 100,
+      tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+    };
+  });
+  return opened;
+}
+
+function preset(raw: Record<string, unknown>): StreamMergePreset {
+  const config = StreamMergeSchema.parse({
+    presets: [
+      {
+        id: 'p',
+        name: 'P',
+        enabled: true,
+        mode: 'hls',
+        filters: {},
+        hls: { profile: 'default' },
+        ...raw,
+      },
+    ],
+  });
+  assert.ok(config);
+  return config.presets[0]!;
+}
+
+function sessionIds(): string[] {
+  return [
+    ...(
+      muxRegistry as unknown as { sessions: Map<string, unknown> }
+    ).sessions.keys(),
+  ];
+}
+
+function sessionIdOf(card: ParsedStream): string {
+  assert.ok(card.id.startsWith('stream-merge-'));
+  return card.id.slice('stream-merge-'.length);
+}
+
+function cardsOf(streams: ParsedStream[]): ParsedStream[] {
+  return streams.filter((stream) => stream.indexer === 'streammerge');
+}
+
+beforeEach(() => {
+  clearStreamMergeSelectionCache();
+});
+
+describe('injectStreamMergePresetStreams', () => {
+  it('leaves the stream list untouched when no preset is visible', async (t) => {
+    const opened = mockProbe(t);
+    const video = makeStream({ url: 'https://none.test/video.mkv' });
+    const streams = [video];
+    const result = await injectStreamMergePresetStreams(
+      streams,
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'hidden',
+              name: 'Hidden',
+              enabled: false,
+              language: 'Portuguese',
+            }),
+            index: 0,
+          },
+        ],
+        waitBudgetMs: 500,
+        pinToTop: true,
+        onlyMerged: true,
+      }
+    );
+    assert.equal(result, streams, 'returns the very same list');
+    assert.deepEqual(opened, []);
+  });
+
+  it('creates one card per visible preset with its own language, snapshot and HLS profile', async (t) => {
+    mockProbe(t);
+    const base = 'https://preset-card.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const ptAudio = audioStream(`${base}/audio-pt.mkv`, 'Portuguese', 'por');
+    const enAudio = audioStream(`${base}/audio-en.mkv`, 'English', 'eng');
+    const presets = [
+      {
+        preset: preset({
+          id: 'hidden',
+          name: 'Hidden',
+          enabled: false,
+          language: 'Portuguese',
+        }),
+        index: 0,
+      },
+      {
+        preset: preset({
+          id: 'pt',
+          name: 'Full HD',
+          language: 'Portuguese',
+          hls: { profile: 'balanced' },
+        }),
+        index: 1,
+      },
+      {
+        preset: preset({
+          id: 'en',
+          name: 'English',
+          language: 'English',
+          hls: { profile: 'eco' },
+        }),
+        index: 2,
+      },
+    ];
+    const result = await injectStreamMergePresetStreams(
+      [video, ptAudio, enAudio],
+      'http://127.0.0.1:9',
+      {
+        presets,
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+
+    const cards = cardsOf(result);
+    assert.equal(cards.length, 2);
+    assert.equal(result.length, 5, 'three originals plus two cards');
+    assert.deepEqual(
+      cards.map((card) => card.streamMergeOrigin?.presetId),
+      ['pt', 'en'],
+      'cards follow preset order'
+    );
+    assert.deepEqual(
+      cards.map((card) => card.streamMergeOrigin?.presetIndex),
+      [1, 2],
+      'hidden presets keep their slot in the preset order'
+    );
+    assert.deepEqual(
+      cards.map((card) => card.originalName),
+      ['AIOMux · Full HD', 'AIOMux · English']
+    );
+    assert.equal(cards[0]!.addon.name, 'AIOMux · Full HD');
+    assert.equal(cards[1]!.addon.name, 'AIOMux · English');
+
+    const ptId = sessionIdOf(cards[0]!);
+    const enId = sessionIdOf(cards[1]!);
+    assert.notEqual(ptId, enId);
+    const ptSession = muxRegistry.peek(ptId);
+    const enSession = muxRegistry.peek(enId);
+    assert.ok(ptSession?.streamMerge);
+    assert.ok(enSession?.streamMerge);
+    assert.equal(ptSession.streamMerge.presetId, 'pt');
+    assert.equal(ptSession.streamMerge.presetName, 'Full HD');
+    assert.equal(ptSession.streamMerge.presetIndex, 1);
+    assert.equal(ptSession.streamMerge.addonName, 'AIOMux · Full HD');
+    assert.equal(ptSession.streamMerge.preset.language, 'Portuguese');
+    assert.equal(ptSession.streamMerge.hls.profile, 'balanced');
+    assert.equal(ptSession.streamMerge.hls.syncWaitMs, 12_000);
+    assert.equal(ptSession.streamMerge.hls.prefetchAhead, 2);
+    assert.equal(enSession.streamMerge.presetId, 'en');
+    assert.equal(enSession.streamMerge.preset.language, 'English');
+    assert.equal(enSession.streamMerge.hls.profile, 'eco');
+    assert.equal(enSession.streamMerge.hls.syncWaitMs, 6_000);
+    assert.equal(enSession.streamMerge.hls.prefetch, false);
+
+    const ptReady = await muxRegistry.resolve(ptId);
+    const enReady = await muxRegistry.resolve(enId);
+    assert.equal(ptReady?.audioUrl, ptAudio.url);
+    assert.equal(enReady?.audioUrl, enAudio.url);
+  });
+
+  it('reuses nothing across presets with the same selectors but different HLS profiles', async (t) => {
+    mockProbe(t);
+    const base = 'https://preset-hls-key.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const audio = audioStream(`${base}/audio.mkv`, 'Portuguese', 'por');
+    const result = await injectStreamMergePresetStreams(
+      [video, audio],
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'balanced',
+              name: 'Balanced',
+              language: 'Portuguese',
+              hls: { profile: 'balanced' },
+            }),
+            index: 0,
+          },
+          {
+            preset: preset({
+              id: 'fast',
+              name: 'Fast',
+              language: 'Portuguese',
+              hls: { profile: 'fast' },
+            }),
+            index: 1,
+          },
+        ],
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+    const cards = cardsOf(result);
+    assert.equal(cards.length, 2);
+    const ids = cards.map(sessionIdOf);
+    assert.equal(new Set(ids).size, 2, 'each preset gets its own session');
+    assert.equal(
+      muxRegistry.peek(ids[0]!)?.streamMerge?.hls.profile,
+      'balanced'
+    );
+    assert.equal(muxRegistry.peek(ids[1]!)?.streamMerge?.hls.profile, 'fast');
+    assert.equal(
+      muxRegistry.peek(ids[1]!)?.streamMerge?.hls.syncWaitMs,
+      14_000
+    );
+  });
+
+  it('shares one list wait deadline across all presets and keeps selections running', async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockProbe(t);
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      await gate;
+      return hlsFile(url);
+    });
+    const base = 'https://preset-budget.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const ptAudio = audioStream(`${base}/audio-pt.mkv`, 'Portuguese', 'por');
+    const enAudio = audioStream(`${base}/audio-en.mkv`, 'English', 'eng');
+    const before = new Set(sessionIds());
+    const started = Date.now();
+    let result: ParsedStream[] = [];
+    try {
+      result = await injectStreamMergePresetStreams(
+        [video, ptAudio, enAudio],
+        'http://127.0.0.1:9',
+        {
+          presets: [
+            {
+              preset: preset({
+                id: 'pt',
+                name: 'PT',
+                language: 'Portuguese',
+              }),
+              index: 0,
+            },
+            {
+              preset: preset({
+                id: 'en',
+                name: 'EN',
+                language: 'English',
+              }),
+              index: 1,
+            },
+          ],
+          waitBudgetMs: 100,
+          preserveVideoOrder: true,
+          selectionTimeoutMs: 5_000,
+        }
+      );
+    } finally {
+      release();
+    }
+    const elapsed = Date.now() - started;
+    assert.ok(
+      elapsed < 1_500,
+      `two presets share one 100ms budget (${elapsed}ms)`
+    );
+    assert.deepEqual(cardsOf(result), []);
+    assert.equal(
+      result.length,
+      3,
+      'originals are returned without unconfirmed cards'
+    );
+    const created = sessionIds().filter((id) => !before.has(id));
+    assert.equal(created.length, 2);
+    const resolved = await Promise.all(
+      created.map((id) => muxRegistry.resolve(id))
+    );
+    assert.ok(resolved.every((session) => session !== null));
+    const audioUrls = resolved.map((session) => session?.audioUrl).sort();
+    assert.deepEqual(audioUrls, [ptAudio.url, enAudio.url].sort());
+  });
+
+  it('skips presets with no eligible audio while keeping the other cards', async (t) => {
+    mockProbe(t);
+    const base = 'https://preset-missing.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const ptAudio = audioStream(`${base}/audio-pt.mkv`, 'Portuguese', 'por');
+    const result = await injectStreamMergePresetStreams(
+      [video, ptAudio],
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'es',
+              name: 'Spanish',
+              language: 'Spanish',
+            }),
+            index: 0,
+          },
+          {
+            preset: preset({
+              id: 'pt',
+              name: 'Portuguese',
+              language: 'Portuguese',
+            }),
+            index: 1,
+          },
+        ],
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+    const cards = cardsOf(result);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0]!.streamMergeOrigin?.presetId, 'pt');
+    assert.equal(cards[0]!.streamMergeOrigin?.presetIndex, 1);
+    assert.equal(result.length, 3);
+  });
+
+  it('returns only the confirmed cards in preset order when onlyMerged is on', async (t) => {
+    mockProbe(t);
+    const base = 'https://preset-only-merged.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const ptAudio = audioStream(`${base}/audio-pt.mkv`, 'Portuguese', 'por');
+    const enAudio = audioStream(`${base}/audio-en.mkv`, 'English', 'eng');
+    const result = await injectStreamMergePresetStreams(
+      [video, ptAudio, enAudio],
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'pt',
+              name: 'Portuguese',
+              language: 'Portuguese',
+            }),
+            index: 0,
+          },
+          {
+            preset: preset({
+              id: 'es',
+              name: 'Spanish',
+              language: 'Spanish',
+            }),
+            index: 1,
+          },
+          {
+            preset: preset({
+              id: 'en',
+              name: 'English',
+              language: 'English',
+            }),
+            index: 2,
+          },
+        ],
+        onlyMerged: true,
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+    assert.equal(result.length, 2);
+    assert.ok(result.every((stream) => stream.indexer === 'streammerge'));
+    assert.deepEqual(
+      result.map((card) => card.streamMergeOrigin?.presetId),
+      ['pt', 'en']
+    );
+  });
+
+  it('skips a native matching video without a card and pins it only when pinToTop is on', async (t) => {
+    t.mock.method(muxProbe, 'open', async (url: string) => hlsFile(url));
+    const base = 'https://preset-native.test';
+    const native = makeStream({
+      url: `${base}/video.mkv`,
+      filename: 'Movie.2160p.PT.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        languages: ['Portuguese'],
+        audioTracks: [{ lang: 'por', channels: '2.0' }],
+      }),
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+      if (url.endsWith('/video.mkv')) {
+        return {
+          chapters: false,
+          duration: 100,
+          tracks: [
+            { type: 'video', index: 0, width: 3840, height: 2160 },
+            {
+              type: 'audio',
+              index: 1,
+              language: 'por',
+              codec: 'aac',
+              channels: 2,
+              channelLayout: 'stereo',
+              bitrate: 192000,
+            },
+          ],
+        };
+      }
+      return { chapters: false, duration: 100, tracks: [] };
+    });
+    const presets = [
+      {
+        preset: preset({
+          id: 'pt',
+          name: 'Portuguese',
+          language: 'Portuguese',
+        }),
+        index: 0,
+      },
+    ];
+    const pinned = await injectStreamMergePresetStreams(
+      [native],
+      'http://127.0.0.1:9',
+      {
+        presets,
+        pinToTop: true,
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+    assert.deepEqual(cardsOf(pinned), []);
+    assert.equal(pinned.length, 1);
+    assert.equal(pinned[0]!.addon.pinPosition, 'top');
+    assert.equal(
+      native.addon.pinPosition,
+      undefined,
+      'shared addon is untouched'
+    );
+
+    const unpinned = await injectStreamMergePresetStreams(
+      [native],
+      'http://127.0.0.1:9',
+      {
+        presets,
+        pinToTop: false,
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+    assert.deepEqual(cardsOf(unpinned), []);
+    assert.equal(unpinned[0]!.addon.pinPosition, undefined);
+  });
+
+  it('runs one shared refresh per list request for every preset', async (t) => {
+    mockProbe(t);
+    const base = 'https://preset-refresh.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const ptAudio = audioStream(`${base}/audio-pt.mkv`, 'Portuguese', 'por');
+    const enAudio = audioStream(`${base}/audio-en.mkv`, 'English', 'eng');
+    let refreshes = 0;
+    const before = new Set(sessionIds());
+    await injectStreamMergePresetStreams(
+      [video, ptAudio, enAudio],
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'pt',
+              name: 'Portuguese',
+              language: 'Portuguese',
+            }),
+            index: 0,
+          },
+          {
+            preset: preset({
+              id: 'en',
+              name: 'English',
+              language: 'English',
+            }),
+            index: 1,
+          },
+        ],
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+        refreshStreams: async () => {
+          refreshes += 1;
+          return [video, ptAudio, enAudio];
+        },
+      }
+    );
+    const created = sessionIds().filter((id) => !before.has(id));
+    assert.equal(created.length, 2);
+    const resolved = await Promise.all(
+      created.map((id) => muxRegistry.resolve(id))
+    );
+    assert.ok(resolved.every((session) => session !== null));
+    assert.equal(refreshes, 1, 'refresh is shared across visible presets');
+  });
+});
+
+describe('orderStreamMergeCards', () => {
+  function card(index: number, name: string): ParsedStream {
+    return makeStream({
+      id: `card-${index}`,
+      indexer: 'streammerge',
+      streamMergeOrigin: {
+        presetId: name,
+        presetName: name,
+        presetIndex: index,
+      },
+    });
+  }
+  function plain(id: string): ParsedStream {
+    return makeStream({ id });
+  }
+
+  it('returns only cards in preset order when onlyMerged is on', () => {
+    const b = card(2, 'B');
+    const a = card(0, 'A');
+    const c = card(1, 'C');
+    const result = orderStreamMergeCards([plain('x'), b, plain('y'), a, c], {
+      onlyMerged: true,
+    });
+    assert.deepEqual(
+      result.map((stream) => stream.id),
+      [a.id, c.id, b.id]
+    );
+  });
+
+  it('moves cards to the top in preset order when pinToTop is on', () => {
+    const b = card(2, 'B');
+    const a = card(0, 'A');
+    const c = card(1, 'C');
+    const result = orderStreamMergeCards([plain('x'), b, plain('y'), a, c], {
+      pinToTop: true,
+    });
+    assert.deepEqual(
+      result.map((stream) => stream.id),
+      [a.id, c.id, b.id, 'x', 'y']
+    );
+  });
+
+  it('refills the sorter card positions in preset order when pinToTop is off', () => {
+    const a = card(0, 'A');
+    const c = card(2, 'C');
+    const result = orderStreamMergeCards([plain('x'), c, plain('y'), a], {
+      pinToTop: false,
+    });
+    assert.deepEqual(
+      result.map((stream) => stream.id),
+      ['x', a.id, 'y', c.id]
+    );
+  });
+
+  it('leaves lists without preset cards untouched', () => {
+    const streams = [
+      makeStream({ id: 'legacy-card', indexer: 'streammerge' }),
+      plain('x'),
+    ];
+    assert.equal(orderStreamMergeCards(streams, { onlyMerged: true }), streams);
+  });
+});

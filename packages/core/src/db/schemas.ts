@@ -1,5 +1,11 @@
 import { z } from 'zod';
 import * as constants from '../utils/constants.js';
+import {
+  STREAM_MERGE_HLS_CUSTOM_DEFAULTS,
+  STREAM_MERGE_HLS_CUSTOM_LIMITS,
+  STREAM_MERGE_MAX_PRESETS,
+  STREAM_MERGE_MAX_VISIBLE_PRESETS,
+} from '../utils/stream-merge-hls.js';
 import { config } from '../config/index.js';
 import { MEDIA_INFO_BACKFILL_SOURCES } from '../config/schema/media-info.js';
 import { WD1_KEY_REGEX } from '../release-blocklist/keys.js';
@@ -737,6 +743,204 @@ const StreamMergeFiltersSchema = z
     audioChannels: emptyStreamMergeFilterBucket(),
   }));
 
+/** Per-preset HLS playback tuning. Server-wide knobs are never stored here. */
+export const StreamMergeHlsCustomSchema = z.object({
+  syncWaitSec: z
+    .number()
+    .int()
+    .min(STREAM_MERGE_HLS_CUSTOM_LIMITS.syncWaitSec.min)
+    .max(STREAM_MERGE_HLS_CUSTOM_LIMITS.syncWaitSec.max)
+    .default(STREAM_MERGE_HLS_CUSTOM_DEFAULTS.syncWaitSec),
+  prefetch: z.boolean().default(STREAM_MERGE_HLS_CUSTOM_DEFAULTS.prefetch),
+  prefetchAhead: z
+    .number()
+    .int()
+    .min(STREAM_MERGE_HLS_CUSTOM_LIMITS.prefetchAhead.min)
+    .max(STREAM_MERGE_HLS_CUSTOM_LIMITS.prefetchAhead.max)
+    .default(STREAM_MERGE_HLS_CUSTOM_DEFAULTS.prefetchAhead),
+  background: z.boolean().default(STREAM_MERGE_HLS_CUSTOM_DEFAULTS.background),
+  backgroundSeconds: z
+    .number()
+    .int()
+    .min(STREAM_MERGE_HLS_CUSTOM_LIMITS.backgroundSeconds.min)
+    .max(STREAM_MERGE_HLS_CUSTOM_LIMITS.backgroundSeconds.max)
+    .default(STREAM_MERGE_HLS_CUSTOM_DEFAULTS.backgroundSeconds),
+  backgroundReadRate: z
+    .number()
+    .min(STREAM_MERGE_HLS_CUSTOM_LIMITS.backgroundReadRate.min)
+    .max(STREAM_MERGE_HLS_CUSTOM_LIMITS.backgroundReadRate.max)
+    .default(STREAM_MERGE_HLS_CUSTOM_DEFAULTS.backgroundReadRate),
+  idleCloseSec: z
+    .number()
+    .int()
+    .min(STREAM_MERGE_HLS_CUSTOM_LIMITS.idleCloseSec.min)
+    .max(STREAM_MERGE_HLS_CUSTOM_LIMITS.idleCloseSec.max)
+    .default(STREAM_MERGE_HLS_CUSTOM_DEFAULTS.idleCloseSec),
+  cacheMb: z
+    .number()
+    .int()
+    .min(STREAM_MERGE_HLS_CUSTOM_LIMITS.cacheMb.min)
+    .max(STREAM_MERGE_HLS_CUSTOM_LIMITS.cacheMb.max)
+    .default(STREAM_MERGE_HLS_CUSTOM_DEFAULTS.cacheMb),
+});
+
+export const StreamMergeHlsConfigSchema = z.object({
+  profile: z
+    .enum(['default', 'balanced', 'fast', 'eco', 'custom'])
+    .default('default'),
+  custom: StreamMergeHlsCustomSchema.default(() => ({
+    ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS,
+  })),
+});
+
+/** Everything one AIOMux card owns. Global enabled/pinToTop/onlyMerged stay outside. */
+const streamMergeSelectionShape = {
+  mode: z.enum(['server', 'client', 'hls']).default('server'),
+  language: Languages.optional(),
+  trustedAudioAddons: z.array(z.string().min(1)).max(20).optional(),
+  minResolution: Resolutions.optional(),
+  maxResolution: Resolutions.optional(),
+  /** Allow-list of video addons (`instanceId`) eligible for merging. */
+  videoAddons: z.array(z.string().min(1)).max(20).optional(),
+  /** Allow-list of audio addons (`instanceId`) eligible for merging. */
+  audioAddons: z.array(z.string().min(1)).max(20).optional(),
+  streamTypes: z.array(StreamTypes).optional(),
+  filters: StreamMergeFiltersSchema,
+};
+
+export const StreamMergePresetSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(60),
+  /** Whether this preset is shown as its own AIOMux card. */
+  enabled: z.boolean().default(true),
+  ...streamMergeSelectionShape,
+  hls: StreamMergeHlsConfigSchema.default(() => ({
+    profile: 'default' as const,
+    custom: { ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
+  })),
+});
+
+export type StreamMergePreset = z.infer<typeof StreamMergePresetSchema>;
+export type StreamMergeHlsConfig = z.infer<typeof StreamMergeHlsConfigSchema>;
+
+const StreamMergePresetsSchema = z
+  .array(StreamMergePresetSchema)
+  .min(1)
+  .max(STREAM_MERGE_MAX_PRESETS)
+  .superRefine((presets, ctx) => {
+    const seen = new Set<string>();
+    let visible = 0;
+    presets.forEach((preset, index) => {
+      if (seen.has(preset.id)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Duplicate AIOMux preset id "${preset.id}".`,
+          path: [index, 'id'],
+        });
+      }
+      seen.add(preset.id);
+      if (preset.enabled) visible += 1;
+    });
+    if (visible > STREAM_MERGE_MAX_VISIBLE_PRESETS) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `At most ${STREAM_MERGE_MAX_VISIBLE_PRESETS} AIOMux presets can be shown as cards.`,
+      });
+    }
+  });
+
+const StreamMergeRawSchema = z.object({
+  enabled: z.boolean().default(false),
+  pinToTop: z.boolean().default(false),
+  /** Only expose streams that can be merged, not every candidate. */
+  onlyMerged: z.boolean().default(false),
+  // Legacy single-card fields. They are still accepted (and mirrored from the
+  // first visible preset) so flag-off/legacy code paths keep working.
+  mode: z.enum(['server', 'client', 'hls']).default('server'),
+  language: Languages.optional(),
+  trustedAudioAddons: z.array(z.string().min(1)).max(20).optional(),
+  minResolution: Resolutions.optional(),
+  maxResolution: Resolutions.optional(),
+  videoAddons: z.array(z.string().min(1)).max(20).optional(),
+  audioAddons: z.array(z.string().min(1)).max(20).optional(),
+  streamTypes: z.array(StreamTypes).optional(),
+  filters: StreamMergeFiltersSchema,
+  presets: StreamMergePresetsSchema.optional(),
+});
+
+/**
+ * A config saved before presets existed becomes one default preset carrying
+ * every legacy value. New-format saves always keep the legacy mirror fields in
+ * step with the first visible preset.
+ */
+export const StreamMergeSchema = StreamMergeRawSchema.transform((raw) => {
+  const presets: StreamMergePreset[] =
+    raw.presets && raw.presets.length > 0
+      ? raw.presets
+      : [
+          {
+            id: 'default',
+            name: 'Default',
+            enabled: true,
+            mode: raw.mode,
+            ...(raw.language !== undefined ? { language: raw.language } : {}),
+            ...(raw.trustedAudioAddons !== undefined
+              ? { trustedAudioAddons: raw.trustedAudioAddons }
+              : {}),
+            ...(raw.minResolution !== undefined
+              ? { minResolution: raw.minResolution }
+              : {}),
+            ...(raw.maxResolution !== undefined
+              ? { maxResolution: raw.maxResolution }
+              : {}),
+            ...(raw.videoAddons !== undefined
+              ? { videoAddons: raw.videoAddons }
+              : {}),
+            ...(raw.audioAddons !== undefined
+              ? { audioAddons: raw.audioAddons }
+              : {}),
+            ...(raw.streamTypes !== undefined
+              ? { streamTypes: raw.streamTypes }
+              : {}),
+            filters: raw.filters,
+            hls: {
+              profile: 'default',
+              custom: { ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
+            },
+          },
+        ];
+  const mirror = presets.find((preset) => preset.enabled) ?? presets[0]!;
+  return {
+    enabled: raw.enabled,
+    pinToTop: raw.pinToTop,
+    onlyMerged: raw.onlyMerged,
+    presets,
+    mode: mirror.mode,
+    ...(mirror.language !== undefined ? { language: mirror.language } : {}),
+    ...(mirror.trustedAudioAddons !== undefined
+      ? { trustedAudioAddons: mirror.trustedAudioAddons }
+      : {}),
+    ...(mirror.minResolution !== undefined
+      ? { minResolution: mirror.minResolution }
+      : {}),
+    ...(mirror.maxResolution !== undefined
+      ? { maxResolution: mirror.maxResolution }
+      : {}),
+    ...(mirror.videoAddons !== undefined
+      ? { videoAddons: mirror.videoAddons }
+      : {}),
+    ...(mirror.audioAddons !== undefined
+      ? { audioAddons: mirror.audioAddons }
+      : {}),
+    ...(mirror.streamTypes !== undefined
+      ? { streamTypes: mirror.streamTypes }
+      : {}),
+    filters: mirror.filters,
+  };
+}).optional();
+
+export type StreamMergeConfig = NonNullable<z.infer<typeof StreamMergeSchema>>;
+
 export const UserDataSchema = z.object({
   uuid: z.string().uuid().optional(),
   parentConfig: ParentConfigSchema.optional(),
@@ -818,25 +1022,7 @@ export const UserDataSchema = z.object({
   includedLanguages: z.array(Languages).optional(),
   requiredLanguages: z.array(Languages).optional(),
   preferredLanguages: z.array(Languages).optional(),
-  streamMerge: z
-    .object({
-      enabled: z.boolean().default(false),
-      mode: z.enum(['server', 'client', 'hls']).default('server'),
-      language: Languages.optional(),
-      pinToTop: z.boolean().default(false),
-      trustedAudioAddons: z.array(z.string().min(1)).max(20).optional(),
-      /** Only expose streams that can be merged, not every candidate. */
-      onlyMerged: z.boolean().default(false),
-      minResolution: Resolutions.optional(),
-      maxResolution: Resolutions.optional(),
-      /** Allow-list of video addons (`instanceId`) eligible for merging. */
-      videoAddons: z.array(z.string().min(1)).max(20).optional(),
-      /** Allow-list of audio addons (`instanceId`) eligible for merging. */
-      audioAddons: z.array(z.string().min(1)).max(20).optional(),
-      streamTypes: z.array(StreamTypes).optional(),
-      filters: StreamMergeFiltersSchema,
-    })
-    .optional(),
+  streamMerge: StreamMergeSchema,
   excludedSubtitles: z.array(Languages).optional(),
   includedSubtitles: z.array(Languages).optional(),
   requiredSubtitles: z.array(Languages).optional(),
@@ -1508,6 +1694,10 @@ export const StreamMergeOriginSchema = z.object({
   mode: z.enum(['confirmed', 'pending']).optional(),
   /** Requested language label, e.g. "Portuguese (Brazil)". */
   label: z.string().nullable().optional(),
+  /** Preset that produced this card (multi-preset configs only). */
+  presetId: z.string().optional(),
+  presetName: z.string().optional(),
+  presetIndex: z.number().int().optional(),
   video: z
     .object({
       addonName: z.string().nullable().optional(),

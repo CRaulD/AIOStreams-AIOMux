@@ -3,6 +3,7 @@ import type {
   Addon,
   ParsedStream,
   StreamMergeOrigin,
+  StreamMergePreset,
   UserData,
 } from '../db/schemas.js';
 import { createLogger } from '../utils/index.js';
@@ -18,6 +19,15 @@ import {
   type StreamMergePoolOptions,
 } from './index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from './hls-session.js';
+import {
+  resolveStreamMergeHlsConfig,
+  snapshotStreamMergePreset,
+  streamMergeCardName,
+  streamMergeHlsServerDefaults,
+  type ResolvedStreamMergeHlsConfig,
+  type StreamMergeCardSnapshot,
+  type StreamMergeSessionSnapshot,
+} from './presets.js';
 
 const logger = createLogger('mux');
 
@@ -200,10 +210,33 @@ function formatAudioTrackDetails(
   return parts.length > 0 ? `${baseLabel} · ${parts.join(' ')}` : baseLabel;
 }
 
+function presetOriginFields(
+  card: StreamMergeCardSnapshot | undefined
+): Pick<StreamMergeOrigin, 'presetId' | 'presetName' | 'presetIndex'> {
+  return card
+    ? {
+        presetId: card.presetId,
+        presetName: card.presetName,
+        presetIndex: card.presetIndex,
+      }
+    : {};
+}
+
+function cardAddon(
+  card: StreamMergeCardSnapshot | undefined,
+  pinToTop: boolean
+): Addon {
+  const addon = streamMergeAddon(pinToTop);
+  return card
+    ? { ...addon, name: streamMergeCardName(card.presetName) }
+    : addon;
+}
+
 export function buildClientMergeStream(
   pair: MuxPair,
   label: string,
-  pinToTop = false
+  pinToTop = false,
+  card?: StreamMergeCardSnapshot
 ): ParsedStream {
   const { video, audio } = pair;
   const audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
@@ -214,7 +247,9 @@ export function buildClientMergeStream(
   return {
     // Preserve every video-derived sort/SEL field, including precomputed scores.
     ...video,
-    id: `stream-merge-client-${video.id}`,
+    id: card
+      ? `stream-merge-client-${card.presetId}-${video.id}`
+      : `stream-merge-client-${video.id}`,
     type: 'http',
     indexer: 'streammerge',
     url: video.url!,
@@ -228,14 +263,17 @@ export function buildClientMergeStream(
         ...new Set([...(video.parsedFile?.languages ?? []), cardLabel]),
       ],
     },
-    addon: streamMergeAddon(pinToTop),
+    addon: cardAddon(card, pinToTop),
     streamMergeOrigin: {
       mode: 'confirmed',
       label,
+      ...presetOriginFields(card),
       video: originPartOf(video),
       audio: audioOriginOf(audio, label, pair.audioTrack),
     },
-    originalName: 'AIOMux (client)',
+    originalName: card
+      ? streamMergeCardName(card.presetName)
+      : 'AIOMux (client)',
     originalDescription: `Video [${describeOrigin(video)}] + Audio ${cardLabel} [${describeOrigin(audio)}]. The player must support behaviorHints.audioUrl.`,
     otherBehaviorHints: {
       ...video.otherBehaviorHints,
@@ -333,7 +371,8 @@ function buildSelectionReuseKey(
   video: ParsedStream,
   trustedAudioAddons: string[] | undefined,
   poolOptions: StreamMergePoolOptions,
-  preserveVideoOrder: boolean | undefined
+  preserveVideoOrder: boolean | undefined,
+  presetKey?: { presetId: string; hls: ResolvedStreamMergeHlsConfig }
 ): string {
   return createHash('sha256')
     .update(
@@ -347,6 +386,9 @@ function buildSelectionReuseKey(
         poolOptions,
         preserveVideoOrder: Boolean(preserveVideoOrder),
         bestOfBoth: streamMergeBestOfBothEnabled(),
+        ...(presetKey
+          ? { presetId: presetKey.presetId, hls: presetKey.hls }
+          : {}),
       })
     )
     .digest('hex');
@@ -428,11 +470,25 @@ export function streamMergeListWaitBudgetMs(
   elapsedMs: number,
   env: NodeJS.ProcessEnv = process.env
 ): number | undefined {
+  if (streamMerge?.enabled !== true || env.STREAM_MERGE_ENABLED !== '1') {
+    return undefined;
+  }
+  const bestOfBoth = env.STREAM_MERGE_BEST_OF_BOTH === '1';
   if (
-    streamMerge?.enabled !== true ||
-    env.STREAM_MERGE_ENABLED !== '1' ||
-    (streamMerge.mode !== 'hls' &&
-      !(env.STREAM_MERGE_BEST_OF_BOTH === '1' && streamMerge.mode !== 'client'))
+    bestOfBoth &&
+    Array.isArray(streamMerge.presets) &&
+    streamMerge.presets.length > 0
+  ) {
+    const wantsWait = streamMerge.presets.some(
+      (preset) => preset.enabled !== false && preset.mode !== 'client'
+    );
+    return wantsWait
+      ? computeStreamMergeWaitBudgetMs(elapsedMs, env)
+      : undefined;
+  }
+  if (
+    streamMerge.mode !== 'hls' &&
+    !(bestOfBoth && streamMerge.mode !== 'client')
   ) {
     return undefined;
   }
@@ -451,7 +507,8 @@ export function buildServerOrHlsMergeStream(
   mode: 'server' | 'client' | 'hls',
   pinToTop: boolean,
   confirmedAudio?: ParsedStream,
-  confirmedAudioTrack?: MuxAudioTrackDetails
+  confirmedAudioTrack?: MuxAudioTrackDetails,
+  card?: StreamMergeCardSnapshot
 ): ParsedStream {
   const cardLabel =
     confirmedAudio &&
@@ -459,6 +516,7 @@ export function buildServerOrHlsMergeStream(
     confirmedAudioTrack
       ? formatAudioTrackDetails(label, confirmedAudioTrack)
       : label;
+  const cardName = card ? streamMergeCardName(card.presetName) : 'AIOMux';
   return {
     // Preserve every video-derived sort/SEL field, including precomputed scores.
     ...video,
@@ -479,10 +537,11 @@ export function buildServerOrHlsMergeStream(
         ...new Set([...(video.parsedFile?.languages ?? []), cardLabel]),
       ],
     },
-    addon: streamMergeAddon(pinToTop),
+    addon: cardAddon(card, pinToTop),
     streamMergeOrigin: {
       mode: confirmedAudio ? 'confirmed' : 'pending',
       label,
+      ...presetOriginFields(card),
       video: originPartOf(video),
       ...(confirmedAudio
         ? {
@@ -494,7 +553,7 @@ export function buildServerOrHlsMergeStream(
           }
         : {}),
     },
-    originalName: 'AIOMux',
+    originalName: cardName,
     originalDescription: confirmedAudio
       ? `AIOMux ready: Video [${describeOrigin(video)}] + Audio ${cardLabel} [${describeOrigin(confirmedAudio)}].`
       : `AIOMux pending: Video [${describeOrigin(video)}]. Audio ${label} will be strictly validated when playback starts; no pair is confirmed yet.`,
@@ -535,9 +594,13 @@ export function warmHlsSessionUrl(baseUrl: string, sessionId: string): string {
   return `${baseUrl.replace(/\/+$/, '')}/mux/${encodeURIComponent(sessionId)}/index.m3u8?warm=1`;
 }
 
-function warmConfirmedHlsSession(baseUrl: string, sessionId: string): void {
+function warmConfirmedHlsSession(
+  baseUrl: string,
+  sessionId: string,
+  enabled = process.env.MUX_HLS_PREFETCH === '1'
+): void {
   if (
-    process.env.MUX_HLS_PREFETCH !== '1' ||
+    !enabled ||
     !/^https?:\/\//i.test(baseUrl) ||
     warmedHlsSessions.has(sessionId)
   ) {
@@ -955,4 +1018,508 @@ export async function injectStreamMergeStreams(
     pinToTop
   );
   return options.onlyMerged ? [mergeStream] : [...streams, mergeStream];
+}
+
+export interface StreamMergePresetInjection {
+  preset: StreamMergePreset;
+  /** Position in streamMerge.presets; hidden presets keep their slot. */
+  index: number;
+}
+
+export interface StreamMergePresetInjectionOptions {
+  presets: StreamMergePresetInjection[];
+  onlyMerged?: boolean;
+  pinToTop?: boolean;
+  waitBudgetMs?: number;
+  preserveVideoOrder?: boolean;
+  hiddenDonors?: ParsedStream[];
+  /** Language fallback used by presets that leave language empty. */
+  preferredLanguages?: string[];
+  refreshStreams?: () => Promise<ParsedStream[]>;
+  /** Override the background selection deadline (tests only). */
+  selectionTimeoutMs?: number;
+}
+
+type PresetInjectionOutcome =
+  | { kind: 'card'; card: ParsedStream; index: number }
+  | { kind: 'native'; videoId: string; index: number }
+  | null;
+
+/**
+ * Best-of-both multi-preset injection: one shared candidate pool and one
+ * shared refresh per list request, one independent selection/session per
+ * visible preset, and cards tagged with their preset id/name/position so the
+ * final order can be restored after the global Sorter runs.
+ */
+export async function injectStreamMergePresetStreams(
+  streams: ParsedStream[],
+  baseUrl: string,
+  options: StreamMergePresetInjectionOptions
+): Promise<ParsedStream[]> {
+  const onlyMerged = options.onlyMerged === true;
+  const pinToTop = options.pinToTop === true;
+  const visible = options.presets
+    .filter(({ preset }) => preset.enabled !== false)
+    .slice()
+    .sort((a, b) => a.index - b.index);
+  if (visible.length === 0) {
+    logger.info(
+      { onlyMerged, reason: 'no_enabled_presets' },
+      'Stream Merge skipped: no visible preset'
+    );
+    return streams;
+  }
+
+  const isDonor = (stream: ParsedStream): boolean =>
+    !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
+    !['streammerge', 'streammux'].includes(stream.indexer ?? '');
+  const combineDonors = (...lists: ParsedStream[][]): ParsedStream[] => {
+    const byId = new Map<string, ParsedStream>();
+    for (const list of lists) {
+      for (const stream of list) {
+        if (!isDonor(stream) || byId.has(stream.id)) continue;
+        byId.set(stream.id, stream);
+      }
+    }
+    return [...byId.values()];
+  };
+  const hiddenCandidates = options.hiddenDonors ?? [];
+  const baseCandidates = combineDonors(
+    streams.filter(isDonor),
+    hiddenCandidates
+  );
+  const fallbackPreferred = (options.preferredLanguages ?? []).filter(Boolean);
+
+  // One refresh per list request, shared by every preset selection.
+  let refreshPromise: Promise<ParsedStream[]> | undefined;
+  const refreshCandidates = (): Promise<ParsedStream[]> => {
+    if (!options.refreshStreams) return Promise.resolve(baseCandidates);
+    if (!refreshPromise) {
+      refreshPromise = options.refreshStreams().then(
+        (list) => combineDonors(list.filter(isDonor), hiddenCandidates),
+        (error) => {
+          refreshPromise = undefined;
+          throw error;
+        }
+      );
+    }
+    return refreshPromise;
+  };
+
+  const serverHls = streamMergeHlsServerDefaults();
+  const deadline =
+    options.waitBudgetMs !== undefined && options.waitBudgetMs > 0
+      ? Date.now() + options.waitBudgetMs
+      : undefined;
+
+  const runPreset = async ({
+    preset,
+    index,
+  }: StreamMergePresetInjection): Promise<PresetInjectionOutcome> => {
+    const preferred = preset.language ? [preset.language] : fallbackPreferred;
+    const label = preset.language ?? preferred[0] ?? 'Portuguese';
+    const mode: 'client' | 'hls' = preset.mode === 'client' ? 'client' : 'hls';
+    const poolOptions: StreamMergePoolOptions = {
+      minResolution: preset.minResolution,
+      maxResolution: preset.maxResolution,
+      videoAddons: preset.videoAddons,
+      audioAddons: preset.audioAddons,
+      streamTypes: preset.streamTypes,
+      filters: preset.filters,
+    };
+    const selectionOptions = {
+      language: preset.language,
+      languages: preferred.length > 0 ? preferred : undefined,
+      trustedAudioAddons: preset.trustedAudioAddons,
+      preserveVideoOrder: options.preserveVideoOrder,
+      ...poolOptions,
+    };
+    const card: StreamMergeCardSnapshot = {
+      presetId: preset.id,
+      presetName: preset.name,
+      presetIndex: index,
+    };
+    const hls = resolveStreamMergeHlsConfig(preset.hls, serverHls);
+    const video = bestMuxVideo(
+      baseCandidates,
+      poolOptions,
+      options.preserveVideoOrder
+    );
+    if (!video) {
+      const eligibleVideos = baseCandidates.filter((stream) =>
+        isMergeVideoCandidate(stream, poolOptions)
+      ).length;
+      logger.info(
+        {
+          mode,
+          presetId: preset.id,
+          presetName: preset.name,
+          language: label,
+          reason: 'no_eligible_video',
+          candidates: baseCandidates.length,
+          eligibleVideos,
+          onlyMerged,
+        },
+        'Stream Merge preset skipped: no eligible video donor'
+      );
+      return null;
+    }
+
+    if (mode === 'client') {
+      try {
+        const refreshedCandidates = options.refreshStreams
+          ? await refreshCandidates()
+          : baseCandidates;
+        const pair = await selectMuxPairAsync(refreshedCandidates, {
+          ...selectionOptions,
+          timeoutMs: options.selectionTimeoutMs ?? 15_000,
+          parallelAudioPrewarm: true,
+        });
+        if (!pair) {
+          logger.warn(
+            {
+              presetId: preset.id,
+              presetName: preset.name,
+              language: label,
+            },
+            'client Stream Merge preset selection skipped (no pair)'
+          );
+          return null;
+        }
+        if (pair.video.url === pair.audio.url) {
+          logger.info(
+            {
+              presetId: preset.id,
+              presetName: preset.name,
+              language: label,
+              videoFilename: pair.video.filename,
+            },
+            'Stream Merge preset winning video already has target audio, skipping injection'
+          );
+          if (!pinToTop) return null;
+          return { kind: 'native', videoId: pair.video.id, index };
+        }
+        logger.info(
+          {
+            presetId: preset.id,
+            presetName: preset.name,
+            language: label,
+            videoFilename: pair.video.filename,
+            audioFilename: pair.audio.filename,
+          },
+          'injecting client Stream Merge preset stream'
+        );
+        return {
+          kind: 'card',
+          card: buildClientMergeStream(pair, label, pinToTop, card),
+          index,
+        };
+      } catch (error) {
+        logger.warn(
+          {
+            presetId: preset.id,
+            presetName: preset.name,
+            err: error instanceof Error ? error.message : String(error),
+            language: label,
+          },
+          'client Stream Merge preset selection failed, skipping injection'
+        );
+        return null;
+      }
+    }
+
+    const reuseKey =
+      options.selectionTimeoutMs === undefined && video.url
+        ? buildSelectionReuseKey(
+            mode,
+            baseUrl,
+            label,
+            preferred,
+            video,
+            preset.trustedAudioAddons,
+            poolOptions,
+            options.preserveVideoOrder,
+            { presetId: preset.id, hls }
+          )
+        : undefined;
+    let reuseEntry = reuseKey ? getReusableSelection(reuseKey) : undefined;
+    let sessionId: string;
+    if (reuseEntry) {
+      sessionId = reuseEntry.sessionId;
+      logger.debug(
+        {
+          sessionId,
+          presetId: preset.id,
+          presetName: preset.name,
+          language: label,
+        },
+        'reusing in-flight/recent Stream Merge preset selection'
+      );
+    } else {
+      const entry: SelectionReuseEntry = {
+        sessionId: '',
+        createdAt: Date.now(),
+        selectedPair: null,
+      };
+      const useFreshListDirectly =
+        options.waitBudgetMs !== undefined && options.waitBudgetMs > 0;
+      const snapshot: StreamMergeSessionSnapshot = {
+        presetId: preset.id,
+        presetName: preset.name,
+        presetIndex: index,
+        addonName: streamMergeCardName(preset.name),
+        onlyMerged,
+        pinToTop,
+        preset: snapshotStreamMergePreset(preset),
+        hls,
+      };
+      sessionId = muxRegistry.createPending(
+        async () => {
+          try {
+            // The candidate list was just fetched when the wait-budget path
+            // starts selection; refreshing here would only burn the budget.
+            const refreshedCandidates =
+              options.refreshStreams && !useFreshListDirectly
+                ? await refreshCandidates()
+                : baseCandidates;
+            const selectionTimeoutMs =
+              options.selectionTimeoutMs ?? streamMergeSelectionTimeoutMs();
+            const workTimeoutMs =
+              options.selectionTimeoutMs === undefined
+                ? selectionTimeoutMs + SELECTION_WORK_GRACE_MS
+                : selectionTimeoutMs;
+            const selectFrom = (candidates: ParsedStream[]) =>
+              selectMuxPairAsync(candidates, {
+                ...selectionOptions,
+                timeoutMs: workTimeoutMs,
+                waitBudgetMs: options.waitBudgetMs,
+                parallelAudioPrewarm: true,
+              });
+            const startedAt = Date.now();
+            let pair = await selectFrom(refreshedCandidates);
+            if (
+              !pair &&
+              options.selectionTimeoutMs === undefined &&
+              Date.now() - startedAt < SELECTION_RETRY_MAX_FIRST_MS
+            ) {
+              await new Promise((r) => setTimeout(r, SELECTION_RETRY_DELAY_MS));
+              if (isHlsPlaybackActive()) {
+                await waitForHlsIdle(8_000);
+              }
+              const retryCandidates = options.refreshStreams
+                ? await refreshCandidates().catch(() => refreshedCandidates)
+                : refreshedCandidates;
+              pair = await selectFrom(retryCandidates);
+            }
+            entry.selectedPair = pair;
+            if (pair && entry.sessionId) {
+              warmConfirmedHlsSession(baseUrl, entry.sessionId, hls.prefetch);
+            }
+            if (
+              !pair &&
+              reuseKey &&
+              selectionReuseCache.get(reuseKey) === entry
+            ) {
+              selectionReuseCache.delete(reuseKey);
+            }
+            return pair;
+          } catch (error) {
+            if (reuseKey && selectionReuseCache.get(reuseKey) === entry) {
+              selectionReuseCache.delete(reuseKey);
+            }
+            throw error;
+          }
+        },
+        true,
+        snapshot
+      );
+      entry.sessionId = sessionId;
+      reuseEntry = entry;
+      if (reuseKey) rememberSelection(reuseKey, entry);
+      if (!(options.waitBudgetMs !== undefined && options.waitBudgetMs > 0)) {
+        void muxRegistry.resolve(sessionId).catch(() => undefined);
+      }
+    }
+
+    if (options.waitBudgetMs !== undefined && options.waitBudgetMs > 0) {
+      // Every preset shares one list deadline instead of adding up budgets.
+      const wrapped = muxRegistry.resolve(sessionId).then(
+        (session) => ({ status: 'settled' as const, session }),
+        (error) => ({ status: 'error' as const, error })
+      );
+      const remainingMs = Math.max(0, (deadline ?? Date.now()) - Date.now());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        wrapped,
+        new Promise<{ status: 'timeout' }>((resolve) => {
+          timer = setTimeout(() => resolve({ status: 'timeout' }), remainingMs);
+          timer.unref();
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+
+      if (outcome.status === 'settled') {
+        const resolvedPair = reuseEntry.selectedPair;
+        if (!outcome.session || !resolvedPair) {
+          logger.info(
+            {
+              sessionId,
+              presetId: preset.id,
+              presetName: preset.name,
+              language: label,
+            },
+            'Stream Merge preset found no pair within list wait budget, skipping injection'
+          );
+          return null;
+        }
+        if (resolvedPair.video.url === resolvedPair.audio.url) {
+          logger.info(
+            {
+              sessionId,
+              presetId: preset.id,
+              presetName: preset.name,
+              language: label,
+              videoFilename: resolvedPair.video.filename,
+            },
+            'Stream Merge preset winning video already has target audio, skipping injection'
+          );
+          if (!pinToTop) return null;
+          return { kind: 'native', videoId: resolvedPair.video.id, index };
+        }
+        logger.info(
+          {
+            sessionId,
+            presetId: preset.id,
+            presetName: preset.name,
+            language: label,
+            languages: preferred,
+            videoFilename: resolvedPair.video.filename,
+            audioFilename: resolvedPair.audio.filename,
+          },
+          'injecting confirmed Stream Merge preset stream'
+        );
+        const confirmed = buildServerOrHlsMergeStream(
+          resolvedPair.video,
+          sessionId,
+          baseUrl,
+          label,
+          mode,
+          pinToTop,
+          resolvedPair.audio,
+          resolvedPair.audioTrack,
+          card
+        );
+        warmConfirmedHlsSession(baseUrl, sessionId, hls.prefetch);
+        return { kind: 'card', card: confirmed, index };
+      }
+
+      if (outcome.status === 'error') {
+        logger.warn(
+          {
+            sessionId,
+            presetId: preset.id,
+            presetName: preset.name,
+            language: label,
+            err:
+              outcome.error instanceof Error
+                ? outcome.error.message
+                : String(outcome.error),
+          },
+          'Stream Merge preset selection errored within list wait budget, skipping injection'
+        );
+        return null;
+      }
+
+      logger.info(
+        {
+          sessionId,
+          presetId: preset.id,
+          presetName: preset.name,
+          language: label,
+          waitBudgetMs: options.waitBudgetMs,
+          videoFilename: video.filename,
+        },
+        'Stream Merge preset list wait budget elapsed without a confirmed pair, skipping injection while selection continues in background'
+      );
+      return null;
+    }
+
+    logger.info(
+      {
+        sessionId,
+        presetId: preset.id,
+        presetName: preset.name,
+        language: label,
+        videoFilename: video.filename,
+      },
+      'Stream Merge best-of-both skips unconfirmed pending preset card; selection continues in background'
+    );
+    return null;
+  };
+
+  const outcomes = await Promise.all(visible.map(runPreset));
+  const cardEntries = outcomes
+    .filter(
+      (entry): entry is Extract<PresetInjectionOutcome, { kind: 'card' }> =>
+        entry?.kind === 'card'
+    )
+    .sort((a, b) => a.index - b.index);
+  const nativePinIds = new Set(
+    outcomes
+      .filter(
+        (entry): entry is Extract<PresetInjectionOutcome, { kind: 'native' }> =>
+          entry?.kind === 'native'
+      )
+      .map((entry) => entry.videoId)
+  );
+  const cards = cardEntries.map((entry) => entry.card);
+
+  if (onlyMerged) return cards;
+
+  const result =
+    nativePinIds.size > 0
+      ? streams.map((stream) =>
+          nativePinIds.has(stream.id)
+            ? {
+                ...stream,
+                addon: { ...stream.addon, pinPosition: 'top' as const },
+              }
+            : stream
+        )
+      : [...streams];
+  return [...result, ...cards];
+}
+
+/**
+ * Restore preset order among AIOMux cards after the global Sorter ran.
+ * - pinToTop: cards move to the top in preset order, everything else keeps
+ *   its sorted order.
+ * - pinToTop off: cards keep the positions the Sorter gave them, refilled in
+ *   preset order.
+ * - onlyMerged: only the cards remain, in preset order.
+ */
+export function orderStreamMergeCards(
+  streams: ParsedStream[],
+  options: { pinToTop?: boolean; onlyMerged?: boolean }
+): ParsedStream[] {
+  const isCard = (stream: ParsedStream): boolean =>
+    stream.indexer === 'streammerge' &&
+    typeof stream.streamMergeOrigin?.presetIndex === 'number';
+  const cards = streams.filter(isCard);
+  if (cards.length === 0) return streams;
+  const ordered = [...cards].sort(
+    (a, b) =>
+      (a.streamMergeOrigin?.presetIndex ?? 0) -
+      (b.streamMergeOrigin?.presetIndex ?? 0)
+  );
+  if (options.onlyMerged) return ordered;
+  if (options.pinToTop) {
+    return [...ordered, ...streams.filter((stream) => !isCard(stream))];
+  }
+  if (cards.length === 1) return streams;
+  let cursor = 0;
+  return streams.map((stream) =>
+    isCard(stream) ? ordered[cursor++]! : stream
+  );
 }
