@@ -392,6 +392,43 @@ it(
       Number(ranged.headers.get('content-length')),
       rangedBody.length
     );
+
+    // A resume after an interrupted download asks for the remaining bytes.
+    const resumeFrom = body.length - 1024;
+    const resumed = await fetch(`${baseUrl}/${id}/segment/${index}.ts`, {
+      headers: { Range: `bytes=${resumeFrom}-` },
+    });
+    assert.equal(resumed.status, 206);
+    assert.equal(
+      resumed.headers.get('content-range'),
+      `bytes ${resumeFrom}-${body.length - 1}/${body.length}`
+    );
+    assert.equal(Number(resumed.headers.get('content-length')), 1024);
+    const resumedBody = Buffer.from(await resumed.arrayBuffer());
+    assert.ok(resumedBody.equals(body.subarray(resumeFrom)));
+
+    // A bounded range returns only that slice.
+    const bounded = await fetch(`${baseUrl}/${id}/segment/${index}.ts`, {
+      headers: { Range: 'bytes=128-511' },
+    });
+    assert.equal(bounded.status, 206);
+    assert.equal(
+      bounded.headers.get('content-range'),
+      `bytes 128-511/${body.length}`
+    );
+    const boundedBody = Buffer.from(await bounded.arrayBuffer());
+    assert.ok(boundedBody.equals(body.subarray(128, 512)));
+
+    // Ranges past the end are rejected instead of silently restarting at 0.
+    const unsatisfiable = await fetch(`${baseUrl}/${id}/segment/${index}.ts`, {
+      headers: { Range: `bytes=${body.length}-` },
+    });
+    assert.equal(unsatisfiable.status, 416);
+    assert.equal(
+      unsatisfiable.headers.get('content-range'),
+      `bytes */${body.length}`
+    );
+    await unsatisfiable.arrayBuffer();
   }
 );
 

@@ -82,9 +82,9 @@ const DEFAULT_READ_TIMEOUT_MS = 30_000;
 const DEFAULT_JOB_TIMEOUT_MS = 180_000;
 const FIRST_SEGMENT_TIMEOUT_MS = 25_000;
 // Dexter 4K+1080p matched in 8.0s on a good run and timed out on the next; 8s left no margin.
-// Dune REMUX measured 12.4-13.1s; keep a little slack past the 14s first-open wait
-// so a slow run still finishes in the deferred fallback instead of a hard timeout.
-const AUTO_SYNC_TIMEOUT_MS = 16_000;
+// Dune 4K REMUX measured 14-16s (one slow probe timed out at 16.007s), so keep
+// 18s; the warm preload waits 21s, giving this timeout room to settle cleanly.
+const AUTO_SYNC_TIMEOUT_MS = 18_000;
 /** Playlist open waits at most this long for auto-sync, then plays with the last known offset. */
 const AUTO_SYNC_CRITICAL_WAIT_MS = 2_000;
 const DEFAULT_BACKGROUND_SECONDS = 120;

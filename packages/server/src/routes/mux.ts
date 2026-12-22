@@ -602,11 +602,10 @@ const HLS_SYNC_WAIT_MAX_MS = 14_000;
 /**
  * The listing-side warm preload (`?warm=1`, 30s fetch budget) is not tied to
  * the player's startup watchdog, so it can hold longer than the first-click
- * wait. Dune's 4K REMUX detection measured 12.4-14.1s: a few extra seconds let
- * the warm session finish with the confirmed offset applied before the player
- * asks for its playlist.
+ * wait. Indexing takes ~2s before detection starts, so a 21s wait gives the
+ * 18s detection timeout room to finish even when the 4K HEVC probe is slow.
  */
-const HLS_WARM_PRELOAD_SYNC_WAIT_MS = 18_000;
+const HLS_WARM_PRELOAD_SYNC_WAIT_MS = 21_000;
 
 /**
  * First-open sync budget for best-of-both sessions. Legacy/off keeps the
@@ -1214,6 +1213,44 @@ function failSegment(
   hlsError(res, sessionId, error, `segment ${rawIndex} delivery`);
 }
 
+type SegmentByteRange =
+  | { start: number; end: number }
+  | 'unsatisfiable'
+  | null;
+
+/**
+ * Parses a single HTTP byte range for a cached segment. Returns null when the
+ * header is absent or should be ignored (multi-range/garbled), and
+ * 'unsatisfiable' when it must be answered with 416.
+ */
+function parseSegmentByteRange(
+  header: string | undefined,
+  size: number
+): SegmentByteRange {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!/^bytes=/i.test(trimmed)) return null;
+  const spec = trimmed.slice(6).trim();
+  if (!spec || spec.includes(',')) return null;
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match) return null;
+  const [, startRaw, endRaw] = match;
+  if (!startRaw && !endRaw) return null;
+  if (size <= 0) return 'unsatisfiable';
+  if (!startRaw) {
+    const suffix = Number(endRaw);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable';
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(startRaw);
+  if (!Number.isSafeInteger(start) || start < 0) return null;
+  if (start >= size) return 'unsatisfiable';
+  if (!endRaw) return { start, end: size - 1 };
+  const end = Number(endRaw);
+  if (!Number.isSafeInteger(end) || end < start) return 'unsatisfiable';
+  return { start, end: Math.min(end, size - 1) };
+}
+
 // HLS uses the same session as progressive playback. Playlist and segment GETs
 // do not consume it; the registry's HLS TTL and the sweeper close it.
 router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
@@ -1222,6 +1259,15 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
   if (res.destroyed) return;
   const { sessionId, session } = routeSession;
   const warmOnly = req.query.warm === '1';
+  // A player playlist request that arrives while the listing-side warm preload
+  // is already opening this same session should wait on that opening (and the
+  // detection CPU it uses) instead of being refused by the CPU precheck for
+  // work it is already waiting for. The playback lease is acquired once the
+  // shared opening settles.
+  const waitForWarmOpen =
+    !warmOnly &&
+    !hlsFollowSessions.has(sessionId) &&
+    hlsFollowOpening.has(sessionId);
   if (warmOnly) {
     // Warm preload is listing-side work: hold a request lease only while the
     // preload runs, never a session lease for the whole idle-close window.
@@ -1241,7 +1287,7 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
     const release = () => capacityGuard.release(admission.lease);
     res.once('close', release);
     res.once('finish', release);
-  } else {
+  } else if (!waitForWarmOpen) {
     const admission = await ensureHlsPlaybackLease(sessionId, session);
     if (!admission.ok) {
       sendCapacityDenial(res, sessionId, admission);
@@ -1268,6 +1314,14 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
       if (!follow) await getHlsIndex(session, abort.signal);
       if (!abort.signal.aborted) res.status(204).end();
       return;
+    }
+    if (waitForWarmOpen) {
+      const admission = await ensureHlsPlaybackLease(sessionId, session);
+      if (!admission.ok) {
+        sendCapacityDenial(res, sessionId, admission);
+        return;
+      }
+      if (abort.signal.aborted || res.destroyed) return;
     }
     if (follow) {
       logger.info(
@@ -1310,12 +1364,17 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
   if (!routeSession) return;
   if (res.destroyed) return;
   const { sessionId, session } = routeSession;
-  const admission = await ensureHlsPlaybackLease(sessionId, session);
-  if (!admission.ok) {
-    sendCapacityDenial(res, sessionId, admission);
-    return;
+  const waitForWarmOpen =
+    !hlsFollowSessions.has(sessionId) &&
+    hlsFollowOpening.has(sessionId);
+  if (!waitForWarmOpen) {
+    const admission = await ensureHlsPlaybackLease(sessionId, session);
+    if (!admission.ok) {
+      sendCapacityDenial(res, sessionId, admission);
+      return;
+    }
+    if (res.destroyed) return;
   }
-  if (res.destroyed) return;
   beginHlsFollowActivity(sessionId, res);
   const rawIndex = String(req.params.n);
   if (!/^\d+$/.test(rawIndex)) {
@@ -1365,6 +1424,14 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
       throw error;
     }
   }
+  if (waitForWarmOpen) {
+    const admission = await ensureHlsPlaybackLease(sessionId, session);
+    if (!admission.ok) {
+      sendCapacityDenial(res, sessionId, admission);
+      return;
+    }
+    if (res.destroyed) return;
+  }
   if (follow) {
     let transientRetries = 0;
     for (;;) {
@@ -1394,15 +1461,52 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
             'HLS segment 0 served to player'
           );
         }
-        // HLS players ask for whole segments (Range: bytes=0-). Partial ranges
-        // are ignored on purpose: the whole file is served with 200.
-        res
-          .status(200)
-          .set('accept-ranges', 'bytes')
-          .set('content-length', String(segment.size))
-          .set('cache-control', 'public, max-age=31536000, immutable')
-          .type('video/mp2t');
-        const body = createReadStream(segment.file);
+        // HLS players fetch segments with Range: bytes=0- (full 200). A resume
+        // after an interrupted download arrives as Range: bytes=N-; ignoring
+        // it made libmpv retry the whole segment forever, so serve real 206
+        // slices for partial ranges.
+        const byteRange = parseSegmentByteRange(
+          req.headers.range,
+          segment.size
+        );
+        if (byteRange === 'unsatisfiable') {
+          res
+            .status(416)
+            .set('accept-ranges', 'bytes')
+            .set('content-range', `bytes */${segment.size}`);
+          res.end();
+          return;
+        }
+        const partial =
+          byteRange &&
+          (byteRange.start !== 0 || byteRange.end !== segment.size - 1)
+            ? byteRange
+            : null;
+        if (partial) {
+          res
+            .status(206)
+            .set('accept-ranges', 'bytes')
+            .set(
+              'content-range',
+              `bytes ${partial.start}-${partial.end}/${segment.size}`
+            )
+            .set('content-length', String(partial.end - partial.start + 1))
+            .set('cache-control', 'public, max-age=31536000, immutable')
+            .type('video/mp2t');
+        } else {
+          res
+            .status(200)
+            .set('accept-ranges', 'bytes')
+            .set('content-length', String(segment.size))
+            .set('cache-control', 'public, max-age=31536000, immutable')
+            .type('video/mp2t');
+        }
+        const body = partial
+          ? createReadStream(segment.file, {
+              start: partial.start,
+              end: partial.end,
+            })
+          : createReadStream(segment.file);
         let firstByteAt: number | null = null;
         res.on('close', () => body.destroy());
         body.on('error', (error) =>
