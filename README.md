@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.38.1--aiomux--beta.3-blue?style=for-the-badge&logo=github" alt="Version 2.38.1-aiomux-beta.3"></a>
+  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.38.1--aiomux--beta.4-blue?style=for-the-badge&logo=github" alt="Version 2.38.1-aiomux-beta.4"></a>
   <a href="https://github.com/CRaulD/AIOStreams-AIOMux/pkgs/container/aiostreams-aiomux"><img src="https://img.shields.io/badge/registry-ghcr.io-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker image on GHCR"></a>
   <a href="https://github.com/Viren070/AIOStreams"><img src="https://img.shields.io/badge/fork%20of-AIOStreams-181717?style=for-the-badge&logo=github" alt="Fork of AIOStreams"></a>
 </p>
@@ -150,7 +150,7 @@ docker compose up -d
 | Tag | Meaning |
 | --- | --- |
 | `ghcr.io/crauld/aiostreams-aiomux:aiomux` | Latest build from the `aiomux` branch (used by the sample `compose.yaml`). |
-| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.3` | Pinned release version. |
+| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.4` | Pinned release version. |
 | `ghcr.io/crauld/aiostreams-aiomux:latest` | Latest stable release (published when a stable tag is created). |
 
 Pin a version tag in `compose.yaml` if you prefer only updating on releases.
