@@ -131,8 +131,6 @@ export function StreamMergeCard() {
   const available = status?.settings?.streamMerge?.available !== false;
   const merge: Partial<StreamMergeConfig> = userData.streamMerge ?? {};
   const enabled = merge.enabled === true;
-  const independentPool = merge.independentPool !== false;
-  const contentFilterDisabled = !independentPool;
   const showAdvanced = enabled && available && mode === 'pro';
 
   /**
@@ -235,32 +233,6 @@ export function StreamMergeCard() {
     const filterCategory = FILTER_CATEGORIES.find(
       (category) => category.id === view
     );
-    const disabledContentFilter =
-      contentFilterDisabled && (view === 'resolution' || Boolean(filterCategory));
-    if (disabledContentFilter) {
-      return (
-        <DrillIn
-          back="AIOMux"
-          title={VIEW_TITLES[view] ?? 'AIOMux'}
-          onBack={() => setView(null)}
-        >
-          <button
-            type="button"
-            onClick={() => setView(null)}
-            className="text-sm text-[--muted] hover:text-white md:hidden"
-          >
-            &larr; Back to AIOMux
-          </button>
-          <SettingsCard title={VIEW_TITLES[view] ?? 'AIOMux'}>
-            <p className="rounded-[--radius-md] border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-              This filter is disabled while AIOMux uses AIOStreams&apos;
-              global content filters. Your saved values are preserved and
-              become active again when the independent donor pool is enabled.
-            </p>
-          </SettingsCard>
-        </DrillIn>
-      );
-    }
     return (
       <DrillIn
         back="AIOMux"
@@ -429,7 +401,6 @@ export function StreamMergeCard() {
   const rowForCategory = (category: FilterCategory): Row => ({
     id: category.id,
     label: category.label,
-    disabled: contentFilterDisabled,
     summary: bucketSummary(
       (
         merge.filters as unknown as
@@ -441,7 +412,7 @@ export function StreamMergeCard() {
   });
 
   const videoRows: Row[] = [
-    { id: 'resolution', label: 'Resolution bounds', disabled: contentFilterDisabled, summary: resolutionSummary, onOpen: () => setView('resolution') },
+    { id: 'resolution', label: 'Resolution bounds', summary: resolutionSummary, onOpen: () => setView('resolution') },
     ...FILTER_CATEGORIES.filter((category) =>
       ['qualities', 'videoCodecs', 'visualTags'].includes(category.id)
     ).map(rowForCategory),
@@ -501,26 +472,6 @@ export function StreamMergeCard() {
         />
         {enabled && (
           <>
-            <Switch
-              label="Independent donor pool"
-              help="Collects donors before AIOStreams' global content filters, using this pool's own strict filters. When off, AIOMux only uses streams that pass your AIOStreams filters, and the resolution, quality, codec, visual tag and audio filters below are disabled and ignored."
-              side="right"
-              value={independentPool}
-              onValueChange={(value) => {
-                update((next) => {
-                  next.independentPool = value;
-                });
-              }}
-            />
-            {!independentPool && (
-              <p className="rounded-[--radius-md] border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-                Using AIOStreams&apos; global filters: AIOMux only sees streams
-                that pass them. Resolution bounds, Quality, Video codecs,
-                Visual tags, Audio codecs and Audio channels are disabled and
-                ignored; their saved values are preserved. Language, addons,
-                stream types, pin to top and only merged remain active.
-              </p>
-            )}
             <Combobox
               multiple={false}
               label="Language"

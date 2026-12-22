@@ -41,13 +41,13 @@ startup and full seeking support.
   <img src="docs/images/aiomux/main.png" alt="AIOMux configuration in AIOStreams settings: language, video addons, audio addons and pool filters" width="820">
 </p>
 
-- **Independent donor pool (on by default).** AIOMux collects its own donors before
+- **Independent donor pool (always active with AIOMux).** AIOMux collects its own donors before
   AIOStreams' global content filters run (language, quality, regex, Stream Expressions), while
   its native list keeps respecting every global filter. The pool applies AIOMux's own filters
   and structural validation (title, year, season/episode, blocklist, valid addon/URL) and
-  hidden donors never appear in the list, API responses, preload or visible statistics. Switch
-  **Independent donor pool** off to restrict AIOMux to globally approved streams and ignore its
-  resolution, quality, codec, visual tag and audio filters (saved values are kept).
+  hidden donors never appear in the list, API responses, preload or visible statistics. The
+  pool is not user-configurable: when AIOMux is enabled with `STREAM_MERGE_BEST_OF_BOTH=1`,
+  it always runs.
 - **Best-of-both selection with strict language filters.** Picks the best video by your
   filters (preferred quality, resolution, bitrate, codec, channels) and pairs it with a
   confirmed audio track in the selected language. Language is a hard filter: no audio in that
@@ -127,9 +127,8 @@ The first run pulls the image. The container includes a healthcheck and exposes 
    `http://localhost:3000/stremio/configure`).
 2. Add your debrid/service credentials and addons as usual.
 3. Open the **AIOMux** tab, enable it, and select the audio language, video addons, audio
-   addons and pool filters. Leave **Independent donor pool** on to let AIOMux use its own
-   donors regardless of AIOStreams' global filters; turn it off to only use streams approved
-   by the global filters (and ignore the pool's content filters; saved values are kept).
+   addons and pool filters. AIOMux always uses its own donor pool when enabled, regardless of
+   AIOStreams' global filters; the native stream list keeps respecting those global filters.
 4. Save, then install the addon in Stremio (or another Stremio-compatible app) from the
    Save & Install step.
 
@@ -181,7 +180,7 @@ The essentials enabled by the sample `.env`:
 | Variable | Default | Description |
 | --- | --- | --- |
 | `STREAM_MERGE_ENABLED` | off | Enables Stream Merge / AIOMux in the server. |
-| `STREAM_MERGE_BEST_OF_BOTH` | off | Best-of-both selection, Formatter-aware card with real origins, strict language pairing, independent donor pool (`independentPool`) and first-open sync wait. Off keeps legacy behavior including the legacy donor pool. |
+| `STREAM_MERGE_BEST_OF_BOTH` | off | Best-of-both selection, Formatter-aware card with real origins, strict language pairing, independent donor pool and first-open sync wait. Off keeps legacy behavior including the legacy donor pool. |
 | `MUX_ENABLED` | off | Enables the mux subsystem and session routes. |
 | `MUX_HLS_ENABLED` | off | Enables HLS playback mode. |
 | `MUX_HLS_PREFETCH` | off | Pre-warms confirmed HLS sessions and next-episode indexes. |

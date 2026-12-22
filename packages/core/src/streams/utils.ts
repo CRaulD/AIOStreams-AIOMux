@@ -47,8 +47,8 @@ export function isServiceWrapEligibleP2PStream(
 }
 
 /**
- * AIOMux independent donor pool: only active under the best-of-both flag,
- * with AIOMux enabled and its independent pool switch on (default).
+ * AIOMux independent donor pool: active whenever AIOMux is enabled under the
+ * best-of-both flag. The pool is not user-configurable.
  */
 export function shouldCollectIndependentMergePool(
   userData: UserData,
@@ -57,8 +57,7 @@ export function shouldCollectIndependentMergePool(
   return (
     env.STREAM_MERGE_ENABLED === '1' &&
     env.STREAM_MERGE_BEST_OF_BOTH === '1' &&
-    userData.streamMerge?.enabled === true &&
-    userData.streamMerge.independentPool !== false
+    userData.streamMerge?.enabled === true
   );
 }
 

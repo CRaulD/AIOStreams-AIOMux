@@ -1754,106 +1754,6 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     assert.equal(ready.audioUrl, hiddenAudio.url);
   });
 
-  it('uses only visible streams and ignores own content filters when the independent pool is off', async (t) => {
-    setServerGate(t, true);
-    setBestOfBothGate(t, true);
-    const base = 'https://independent-pool-off.test';
-    const visibleVideo = makeStream({
-      url: `${base}/visible-video.mkv`,
-      filename: 'Movie.720p.WEB-DL.mkv',
-      parsedFile: parsedFile({
-        resolution: '720p',
-        quality: 'WEB-DL',
-        languages: ['English'],
-      }),
-    });
-    const visibleAudio = port1Audio('Portuguese', 'por');
-    visibleAudio.url = `${base}/visible-audio.mkv`;
-    const hiddenVideo = makeStream({
-      url: `${base}/hidden-video.mkv`,
-      filename: 'Movie.2160p.BluRay.REMUX.mkv',
-      parsedFile: parsedFile({
-        resolution: '2160p',
-        quality: 'BluRay REMUX',
-        languages: ['English'],
-      }),
-    });
-    const hiddenAudio = port1Audio('Portuguese', 'por');
-    hiddenAudio.url = `${base}/hidden-audio.mkv`;
-    const opened: string[] = [];
-    t.mock.method(muxProbe, 'open', async (url: string) => {
-      opened.push(url);
-      return hlsFile(url);
-    });
-    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
-      url.endsWith('-video.mkv')
-        ? {
-            chapters: false,
-            duration: 100,
-            tracks: [
-              { type: 'video', index: 0, width: 1920, height: 1080 },
-              {
-                type: 'audio',
-                index: 1,
-                language: 'eng',
-                codec: 'ac3',
-                channels: 2,
-                channelLayout: 'stereo',
-                bitrate: 192000,
-              },
-            ],
-          }
-        : {
-            chapters: false,
-            duration: 100,
-            tracks: [
-              {
-                type: 'audio',
-                index: 0,
-                language: 'por',
-                codec: 'aac',
-                channels: 2,
-                channelLayout: 'stereo',
-                bitrate: 128000,
-              },
-            ],
-          }
-    );
-
-    const { result, sortedStreams } = await runPipeline(
-      [visibleVideo, visibleAudio],
-      {
-        enabled: true,
-        mode: 'hls',
-        independentPool: false,
-        language: 'Portuguese',
-        minResolution: '2160p',
-        maxResolution: '2160p',
-        filters: { qualities: { required: ['BluRay REMUX'] } },
-      },
-      { hiddenDonors: [hiddenVideo, hiddenAudio] }
-    );
-
-    assert.deepEqual(result.hiddenDonors, []);
-    const merged = findMerge(sortedStreams);
-    assert.ok(
-      merged,
-      'visible 720p WEB-DL must be used even though own AIOMux filters would reject it'
-    );
-    assert.equal(opened.includes(hiddenVideo.url!), false);
-    assert.equal(opened.includes(hiddenAudio.url!), false);
-    assert.equal(
-      result.streams.some((stream) =>
-        [hiddenVideo.id, hiddenAudio.id].includes(stream.id)
-      ),
-      false
-    );
-    const ready = await resolveMerge(merged);
-    assert.ok(ready);
-    assert.equal(ready.videoUrl, visibleVideo.url);
-    assert.equal(ready.audioUrl, visibleAudio.url);
-  });
-
   it('does not use hidden donors when best-of-both is off', async (t) => {
     setServerGate(t, true);
     setBestOfBothGate(t, false);
@@ -2205,7 +2105,7 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
 });
 
 describe('AIOMux independent donor pool gate', () => {
-  it('requires the server, best-of-both, user and independent-pool switches', () => {
+  it('requires the server, best-of-both and user switches', () => {
     const user = (streamMerge: UserData['streamMerge']) =>
       ({ streamMerge }) as UserData;
     const env = {
@@ -2215,13 +2115,6 @@ describe('AIOMux independent donor pool gate', () => {
     assert.equal(
       shouldCollectIndependentMergePool(user({ enabled: true }), env),
       true
-    );
-    assert.equal(
-      shouldCollectIndependentMergePool(
-        user({ enabled: true, independentPool: false }),
-        env
-      ),
-      false
     );
     assert.equal(
       shouldCollectIndependentMergePool(user({ enabled: false }), env),

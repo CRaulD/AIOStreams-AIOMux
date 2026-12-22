@@ -432,13 +432,7 @@ export async function processStreams(
   ) {
     const streamMerge = ctx.userData.streamMerge;
     const bestOfBoth = streamMergeBestOfBothEnabled();
-    const independentPool =
-      bestOfBoth && streamMerge.independentPool !== false;
-    if (
-      independentPool &&
-      hiddenMergeDonors &&
-      hiddenMergeDonors.length > 0
-    ) {
+    if (bestOfBoth && hiddenMergeDonors && hiddenMergeDonors.length > 0) {
       try {
         let hidden = await ctx.filterer.filterBlocklisted(hiddenMergeDonors, {
           recordStatistics: false,
@@ -498,20 +492,13 @@ export async function processStreams(
           onlyMerged: streamMerge.onlyMerged === true,
           waitBudgetMs: streamMergeWaitBudgetMs,
           preserveVideoOrder: true,
-          minResolution:
-            bestOfBoth && !independentPool
-              ? undefined
-              : streamMerge.minResolution,
-          maxResolution:
-            bestOfBoth && !independentPool
-              ? undefined
-              : streamMerge.maxResolution,
+          minResolution: streamMerge.minResolution,
+          maxResolution: streamMerge.maxResolution,
           videoAddons: streamMerge.videoAddons,
           audioAddons: streamMerge.audioAddons,
           streamTypes: streamMerge.streamTypes,
-          filters:
-            bestOfBoth && !independentPool ? undefined : streamMerge.filters,
-          hiddenDonors: independentPool ? hiddenDonors : undefined,
+          filters: streamMerge.filters,
+          hiddenDonors: bestOfBoth ? hiddenDonors : undefined,
         }
       );
     } catch (error) {
