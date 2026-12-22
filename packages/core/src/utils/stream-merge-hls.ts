@@ -57,6 +57,77 @@ export interface StreamMergeHlsPreset {
   values: StreamMergeHlsCustomValues;
 }
 
+/** Fresh tri-state AIOMux filter buckets, matching the schema defaults. */
+export function emptyStreamMergeFilters() {
+  const bucket = () => ({
+    required: [] as string[],
+    excluded: [] as string[],
+    preferred: [] as string[],
+  });
+  return {
+    qualities: bucket(),
+    videoCodecs: bucket(),
+    visualTags: bucket(),
+    audioCodecs: bucket(),
+    audioChannels: bucket(),
+  };
+}
+
+const LEGACY_STREAM_MERGE_FIELDS = [
+  'language',
+  'trustedAudioAddons',
+  'minResolution',
+  'maxResolution',
+  'videoAddons',
+  'audioAddons',
+  'streamTypes',
+] as const;
+
+/**
+ * Normalize a loaded AIOMux config. Configs saved before presets existed (or
+ * with an empty presets list) get one Default preset carrying every legacy
+ * top-level selection, so the UI and the multi-preset pipeline see the same
+ * shape that `UserDataSchema` produces when it parses a config.
+ *
+ * Mutates `config.streamMerge` in place and returns true when it changed it.
+ */
+export function migrateStreamMergePresets(config: any): boolean {
+  const streamMerge = config?.streamMerge;
+  if (
+    !streamMerge ||
+    typeof streamMerge !== 'object' ||
+    Array.isArray(streamMerge)
+  ) {
+    return false;
+  }
+  if (Array.isArray(streamMerge.presets) && streamMerge.presets.length > 0) {
+    return false;
+  }
+  const preset: Record<string, unknown> = {
+    id: 'default',
+    name: 'Default',
+    enabled: true,
+    mode:
+      streamMerge.mode === 'client' || streamMerge.mode === 'hls'
+        ? streamMerge.mode
+        : 'server',
+    filters: streamMerge.filters
+      ? structuredClone(streamMerge.filters)
+      : emptyStreamMergeFilters(),
+    hls: {
+      profile: 'default',
+      custom: { ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
+    },
+  };
+  for (const field of LEGACY_STREAM_MERGE_FIELDS) {
+    if (streamMerge[field] !== undefined) {
+      preset[field] = structuredClone(streamMerge[field]);
+    }
+  }
+  streamMerge.presets = [preset];
+  return true;
+}
+
 export const STREAM_MERGE_HLS_PROFILE_PRESETS: readonly StreamMergeHlsPreset[] =
   [
     {

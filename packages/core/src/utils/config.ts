@@ -34,6 +34,7 @@ import {
   validateVariants,
 } from '../variants/runtime.js';
 import { isOwner, migrateProfiles } from './profiles.js';
+import { migrateStreamMergePresets } from './stream-merge-hls.js';
 import { parseSyncedUrl } from './sync/index.js';
 import { ZodError } from 'zod';
 import {
@@ -920,6 +921,8 @@ export function applyMigrations(config: any): UserData {
     };
     delete config.formatter.definition;
   }
+
+  migrateStreamMergePresets(config);
 
   return config;
 }

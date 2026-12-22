@@ -10,6 +10,7 @@ import {
   DEFAULT_FAILOVER_PARALLEL,
 } from '../../../core/src/utils/constants';
 import { migrateProfiles } from '../../../core/src/utils/profiles';
+import { migrateStreamMergePresets } from '../../../core/src/utils/stream-merge-hls';
 import { useStatus } from './status';
 import { computeUserDataDiff } from '../utils/diff/userData';
 import {
@@ -348,6 +349,8 @@ export function applyMigrations(config: any): UserData {
     };
     delete config.formatter.definition;
   }
+
+  migrateStreamMergePresets(config);
 
   return config;
 }

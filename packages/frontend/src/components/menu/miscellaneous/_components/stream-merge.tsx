@@ -267,6 +267,36 @@ function syncLegacyMirror(next: StreamMergeConfig) {
   next.filters = structuredClone(mirror.filters ?? emptyFilters());
 }
 
+/**
+ * A loaded config saved before presets existed carries its selection in the
+ * legacy top-level fields. Present it as one Default preset so the list never
+ * renders empty and the first edit keeps every saved option.
+ */
+function legacyPresetFrom(merge: StreamMergeConfig): StreamMergePreset {
+  const preset: StreamMergePreset = {
+    id: 'default',
+    name: 'Default',
+    enabled: true,
+    mode: merge.mode ?? 'server',
+    filters: structuredClone(merge.filters ?? emptyFilters()),
+    hls: defaultHls(),
+  };
+  for (const field of MIRROR_FIELDS) {
+    const value = merge[field];
+    if (value !== undefined) {
+      (preset as unknown as Record<string, unknown>)[field] =
+        structuredClone(value);
+    }
+  }
+  return preset;
+}
+
+function presetsFor(merge: StreamMergeConfig): StreamMergePreset[] {
+  return Array.isArray(merge.presets) && merge.presets.length > 0
+    ? merge.presets
+    : [legacyPresetFrom(merge)];
+}
+
 function removeField(target: object, field: string) {
   delete (target as Record<string, unknown>)[field];
 }
@@ -374,7 +404,7 @@ export function StreamMergeCard() {
   // The status field is optional for older servers: only an explicit `false` disables the feature.
   const available = status?.settings?.streamMerge?.available !== false;
   const merge = userData.streamMerge ?? baseMerge();
-  const presets = merge.presets ?? [];
+  const presets = presetsFor(merge);
   const visibleCount = presets.filter((preset) => preset.enabled).length;
 
   /**
@@ -387,7 +417,7 @@ export function StreamMergeCard() {
         prev.streamMerge ?? baseMerge()
       ) as StreamMergeConfig;
       if (!Array.isArray(next.presets) || next.presets.length === 0) {
-        next.presets = [defaultPreset()];
+        next.presets = [legacyPresetFrom(next)];
       }
       mutate(next);
       syncLegacyMirror(next);
