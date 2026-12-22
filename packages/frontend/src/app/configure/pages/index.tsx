@@ -6,7 +6,8 @@ import { useMenu } from '@/context/menu';
 import { useMode } from '@/context/mode';
 import { useStatus } from '@/context/status';
 import { useUserData } from '@/context/userData';
-import { SectionGroup, SettingsCard } from '@/components/shared/settings-card';
+import { SettingsCard } from '@/components/shared/settings-card';
+import { Group } from '@/components/shared/group';
 import { InheritedBadge } from '@/components/shared/inherited-badge';
 import { ModeSwitch } from '@/components/mode-switch/mode-switch';
 import type { PageId } from '@/lib/configure-pages';
@@ -49,27 +50,6 @@ import { ProfileList } from '@/components/menu/profiles/profile-list';
 import { JellyfinTrackers } from '@/components/menu/profiles/trackers';
 import { FiltersPage } from './filters-page';
 import { DrillIn } from './rows';
-
-function Group({
-  title,
-  id,
-  children,
-}: {
-  title: string;
-  id?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div
-      id={id ?? `group-${title.toLowerCase().replace(/\W+/g, '-')}`}
-      data-group={title}
-      className="scroll-mt-36 space-y-5 border-t border-[--border] pt-8 first:border-t-0 first:pt-0"
-    >
-      <h2 className="text-lg font-semibold text-white">{title}</h2>
-      <SectionGroup.Provider value={title}>{children}</SectionGroup.Provider>
-    </div>
-  );
-}
 
 function Row({
   label,
