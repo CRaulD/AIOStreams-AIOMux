@@ -26,6 +26,7 @@ import {
   UsenetStatsPage,
   UsenetProvidersPage,
   MediaInfoPage,
+  AiomuxDashboardPage,
   ReportsPage,
   CommunityLayout,
   CommunityPendingPage,
@@ -350,6 +351,12 @@ const dashboardMediaInfoRoute = createRoute({
   component: MediaInfoPage,
 });
 
+const dashboardAiomuxRoute = createRoute({
+  getParentRoute: () => dashboardRoute,
+  path: 'aiomux',
+  component: AiomuxDashboardPage,
+});
+
 const dashboardReportsRoute = createRoute({
   getParentRoute: () => dashboardRoute,
   path: 'reports',
@@ -408,6 +415,7 @@ const routeTree = rootRoute.addChildren([
       dashboardUsenetProvidersRoute,
     ]),
     dashboardMediaInfoRoute,
+    dashboardAiomuxRoute,
     dashboardReportsRoute,
     dashboardCommunityRoute.addChildren([
       dashboardCommunityIndexRoute,

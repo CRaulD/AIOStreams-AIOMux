@@ -10,7 +10,13 @@ import {
   STREAM_MERGE_HLS_CUSTOM_DEFAULTS,
   STREAM_MERGE_HLS_CUSTOM_LIMITS,
 } from '../utils/stream-merge-hls.js';
-import { DEFAULT_HLS_CACHE_MAX_BYTES } from './index.js';
+import {
+  DEFAULT_HLS_CACHE_MAX_BYTES,
+  muxHlsBackgroundReadRate,
+  muxHlsPrefetchAhead,
+  muxHlsSyncWaitMs,
+  muxMaxProbeCandidates,
+} from './index.js';
 
 const MB = 1024 * 1024;
 const GIB = 1024 * MB;
@@ -287,5 +293,31 @@ describe('resolveStreamMergeHlsConfig', () => {
   it('formats card titles with the AIOMux prefix', () => {
     assert.equal(streamMergeCardName('Full HD'), 'AIOMux · Full HD');
     assert.equal(streamMergeCardName('4K'), 'AIOMux · 4K');
+  });
+});
+
+describe('mux env helpers (single source of truth)', () => {
+  it('clamps AIOMUX_MAX_PROBE_CANDIDATES to [1, 12] with default 9', () => {
+    assert.equal(muxMaxProbeCandidates({}), 9);
+    assert.equal(muxMaxProbeCandidates({ AIOMUX_MAX_PROBE_CANDIDATES: '0' }), 1);
+    assert.equal(muxMaxProbeCandidates({ AIOMUX_MAX_PROBE_CANDIDATES: '-5' }), 1);
+    assert.equal(muxMaxProbeCandidates({ AIOMUX_MAX_PROBE_CANDIDATES: '1' }), 1);
+    assert.equal(muxMaxProbeCandidates({ AIOMUX_MAX_PROBE_CANDIDATES: '12' }), 12);
+    assert.equal(muxMaxProbeCandidates({ AIOMUX_MAX_PROBE_CANDIDATES: '99' }), 12);
+    assert.equal(muxMaxProbeCandidates({ AIOMUX_MAX_PROBE_CANDIDATES: 'abc' }), 9);
+    assert.equal(muxMaxProbeCandidates({ AIOMUX_MAX_PROBE_CANDIDATES: '1.5' }), 9);
+  });
+
+  it('keeps sync wait, read rate, and prefetch ahead consistent with presets', () => {
+    const env = {
+      STREAM_MERGE_BEST_OF_BOTH: '1',
+      MUX_HLS_SYNC_WAIT_MS: '8500',
+      MUX_HLS_BACKGROUND_READRATE: '3',
+      MUX_HLS_PREFETCH_AHEAD: '4',
+    };
+    const defaults = streamMergeHlsServerDefaults(env);
+    assert.equal(defaults.syncWaitMs, muxHlsSyncWaitMs(env));
+    assert.equal(defaults.backgroundReadRate, muxHlsBackgroundReadRate(env));
+    assert.equal(defaults.prefetchAhead, muxHlsPrefetchAhead(env));
   });
 });

@@ -46,14 +46,40 @@ import {
 
 const logger = createLogger('mux');
 
+import {
+  AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
+  DEFAULT_HLS_CACHE_MAX_BYTES,
+  envPositiveMs,
+  muxHlsBackgroundReadRate,
+  muxHlsCacheDir,
+  muxHlsCacheMaxBytes,
+  muxHlsEnabled,
+  muxHlsIdleCloseMs,
+  muxHlsPrefetch,
+  muxHlsPrefetchAhead,
+  muxHlsSyncWaitMs,
+  muxMaxProbeCandidates,
+  streamMergeBestOfBothEnabled,
+} from './env.js';
+
+export {
+  AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
+  DEFAULT_HLS_CACHE_MAX_BYTES,
+  envPositiveMs,
+  muxHlsBackgroundReadRate,
+  muxHlsCacheDir,
+  muxHlsCacheMaxBytes,
+  muxHlsEnabled,
+  muxHlsIdleCloseMs,
+  muxHlsPrefetch,
+  muxHlsPrefetchAhead,
+  muxHlsSyncWaitMs,
+  muxMaxProbeCandidates,
+  streamMergeBestOfBothEnabled,
+};
+
 const MUX_TTL_MS = 10 * 60 * 1000;
 const HLS_MUX_TTL_MS = 6 * 60 * 60 * 1000;
-function envPositiveMs(name: string, fallback: number): number {
-  const raw = process.env[name]?.trim();
-  if (!raw || !/^\d+$/.test(raw)) return fallback;
-  const value = Number(raw);
-  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
-}
 
 // Player startup watchdog is ~20s: slow origins must fail inside the ~15s
 // global selection work deadline so the next batch/candidate can still confirm.
@@ -64,7 +90,6 @@ const OPEN_TIMEOUT_MS = envPositiveMs('MUX_OPEN_TIMEOUT_MS', 4_000);
 /** First video batch must finish well inside the ~15s selection deadline so Batch 2 can still confirm. */
 const FIRST_VIDEO_OPEN_TIMEOUT_MS = envPositiveMs('MUX_OPEN_TIMEOUT_MS', 4_000);
 const PROBE_CANDIDATES = 3;
-const MAX_PROBE_CANDIDATES = 9;
 const MAX_AUDIO_INFLIGHT_PER_ORIGIN = 2;
 const VIDEO_PROBE_TIMEOUT_MS = envPositiveMs('MUX_VIDEO_PROBE_TIMEOUT_MS', 4_000);
 /** Grace for a better-ranked video candidate before a faster SDR sibling wins. */
@@ -105,47 +130,6 @@ const VIDEO_BEST_OF_BOTH_BATCH_WAIT_MS = envPositiveMs(
   'MUX_VIDEO_BEST_OF_BOTH_BATCH_WAIT_MS',
   600
 );
-
-export const DEFAULT_HLS_CACHE_MAX_BYTES = 5 * 1024 ** 3;
-
-/**
- * Opt-in selector for the best confirmed video + best confirmed audio
- * (independent roles, strict filters first and per-role fallback). Off by
- * default so the validated selection path stays the default.
- */
-export function streamMergeBestOfBothEnabled(): boolean {
-  return process.env.STREAM_MERGE_BEST_OF_BOTH === '1';
-}
-
-/** Opt-in switch for the HLS session manager (`./hls-session.js`). */
-export function muxHlsEnabled(): boolean {
-  return process.env.MUX_HLS_ENABLED === '1';
-}
-
-export function muxHlsPrefetch(): boolean {
-  return process.env.MUX_HLS_PREFETCH === '1';
-}
-
-export function muxHlsCacheDir(): string {
-  return path.resolve(
-    process.env.MUX_HLS_CACHE_DIR ||
-      path.join(process.cwd(), 'data', 'mux-hls-cache')
-  );
-}
-
-export function muxHlsCacheMaxBytes(): number {
-  const raw = process.env.MUX_HLS_CACHE_MAX_BYTES?.trim();
-  if (!raw) return DEFAULT_HLS_CACHE_MAX_BYTES;
-  const value = Number(raw);
-  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value <= 0) {
-    logger.warn(
-      { value: '<invalid>' },
-      'invalid MUX_HLS_CACHE_MAX_BYTES; using default'
-    );
-    return DEFAULT_HLS_CACHE_MAX_BYTES;
-  }
-  return value;
-}
 
 /** The candidate's terminal state in a selection summary; naming it never re-ranks. */
 type MuxDiagnosticStatus =
@@ -487,16 +471,66 @@ function urlHost(url: string | undefined): string | null {
   }
 }
 
-/** The existing safe-URL form over the path alone: no query, userinfo or fragment. */
+const DIAGNOSTIC_URL_PATTERN = /\b(?:https?|ftp):\/\/[^\s"'<>]+/gi;
+const DIAGNOSTIC_AUTH_HEADER_PATTERN =
+  /((?:proxy-)?authorization\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\r\n]+)/gi;
+const DIAGNOSTIC_COOKIE_HEADER_PATTERN =
+  /((?:set-)?cookie\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\r\n]+)/gi;
+const DIAGNOSTIC_SECRET_ASSIGN_PATTERN =
+  /((?:x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|token|password|passwd|secret|signature|policy)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)/gi;
+const DIAGNOSTIC_AUTH_VALUE_PATTERN =
+  /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}/gi;
+
+/** Fixed diagnostic redaction independent of LOG_SENSITIVE_INFO. */
+function sanitizeDiagnosticText(
+  value: string | null | undefined,
+  maxChars = 200
+): string | null {
+  if (typeof value !== 'string') return null;
+  const redacted = value
+    .replace(DIAGNOSTIC_URL_PATTERN, '[redacted-url]')
+    .replace(DIAGNOSTIC_AUTH_VALUE_PATTERN, '[redacted-auth]')
+    .replace(DIAGNOSTIC_AUTH_HEADER_PATTERN, '$1[redacted]')
+    .replace(DIAGNOSTIC_COOKIE_HEADER_PATTERN, '$1[redacted]')
+    .replace(DIAGNOSTIC_SECRET_ASSIGN_PATTERN, '$1[redacted]')
+    .replace(/[\r\n]+/g, ' ')
+    .trim();
+  if (!redacted) return null;
+  return redacted.length > maxChars
+    ? `${redacted.slice(0, maxChars)}...`
+    : redacted;
+}
+
+function isSensitivePathSegment(segment: string): boolean {
+  if (!segment) return false;
+  if (segment.length > 10 && !segment.includes('.')) return true;
+  if (
+    segment.length >= 8 &&
+    !segment.includes('.') &&
+    /[A-Za-z]/.test(segment) &&
+    /\d/.test(segment)
+  ) {
+    return true;
+  }
+  return segment.length >= 24 && /^[A-Za-z0-9._~-]+$/.test(segment);
+}
+
+/** The pathname alone, with opaque token components masked independent of log flags. */
 function sanitizeLogUrl(url: string | undefined): string | null {
   if (!url) return null;
-  let path: string;
+  let pathname: string;
   try {
-    path = new URL(url).pathname;
+    pathname = new URL(url).pathname;
   } catch {
-    path = url.split(/[?#]/)[0];
+    return null;
   }
-  const safe = makeUrlLogSafe(path);
+  const masked = pathname
+    .split('/')
+    .map((segment) =>
+      isSensitivePathSegment(segment) ? '[redacted]' : segment
+    )
+    .join('/');
+  const safe = sanitizeDiagnosticText(masked, 160) ?? '/';
   return safe.length > 160 ? `${safe.slice(0, 160)}...` : safe;
 }
 
@@ -1702,10 +1736,10 @@ class MuxDiagnostics {
     this.rows.set(key, {
       position,
       role,
-      filename: stream.filename ?? null,
-      quality: stream.parsedFile?.quality ?? null,
+      filename: sanitizeDiagnosticText(stream.filename),
+      quality: sanitizeDiagnosticText(stream.parsedFile?.quality, 80),
       urlType: null,
-      host: urlHost(stream.url),
+      host: sanitizeDiagnosticText(urlHost(stream.url), 120),
       path: sanitizeLogUrl(stream.url),
       openMs: null,
       probeMs: null,
@@ -1715,7 +1749,7 @@ class MuxDiagnostics {
       audioTracks: null,
       audioTrackInfo: null,
       selectedAudioTrack: null,
-      addon: addonFields(stream),
+      addon: sanitizeDiagnosticAddon(addonFields(stream)),
       cacheHit: null,
     });
   }
@@ -1799,7 +1833,7 @@ class MuxDiagnostics {
           ? snapshot.openMs + snapshot.probeMs
           : null,
       status,
-      audioTrackInfo: list,
+      audioTrackInfo: list?.map(sanitizeDiagnosticTrack) ?? null,
       audioTracks: list ? list.length : null,
       cacheHit: probe === undefined ? false : fromCache,
     });
@@ -1817,24 +1851,150 @@ class MuxDiagnostics {
       : null;
     const count = Array.isArray(list) ? list.length : null;
     this.set(video, 'video', {
-      selectedAudioTrack: { index, language, audioTrackCount: count },
+      selectedAudioTrack: {
+        index,
+        language: sanitizeDiagnosticText(language, 64),
+        audioTrackCount: count,
+      },
     });
   }
 
   /** One event per selection, not one per candidate. */
   emit(outcome: string): void {
+    const selectionMs = Date.now() - this.startedAt;
+    const attempted = { ...this.attempted };
+    const candidates = [...this.rows.values()];
+    recentMuxDiagnostics.push({
+      at: Date.now(),
+      selectionMs,
+      attempted,
+      outcome,
+      candidates,
+    });
+    while (recentMuxDiagnostics.length > MAX_RECENT_MUX_DIAGNOSTICS) {
+      recentMuxDiagnostics.shift();
+    }
     logger.info(
       {
-        selectionMs: Date.now() - this.startedAt,
-        attempted: { ...this.attempted },
+        selectionMs,
+        attempted,
         outcome,
-        candidates: [...this.rows.values()],
+        candidates,
       },
       'selectMuxPairAsync: diagnostics'
     );
     // Track lists are kept for the last selection only.
     this.rows.clear();
   }
+}
+
+export interface ProbeCircuitSnapshotEntry {
+  key: string;
+  role: 'video' | 'audio';
+  origin: string;
+  failures: number;
+  deferredUntil: number;
+  remainingMs: number;
+}
+
+export interface RecentMuxDiagnosticEntry {
+  at: number;
+  selectionMs: number;
+  attempted: { video: number; audio: number };
+  outcome: string;
+  candidates: MuxDiagnosticCandidate[];
+}
+
+const MAX_RECENT_MUX_DIAGNOSTICS = 50;
+const recentMuxDiagnostics: RecentMuxDiagnosticEntry[] = [];
+
+export function getProbeCircuitSnapshot(now = Date.now()): ProbeCircuitSnapshotEntry[] {
+  const entries: ProbeCircuitSnapshotEntry[] = [];
+  for (const [key, deferredUntil] of probeCircuitDeferred.entries()) {
+    if (deferredUntil <= now) continue;
+    const sep = key.indexOf(':');
+    const role = (sep > 0 ? key.slice(0, sep) : 'audio') as 'video' | 'audio';
+    const origin = sep > 0 ? key.slice(sep + 1) : key;
+    entries.push({
+      key,
+      role,
+      origin,
+      failures: probeCircuitFailures.get(key)?.count ?? 0,
+      deferredUntil,
+      remainingMs: Math.max(0, deferredUntil - now),
+    });
+  }
+  return entries.sort((a, b) => b.remainingMs - a.remainingMs);
+}
+
+export function resetProbeCircuits(origin?: string): number {
+  const target = origin?.trim();
+  let cleared = 0;
+  for (const key of [...probeCircuitDeferred.keys()]) {
+    if (!target || key.endsWith(`:${target}`) || key === target) {
+      probeCircuitDeferred.delete(key);
+      cleared += 1;
+    }
+  }
+  for (const key of [...probeCircuitFailures.keys()]) {
+    if (!target || key.endsWith(`:${target}`) || key === target) {
+      probeCircuitFailures.delete(key);
+    }
+  }
+  return cleared;
+}
+
+function sanitizeDiagnosticCandidate(
+  candidate: MuxDiagnosticCandidate
+): MuxDiagnosticCandidate {
+  return {
+    ...candidate,
+    filename: sanitizeDiagnosticText(candidate.filename),
+    quality: sanitizeDiagnosticText(candidate.quality, 80),
+    host: sanitizeDiagnosticText(candidate.host, 120),
+    path: sanitizeDiagnosticText(candidate.path, 160),
+    addon: sanitizeDiagnosticAddon(candidate.addon),
+    audioTrackInfo:
+      candidate.audioTrackInfo?.map(sanitizeDiagnosticTrack) ?? null,
+    selectedAudioTrack: candidate.selectedAudioTrack
+      ? {
+          ...candidate.selectedAudioTrack,
+          language: sanitizeDiagnosticText(
+            candidate.selectedAudioTrack.language,
+            64
+          ),
+        }
+      : null,
+  };
+}
+
+function sanitizeDiagnosticAddon(
+  addon: MuxDiagnosticCandidate['addon']
+): MuxDiagnosticCandidate['addon'] {
+  return {
+    name: sanitizeDiagnosticText(addon.name, 120),
+    presetId: sanitizeDiagnosticText(addon.presetId, 120),
+    instanceId: sanitizeDiagnosticText(addon.instanceId, 120),
+    serviceId: sanitizeDiagnosticText(addon.serviceId, 120),
+  };
+}
+
+function sanitizeDiagnosticTrack(
+  track: AudioTrackSummary
+): AudioTrackSummary {
+  return {
+    ...track,
+    language: sanitizeDiagnosticText(track.language, 64),
+    codec: sanitizeDiagnosticText(track.codec, 40),
+  };
+}
+
+export function getRecentMuxDiagnostics(): RecentMuxDiagnosticEntry[] {
+  return [...recentMuxDiagnostics].reverse().map((entry) => ({
+    ...entry,
+    outcome: sanitizeDiagnosticText(entry.outcome, 80) ?? 'unknown',
+    candidates: entry.candidates.map(sanitizeDiagnosticCandidate),
+  }));
 }
 
 function throwIfSelectionAborted(
@@ -1872,11 +2032,12 @@ async function selectVideoWithProbe(
   let reprioritized = false;
   const failures: CandidateFailure[] = [];
   const circuit = new ProbeOriginCircuit('video');
-  while (remaining.length > 0 && attempted < MAX_PROBE_CANDIDATES) {
+  const maxProbeCandidates = muxMaxProbeCandidates();
+  while (remaining.length > 0 && attempted < maxProbeCandidates) {
     throwIfSelectionAborted(signal, diag);
     const batch = circuit.take(
       remaining,
-      Math.min(PROBE_CANDIDATES, MAX_PROBE_CANDIDATES - attempted)
+      Math.min(PROBE_CANDIDATES, maxProbeCandidates - attempted)
     );
     const selected = new Set(batch);
     remaining = remaining.filter((stream) => !selected.has(stream));
@@ -2109,11 +2270,12 @@ async function selectVideoWithProbeBestOfBoth(
   let attempted = 0;
   const failures: CandidateFailure[] = [];
   const circuit = new ProbeOriginCircuit('video');
-  while (remaining.length > 0 && attempted < MAX_PROBE_CANDIDATES) {
+  const maxProbeCandidates = muxMaxProbeCandidates();
+  while (remaining.length > 0 && attempted < maxProbeCandidates) {
     throwIfSelectionAborted(signal, diag);
     const batch = circuit.take(
       remaining,
-      Math.min(PROBE_CANDIDATES, MAX_PROBE_CANDIDATES - attempted)
+      Math.min(PROBE_CANDIDATES, maxProbeCandidates - attempted)
     );
     const selected = new Set(batch);
     for (let i = remaining.length - 1; i >= 0; i--) {
@@ -2538,6 +2700,62 @@ const TS_COPY_COMPATIBLE_AUDIO_CODECS = new Set([
   'mp3',
 ]);
 
+const TS_TRANSCODABLE_AUDIO_CODECS = new Set([
+  'dts',
+  'truehd',
+  'opus',
+  'flac',
+  'vorbis',
+]);
+
+export interface MuxSecondaryAudio {
+  trackIndex: number;
+  language?: string;
+}
+
+export interface MuxAudioTranscode {
+  codec: 'eac3' | 'aac';
+  bitrate: string;
+  channels?: number;
+}
+
+export function isTranscodableAudioCodec(codec: string | null | undefined): boolean {
+  if (!codec) return false;
+  const c = codec.trim().toLowerCase();
+  return TS_TRANSCODABLE_AUDIO_CODECS.has(c) || c.startsWith('pcm');
+}
+
+export function resolveAudioTranscode(
+  quality: Pick<AudioTrackQuality, 'codec' | 'channels' | 'copyCompatible'> | undefined
+): MuxAudioTranscode | undefined {
+  if (!quality || quality.copyCompatible) return undefined;
+  if (!isTranscodableAudioCodec(quality.codec)) return undefined;
+  const channels = quality.channels ?? 0;
+  if (channels >= 3) {
+    return {
+      codec: 'eac3',
+      bitrate: channels >= 6 ? '448k' : '384k',
+      channels: Math.min(channels, 6),
+    };
+  }
+  return {
+    codec: 'aac',
+    bitrate: '192k',
+    channels: Math.min(channels > 0 ? channels : 2, 2),
+  };
+}
+
+function audioSourceQuality(
+  quality: AudioTrackQuality | undefined
+): MuxAudioQuality | undefined {
+  if (!quality) return undefined;
+  return {
+    codec: quality.codec,
+    channels: quality.channels,
+    copyCompatible: quality.copyCompatible,
+  };
+}
+
 function audioChannelLabel(
   channels: number | undefined,
   layout: string | undefined
@@ -2774,13 +2992,22 @@ function selectAudioTrack(
     const matches = audios.filter((track) =>
       languageMatches(track.language, matchedLanguage)
     );
+    const compatible = matches.filter(
+      (track) => buildAudioTrackQuality(track).copyCompatible
+    );
+    const transcodable = matches.filter((track) => {
+      const q = buildAudioTrackQuality(track);
+      return q.copyCompatible || isTranscodableAudioCodec(q.codec);
+    });
+    const pool =
+      compatible.length > 0
+        ? compatible
+        : transcodable.length > 0
+          ? transcodable
+          : matches;
     if (!bestOfBoth) {
-      target = matches[0];
+      target = pool[0];
     } else {
-      const compatible = matches.filter(
-        (track) => buildAudioTrackQuality(track).copyCompatible
-      );
-      const pool = compatible.length > 0 ? compatible : matches;
       const passing = pool.filter((track) =>
         passesAudioTrackFilters(stream, buildAudioTrackQuality(track), filters)
       );
@@ -3152,12 +3379,20 @@ interface CandidateFailure {
  * tracks are actually confirmed: video needs a real probed resolution, audio
  * needs a probed track in one of the preferred languages.
  */
+export interface MuxAudioQuality {
+  codec: string | null;
+  channels: number | null;
+  copyCompatible: boolean;
+}
+
 export interface MuxAudioSource {
   url: string;
   headers?: Record<string, string>;
   trackIndex: number | null;
   filename?: string;
   durationSec?: number;
+  /** Confirmed track quality, used to recompute the audio transcode plan on failover. */
+  quality?: MuxAudioQuality;
 }
 
 export interface MuxVideoSource {
@@ -3186,6 +3421,10 @@ export interface MuxPair {
   backupVideos?: MuxVideoSource[];
   /** Suspicious duration gap: playback must confirm sync before serving at offset 0. */
   requireSyncConfirm?: boolean;
+  /** Audio-only transcode plan when no TS-copy-compatible donor won. */
+  audioTranscode?: MuxAudioTranscode;
+  /** Optional copy-compatible original-language audio track from the winning video (single-TS dual-audio). */
+  secondaryAudio?: MuxSecondaryAudio;
 }
 
 export interface StreamMergeOptions extends StreamMergePoolOptions {
@@ -3197,6 +3436,8 @@ export interface StreamMergeOptions extends StreamMergePoolOptions {
   trustedAudioAddons?: string[];
   /** Keep the caller's (Sorter) video order instead of re-scoring candidates. */
   preserveVideoOrder?: boolean;
+  /** Opt-in: map a copy-compatible original-language audio track from the video as second audio PID in the same TS segment. */
+  includeOriginalAudio?: boolean;
   /** Start probing up to 3 plausible target-language audio candidates while video probes run. */
   parallelAudioPrewarm?: boolean;
   /** List-wait budget (ms) so selection can settle early instead of missing the first response. */
@@ -3353,12 +3594,14 @@ function collectBackupAudios(
     seen.add(entry.audio.url);
     seen.add(effectiveUrl);
     const dur = entry.probe.duration ?? streamDurationSeconds(entry.audio);
+    const quality = audioSourceQuality(entry.probe.quality);
     const item: MuxAudioSource = {
       url: effectiveUrl,
       headers: entry.audio.requestHeaders ?? entry.audio.responseHeaders,
       trackIndex: entry.probe.index,
       filename: entry.audio.filename,
       ...(dur !== undefined ? { durationSec: dur } : {}),
+      ...(quality ? { quality } : {}),
     };
     const origin = probeOrigin(entry.audio.url) ?? probeOrigin(effectiveUrl);
     if (primaryOrigin && origin && origin === primaryOrigin) {
@@ -3648,15 +3891,26 @@ async function selectMuxPairWithProbe(
         (value) => {
           prewarmResolved.set(audio.url!, value);
         },
-        () => {}
+        () => {
+          if (prewarmInFlight.get(audio.url!) === p) {
+            prewarmInFlight.delete(audio.url!);
+          }
+        }
       );
     }
   }
+  const abortPrewarm = () => {
+    prewarmInFlight.clear();
+    prewarmController?.abort();
+  };
   const probeAudioTrack = (
     audio: ParsedStream,
     signal?: AbortSignal
   ): Promise<AudioTrackProbe> => {
-    const existing = audio.url ? prewarmInFlight.get(audio.url) : undefined;
+    const existing =
+      audio.url && !prewarmController?.signal.aborted
+        ? prewarmInFlight.get(audio.url)
+        : undefined;
     if (existing) {
       if (!signal) return existing;
       if (signal.aborted) {
@@ -3826,6 +4080,15 @@ async function selectMuxPairWithProbe(
         videoResolvedUrl && videoResolvedUrl !== video.url
           ? { ...video, url: videoResolvedUrl }
           : video;
+      const selfAudioTranscode = resolveAudioTranscode(selfAudio.result.quality);
+      const selfSecondaryAudio = options.includeOriginalAudio
+        ? pickSecondaryOriginalAudio(
+            video.url,
+            selfAudio.result.language,
+            selfAudio.result.index,
+            true
+          )
+        : undefined;
       logger.debug(
         {
           videoUrl: makeUrlLogSafe(video.url!),
@@ -3842,6 +4105,8 @@ async function selectMuxPairWithProbe(
         audioTrackIndex: selfAudio.result.index,
         audioLanguage: selfAudio.result.language,
         ...(videoHeight !== undefined ? { videoHeight } : {}),
+        ...(selfAudioTranscode ? { audioTranscode: selfAudioTranscode } : {}),
+        ...(selfSecondaryAudio ? { secondaryAudio: selfSecondaryAudio } : {}),
       };
     }
   }
@@ -3863,7 +4128,8 @@ async function selectMuxPairWithProbe(
       selfAudio.result.index !== null &&
       selfAudio.result.language !== null &&
       !selfAudio.result.assumed &&
-      selfQuality?.copyCompatible !== false
+      (selfQuality?.copyCompatible !== false ||
+        isTranscodableAudioCodec(selfQuality?.codec))
     ) {
       selfAudioSeed = {
         ...selfAudio.result,
@@ -4132,10 +4398,13 @@ async function selectMuxPairWithProbe(
       const durB = resB?.status === 'fulfilled' ? (resB.value.duration ?? streamDurationSeconds(b)) : streamDurationSeconds(b);
       const cA = durationCloseness(durA, videoDurationSec);
       const cB = durationCloseness(durB, videoDurationSec);
+      const copyA = probeQualityOf(a)?.copyCompatible === false ? 1 : 0;
+      const copyB = probeQualityOf(b)?.copyCompatible === false ? 1 : 0;
       if (bestOfBoth) {
         const assumedA = probeQualityOf(a)?.assumed ? 1 : 0;
         const assumedB = probeQualityOf(b)?.assumed ? 1 : 0;
         return (
+          copyA - copyB ||
           assumedA - assumedB ||
           cA.tier - cB.tier ||
           compareScores(
@@ -4149,7 +4418,13 @@ async function selectMuxPairWithProbe(
       }
       const qA = audioChannelQuality(a);
       const qB = audioChannelQuality(b);
-      return cA.tier - cB.tier || cA.diff - cB.diff || qB - qA || audioRanked.indexOf(a) - audioRanked.indexOf(b);
+      return (
+        copyA - copyB ||
+        cA.tier - cB.tier ||
+        cA.diff - cB.diff ||
+        qB - qA ||
+        audioRanked.indexOf(a) - audioRanked.indexOf(b)
+      );
     })[0]!;
   };
 
@@ -4278,7 +4553,9 @@ async function selectMuxPairWithProbe(
           if (!fpsBad) {
             const limitDiff = exceedsAudioDurationLimit(audioDur, videoDurationSec, Boolean(value.assumed));
             const incompatible =
-              bestOfBoth && value.quality?.copyCompatible === false;
+              bestOfBoth &&
+              value.quality?.copyCompatible === false &&
+              !isTranscodableAudioCodec(value.quality.codec);
             if (incompatible) {
               recordAudioCircuitOnce(audio, null);
             } else if (limitDiff === null) {
@@ -4323,7 +4600,8 @@ async function selectMuxPairWithProbe(
   };
 
   const tryFill = () => {
-    while (inFlight.size < PROBE_CANDIDATES && audioCandidatesAttempted < MAX_PROBE_CANDIDATES) {
+    const maxProbeCandidates = muxMaxProbeCandidates();
+    while (inFlight.size < PROBE_CANDIDATES && audioCandidatesAttempted < maxProbeCandidates) {
       const isDeferredAudio = (s: ParsedStream) => {
         const o = s.url ? probeOrigin(s.url) : null;
         return o !== null && isProbeOriginDeferred('audio', o);
@@ -4369,7 +4647,7 @@ async function selectMuxPairWithProbe(
 
   // Once a winner is settled, abort prewarm and bound draining discarded probes so a slow/hung origin cannot stall selection.
   if (settledWinner) {
-    prewarmController?.abort();
+    abortPrewarm();
     if (inFlight.size > 0) {
       let drainTimer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
@@ -4529,7 +4807,8 @@ async function selectMuxPairWithProbe(
     if (
       bestOfBoth &&
       audioTrack.quality &&
-      !audioTrack.quality.copyCompatible
+      !audioTrack.quality.copyCompatible &&
+      !isTranscodableAudioCodec(audioTrack.quality.codec)
     ) {
       recordAudioCircuitOnce(audio, null);
       audioFailures.push({
@@ -4656,6 +4935,7 @@ async function selectMuxPairWithProbe(
       // If the audio addon redirected to an ephemeral signed URL (e.g. duckdns token),
       // keep the original addon URL as first backup so playback can re-resolve on 400/403.
       const audioDurationSec = audioTrack.duration ?? streamDurationSeconds(winner);
+      const winnerQuality = audioSourceQuality(audioTrack.quality);
       const originalAudioBackup: MuxAudioSource[] =
         audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url && winner.url
           ? [{
@@ -4663,6 +4943,7 @@ async function selectMuxPairWithProbe(
               headers: winner.requestHeaders ?? winner.responseHeaders,
               trackIndex: audioTrack.index!,
               ...(audioDurationSec !== undefined ? { durationSec: audioDurationSec } : {}),
+              ...(winnerQuality ? { quality: winnerQuality } : {}),
             }]
           : [];
       const backupAudios = [...originalAudioBackup, ...(outcome.backupAudios ?? [])];
@@ -4678,6 +4959,17 @@ async function selectMuxPairWithProbe(
         videoDurationSec !== undefined &&
         audioDurationSec !== undefined &&
         Math.abs(videoDurationSec - audioDurationSec) > SUSPICIOUS_SYNC_GAP_S;
+      const audioTranscode = resolveAudioTranscode(audioTrack.quality);
+      const secondaryAudio = options.includeOriginalAudio
+        ? pickSecondaryOriginalAudio(
+            selectedVideo.url,
+            audioTrack.language!,
+            audioTrack.index!,
+            winner === selectedVideo ||
+              (audioTrack.resolvedUrl ?? winner.url) ===
+                (selectedVideoUrl ?? selectedVideo.url)
+          )
+        : undefined;
       return {
         video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url ? { ...winner, url: audioTrack.resolvedUrl } : winner,
@@ -4689,6 +4981,8 @@ async function selectMuxPairWithProbe(
         ...(videoDurationSec !== undefined ? { videoDurationSec } : {}),
         ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
         ...(requireSyncConfirm ? { requireSyncConfirm: true } : {}),
+        ...(audioTranscode ? { audioTranscode } : {}),
+        ...(secondaryAudio ? { secondaryAudio } : {}),
         ...(backupAudios.length > 0 ? { backupAudios } : {}),
         ...(originalVideoBackup.length > 0 ? { backupVideos: originalVideoBackup } : {}),
       };
@@ -4736,7 +5030,13 @@ async function selectMuxPairWithProbe(
     const byUrl = new Map<string, number>();
     for (const entry of durationMismatchAudios) {
       if (entry.probe.index === null || entry.probe.language === null) continue;
-      if (bestOfBoth && entry.probe.quality?.copyCompatible === false) continue;
+      if (
+        bestOfBoth &&
+        entry.probe.quality?.copyCompatible === false &&
+        !isTranscodableAudioCodec(entry.probe.quality.codec)
+      ) {
+        continue;
+      }
       const dur = entry.probe.duration ?? streamDurationSeconds(entry.audio);
       if (dur === undefined) continue;
       const u = entry.probe.resolvedUrl ?? entry.audio.url!;
@@ -4813,16 +5113,80 @@ async function selectMuxPairWithProbe(
   diag.emit('no_audio');
   return null;
   } finally {
-    prewarmController?.abort();
+    abortPrewarm();
   }
 }
 
 type PendingMuxSelection = { selection: MuxPair | null } | { error: Error };
 
+function pickSecondaryOriginalAudio(
+  videoUrl: string | undefined,
+  primaryAudioLanguage: string,
+  primaryAudioTrackIndex: number,
+  isSelfAudio: boolean
+): MuxSecondaryAudio | undefined {
+  if (!videoUrl) return undefined;
+  // HLS video inputs are replaced by a generated segment window (input 0), so
+  // `0:a:<track>` no longer refers to the original playlist's audio streams.
+  if (probeHlsUrlCache.has(videoUrl)) return undefined;
+  const info = probeMediaInfoCache.get(videoUrl);
+  if (!info?.tracks?.length) return undefined;
+  const audios = info.tracks.filter(
+    (track): track is ProbedAudioTrack => track.type === 'audio'
+  );
+  if (audios.length === 0) return undefined;
+  if (
+    isSelfAudio &&
+    (!Number.isInteger(primaryAudioTrackIndex) ||
+      primaryAudioTrackIndex < 0 ||
+      primaryAudioTrackIndex >= audios.length)
+  ) {
+    return undefined;
+  }
+  const candidates = audios
+    .map((track, relativeIndex) => ({
+      track,
+      relativeIndex,
+      quality: buildAudioTrackQuality(track),
+    }))
+    .filter(({ relativeIndex, track, quality }) => {
+      if (!quality.copyCompatible || quality.commentary || quality.forced) {
+        return false;
+      }
+      if (isSelfAudio && relativeIndex === primaryAudioTrackIndex) {
+        return false;
+      }
+      if (track.language && languageMatches(track.language, primaryAudioLanguage)) {
+        return false;
+      }
+      return true;
+    });
+  if (candidates.length === 0) return undefined;
+  candidates.sort((a, b) => {
+    const langA = (a.track.language ?? '').toLowerCase();
+    const langB = (b.track.language ?? '').toLowerCase();
+    const origA = /^eng|^en\b|english/.test(langA) ? 1 : 0;
+    const origB = /^eng|^en\b|english/.test(langB) ? 1 : 0;
+    return (
+      origB - origA ||
+      (b.quality.default ? 1 : 0) - (a.quality.default ? 1 : 0) ||
+      audioCodecTier(b.quality) - audioCodecTier(a.quality) ||
+      (b.quality.channels ?? 0) - (a.quality.channels ?? 0)
+    );
+  });
+  const chosen = candidates[0]!;
+  return {
+    trackIndex: chosen.relativeIndex,
+    ...(chosen.track.language ? { language: chosen.track.language } : {}),
+  };
+}
+
 interface MuxSession {
   videoUrl: string;
   audioUrl: string;
   audioTrackIndex: number | null;
+  audioLanguage?: string;
+  secondaryAudio?: MuxSecondaryAudio;
   videoHeaders?: Record<string, string>;
   audioHeaders?: Record<string, string>;
   videoDurationSec?: number;
@@ -4835,6 +5199,8 @@ interface MuxSession {
   backupVideos?: MuxVideoSource[];
   /** Suspicious duration gap: playback must confirm sync before serving at offset 0. */
   requireSyncConfirm?: boolean;
+  /** Audio-only transcode plan when no TS-copy-compatible donor won. */
+  audioTranscode?: MuxAudioTranscode;
   createdAt: number;
   /** When the lazy selection factory last started probing (route wait budget). */
   selectionStartedAt?: number;
@@ -4996,18 +5362,22 @@ export class MuxRegistry {
       video,
       audio,
       audioTrackIndex,
+      audioLanguage,
       videoHeight,
       videoDurationSec,
       audioDurationSec,
       backupAudios,
       backupVideos,
       requireSyncConfirm,
+      audioTranscode,
+      secondaryAudio,
     } = result.selection;
     session.videoUrl = video.url!;
     session.audioUrl = audio.url!;
     session.videoHeaders = video.requestHeaders ?? video.responseHeaders;
     session.audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
     session.audioTrackIndex = audioTrackIndex;
+    session.audioLanguage = audioLanguage;
     session.videoDurationSec = videoDurationSec;
     session.audioDurationSec = audioDurationSec;
     session.videoFilename = video.filename;
@@ -5015,14 +5385,17 @@ export class MuxRegistry {
     session.backupAudios = backupAudios;
     session.backupVideos = backupVideos;
     session.requireSyncConfirm = requireSyncConfirm;
+    session.audioTranscode = audioTranscode;
+    session.secondaryAudio = secondaryAudio;
     if (session.streamMerge) {
       const height = videoHeight ?? namedResolution(video);
-      if (height > 0) {
-        session.streamMerge = {
-          ...session.streamMerge,
-          playbackQualityTier: capacityQualityTierForHeight(height),
-        };
-      }
+      session.streamMerge = {
+        ...session.streamMerge,
+        ...(height > 0
+          ? { playbackQualityTier: capacityQualityTierForHeight(height) }
+          : {}),
+        audioTranscode: Boolean(audioTranscode),
+      };
     }
     delete session.pending;
     delete session.factory;

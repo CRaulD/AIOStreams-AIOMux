@@ -8,6 +8,7 @@ import {
 } from './capacity-guard.js';
 import type { CapacityHardwareProbe } from './capacity-probe.js';
 import {
+  capacityCostForPreset,
   estimatePresetFitsNow,
   presetEquivalentSessions,
 } from '../utils/capacity-model.js';
@@ -319,6 +320,42 @@ describe('capacity guard', () => {
     });
     assert.equal(fastUhd.ok, false);
     if (!fastUhd.ok) assert.equal(fastUhd.code, 'server_cpu');
+  });
+
+  it('charges audio-transcode CPU only for playbacks that opt in', () => {
+    capacityGuard.setProbeForTesting(fakeProbe());
+    const budget = capacityGuard.snapshot().budget;
+    const baseWeight = capacityGuard.presetWeight(balanced);
+    const transcodeWeight = capacityGuard.presetWeight(balanced, {
+      audioTranscode: true,
+    });
+    assert.equal(baseWeight, 1);
+    assert.ok(Math.abs(transcodeWeight - 1.24) < 1e-9);
+    assert.ok(
+      Math.abs(
+        transcodeWeight -
+          presetEquivalentSessions(balanced, { budget, audioTranscode: true })
+      ) < 1e-9
+    );
+    const baseCost = capacityCostForPreset(balanced, '1080p');
+    const transcodeCost = capacityCostForPreset(balanced, '1080p', {
+      audioTranscode: true,
+    });
+    assert.ok(Math.abs(transcodeCost.cpu - baseCost.cpu - 0.12) < 1e-9);
+
+    const plain = capacityGuard.acquirePlayback(balanced);
+    assert.equal(plain.ok, true);
+    if (!plain.ok) return;
+    assert.equal(plain.weight, baseWeight);
+    plain.lease.release();
+
+    const transcode = capacityGuard.acquirePlayback(balanced, {
+      audioTranscode: true,
+    });
+    assert.equal(transcode.ok, true);
+    if (!transcode.ok) return;
+    assert.equal(transcode.weight, transcodeWeight);
+    transcode.lease.release();
   });
 
   it('tracks selection/probing load separately from playback load', () => {

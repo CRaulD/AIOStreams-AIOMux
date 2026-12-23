@@ -88,6 +88,12 @@ export const NAV: DashboardNavItem[] = [
     desc: 'Probed tracks & sources',
   },
   {
+    label: 'AIOMux',
+    href: '/dashboard/aiomux',
+    icon: BiPlayCircle,
+    desc: 'Live HLS, circuits & sync cache',
+  },
+  {
     label: 'Reports',
     href: '/dashboard/reports',
     icon: BiBug,

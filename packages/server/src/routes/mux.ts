@@ -7,6 +7,7 @@ import {
   makeUrlLogSafe,
   muxRegistry,
   openProbedInput,
+  resolveAudioTranscode,
   withHlsVideoProxy,
   withLoopbackUrl,
   buildHlsPlaylist,
@@ -16,10 +17,14 @@ import {
   isSyncIncompatibleError,
   MUX_SYNC_INCOMPATIBLE_CODE,
   generateHlsSegment,
+  muxHlsBackgroundReadRate,
   muxHlsCacheDir,
   muxHlsCacheMaxBytes,
+  muxHlsIdleCloseMs,
   muxHlsPrefetch,
   muxHlsPrefetchAhead,
+  muxHlsSyncWaitMs,
+  STREAM_MERGE_HLS_FOLLOW_WINDOW_SECONDS,
   streamMergeBestOfBothEnabled,
   streamMergeSelectionTimeoutMs,
   capacityGuard,
@@ -95,6 +100,23 @@ function markPromotion(session: MuxSession, role: InputRole): void {
   roles.add(role);
 }
 
+function validatePromotedSecondaryAudio(session: MuxSession): void {
+  const secondary = session.secondaryAudio;
+  if (!secondary) return;
+  if (!Number.isInteger(secondary.trackIndex) || secondary.trackIndex < 0) {
+    delete session.secondaryAudio;
+    return;
+  }
+  // When video and audio resolve to the same file, both mappings point at the
+  // same audio stream list; a duplicate track would emit the same PID twice.
+  if (
+    urlContentIdentity(session.audioUrl) === urlContentIdentity(session.videoUrl) &&
+    session.audioTrackIndex === secondary.trackIndex
+  ) {
+    delete session.secondaryAudio;
+  }
+}
+
 function promoteBackupAudio(
   session: MuxSession,
   reason: string,
@@ -109,6 +131,19 @@ function promoteBackupAudio(
   session.audioDurationSec = next.durationSec;
   // Keep the cache/sync key tied to the promoted donor when it is known.
   if (next.filename) session.audioFilename = next.filename;
+  // The promoted donor has its own codec; never keep the old donor's plan.
+  const audioTranscode = next.quality
+    ? resolveAudioTranscode(next.quality)
+    : undefined;
+  if (audioTranscode) session.audioTranscode = audioTranscode;
+  else delete session.audioTranscode;
+  if (session.streamMerge) {
+    session.streamMerge = {
+      ...session.streamMerge,
+      audioTranscode: Boolean(audioTranscode),
+    };
+  }
+  validatePromotedSecondaryAudio(session);
   markPromotion(session, 'audio');
   logger.warn(
     { sessionId, reason, filename: String(filename), role: 'audio' },
@@ -127,6 +162,8 @@ function promoteBackupVideo(
   if (!next) return false;
   session.videoUrl = next.url;
   session.videoHeaders = next.headers;
+  // Secondary audio was chosen from the previous video's track list.
+  delete session.secondaryAudio;
   markPromotion(session, 'video');
   logger.warn(
     { sessionId, reason, filename: String(filename), role: 'video' },
@@ -589,39 +626,11 @@ function hlsError(
  * complete VOD playlist built from the container index, so it is independent
  * of how far the background worker has got; segments follow seeks on demand.
  */
-const HLS_FOLLOW_WINDOW_SECONDS = 180;
-/**
- * Pace the background remux worker to just ahead of playback. Generating the
- * whole window at full CDN speed saturated both VM CPUs (+ disk writeback) and
- * starved foreground segment delivery from ~280 Mbps down to ~15-25 Mbps.
- */
-const HLS_FOLLOW_BACKGROUND_READRATE = 1.5;
-/**
- * ffmpeg counts the keyframe pre-roll of a cold `-ss` seek against readrate, so
- * 1.5x stretches a ~10s resume segment to ~15-20s before its first byte lands
- * (past the player's 15s read timeout). Best-of-both opens resume at arbitrary
- * positions more often, so use the top of the supported range there; the flag
- * keeps the validated legacy pacing as the default fallback.
- */
-const HLS_FOLLOW_BACKGROUND_READRATE_BEST_OF_BOTH = 4;
 const HLS_SWEEP_MS = 5_000;
-// An abandoned player (zapping to another title) must release its worker fast
-// so the next cold start does not compete with a dead session's ffmpeg.
-const HLS_FOLLOW_IDLE_CLOSE_MS = 20_000;
 const HLS_SEGMENT_TRANSIENT_RETRIES = 3;
 const HOLD_POLL_MS = 500;
 const HOLD_DEFAULT_MIN_SECONDS = 190;
 const HOLD_DEFAULT_MAX_MS = 150_000;
-
-function routeEnvPositiveMs(name: string, fallback: number): number {
-  const raw = process.env[name]?.trim();
-  if (!raw || !/^\d+$/.test(raw)) return fallback;
-  const value = Number(raw);
-  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
-}
-
-const HLS_SYNC_WAIT_BEST_OF_BOTH_MS = 14_000;
-const HLS_SYNC_WAIT_MAX_MS = 14_000;
 /**
  * The listing-side warm preload (`?warm=1`, 30s fetch budget) is not tied to
  * the player's startup watchdog, so it can hold longer than the first-click
@@ -637,39 +646,15 @@ const HLS_WARM_PRELOAD_SYNC_WAIT_MS = 21_000;
  * ~20s startup watchdog.
  */
 export function hlsFirstPlaySyncWaitMs(): number | undefined {
-  if (!streamMergeBestOfBothEnabled()) return undefined;
-  const raw = process.env.MUX_HLS_SYNC_WAIT_MS?.trim();
-  if (!raw) return HLS_SYNC_WAIT_BEST_OF_BOTH_MS;
-  if (!/^\d+$/.test(raw)) {
-    logger.warn(
-      { value: '<invalid>' },
-      'invalid MUX_HLS_SYNC_WAIT_MS; using default'
-    );
-    return HLS_SYNC_WAIT_BEST_OF_BOTH_MS;
-  }
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value)) return HLS_SYNC_WAIT_BEST_OF_BOTH_MS;
-  if (value === 0) return undefined;
-  return Math.min(value, HLS_SYNC_WAIT_MAX_MS);
+  return muxHlsSyncWaitMs();
 }
 
 function hlsIdleCloseMs(): number {
-  return routeEnvPositiveMs('MUX_HLS_IDLE_CLOSE_MS', HLS_FOLLOW_IDLE_CLOSE_MS);
+  return muxHlsIdleCloseMs();
 }
 
 export function hlsFollowBackgroundReadRate(): number {
-  const fallback = streamMergeBestOfBothEnabled()
-    ? HLS_FOLLOW_BACKGROUND_READRATE_BEST_OF_BOTH
-    : HLS_FOLLOW_BACKGROUND_READRATE;
-  const raw = process.env.MUX_HLS_BACKGROUND_READRATE?.trim();
-  if (!raw) return fallback;
-  const value = Number(raw);
-  if (Number.isFinite(value) && value >= 1 && value <= 4) return value;
-  logger.warn(
-    { value: '<invalid>' },
-    'invalid MUX_HLS_BACKGROUND_READRATE; using default'
-  );
-  return fallback;
+  return muxHlsBackgroundReadRate();
 }
 
 export interface FollowSeekHlsTuning {
@@ -708,7 +693,7 @@ export function followSeekTuningForSession(
     prefetch: muxHlsPrefetch(),
     prefetchAhead: muxHlsPrefetchAhead(),
     background: true,
-    backgroundSeconds: HLS_FOLLOW_WINDOW_SECONDS,
+    backgroundSeconds: STREAM_MERGE_HLS_FOLLOW_WINDOW_SECONDS,
     backgroundReadRate: hlsFollowBackgroundReadRate(),
   };
 }
@@ -758,6 +743,8 @@ async function ensureHlsPlaybackLease(
     sessionId,
     presetId: session.streamMerge?.presetId,
     qualityTier: session.streamMerge?.playbackQualityTier,
+    audioTranscode:
+      session.streamMerge?.audioTranscode ?? Boolean(session.audioTranscode),
   });
   if (!admission.ok) {
     logger.warn(
@@ -927,6 +914,15 @@ async function getOrOpenFollowSeekSession(
             audioTrackIndex: session.audioTrackIndex,
             audioDurationSec: session.audioDurationSec,
             requireSyncConfirm: session.requireSyncConfirm,
+            ...(session.audioTranscode
+              ? { audioTranscode: session.audioTranscode }
+              : {}),
+            ...(session.secondaryAudio
+              ? { secondaryAudio: session.secondaryAudio }
+              : {}),
+            ...(session.audioLanguage
+              ? { primaryAudioLanguage: session.audioLanguage }
+              : {}),
             syncCacheKey: buildSyncCacheKey(session),
             cacheDirKey: buildFollowHlsCacheKey(session),
             cacheRoot: hlsFollowCacheDir,
@@ -1127,6 +1123,43 @@ export function activeHlsFollowSessionCount(): number {
 /** Test/diagnostic hook: number of follow-seek opens currently in flight. */
 export function activeHlsFollowOpeningCount(): number {
   return hlsFollowOpening.size;
+}
+
+export interface ActiveHlsFollowSessionSummary {
+  sessionId: string;
+  createdAt: number;
+  lastActivityAt: number;
+  audioDurationSec?: number;
+  videoDurationSec?: number;
+  requireSyncConfirm: boolean;
+  audioTranscode: boolean;
+  hasSecondaryAudio: boolean;
+  stats: ReturnType<HlsSession['stats']>;
+}
+
+/** Sanitized snapshot of active follow-seek HLS sessions for admin diagnostics (no URLs, tokens, or headers). */
+export function listActiveHlsFollowSessions(): ActiveHlsFollowSessionSummary[] {
+  const rows: ActiveHlsFollowSessionSummary[] = [];
+  for (const [sessionId, hls] of hlsFollowSessions.entries()) {
+    const session = muxRegistry.peek(sessionId);
+    const stats = hls.stats();
+    rows.push({
+      sessionId,
+      createdAt: session?.createdAt ?? 0,
+      lastActivityAt: hlsFollowActivity.get(sessionId)?.lastActivity ?? 0,
+      ...(session?.audioDurationSec !== undefined
+        ? { audioDurationSec: session.audioDurationSec }
+        : {}),
+      ...(session?.videoDurationSec !== undefined
+        ? { videoDurationSec: session.videoDurationSec }
+        : {}),
+      requireSyncConfirm: session?.requireSyncConfirm === true,
+      audioTranscode: stats.audioTranscode === true,
+      hasSecondaryAudio: stats.hasSecondaryAudio === true,
+      stats,
+    });
+  }
+  return rows.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
 }
 
 /** Shutdown/test hook: close every live session, including in-flight openings. */

@@ -723,6 +723,87 @@ it('promotes at most one backup per role per session and never touches the other
   assert.equal(session.backupVideos.length, 1);
 });
 
+it('recomputes audio transcode and validates secondary audio when backup audio is promoted', () => {
+  const id = createSession(
+    'https://cdn.example/video.mkv',
+    'https://cdn.example/audio-old.flac'
+  );
+  const session = muxRegistry.get(id)!;
+  session.audioTrackIndex = 0;
+  session.audioTranscode = { codec: 'aac', bitrate: '192k', channels: 2 };
+  session.secondaryAudio = { trackIndex: 1, language: 'eng' };
+  session.streamMerge = { ...presetSnapshot({}), audioTranscode: true };
+  session.backupAudios = [
+    {
+      url: 'https://cdn.example/audio-copy.m4a',
+      trackIndex: 0,
+      quality: { codec: 'aac', channels: 2, copyCompatible: true },
+    },
+  ];
+  const audioError = Object.assign(new Error('audio 404'), { role: 'audio' });
+  assert.equal(tryPromoteBackup(session, audioError, id, 1), true);
+  assert.equal(session.audioTranscode, undefined);
+  assert.equal(session.streamMerge?.audioTranscode, false);
+  assert.deepEqual(session.secondaryAudio, { trackIndex: 1, language: 'eng' });
+
+  const collisionId = createSession(
+    'https://cdn.example/video.mkv',
+    'https://cdn.example/audio-old.m4a'
+  );
+  const collision = muxRegistry.get(collisionId)!;
+  collision.audioTrackIndex = 0;
+  collision.secondaryAudio = { trackIndex: 1, language: 'eng' };
+  collision.streamMerge = { ...presetSnapshot({}), audioTranscode: false };
+  collision.backupAudios = [
+    {
+      url: 'https://cdn.example/video.mkv?token=rotated',
+      trackIndex: 1,
+      quality: { codec: 'flac', channels: 6, copyCompatible: false },
+    },
+  ];
+  assert.equal(
+    tryPromoteBackup(
+      collision,
+      Object.assign(new Error('audio 404'), { role: 'audio' }),
+      collisionId,
+      1
+    ),
+    true
+  );
+  assert.deepEqual(collision.audioTranscode, {
+    codec: 'eac3',
+    bitrate: '448k',
+    channels: 6,
+  });
+  assert.equal(collision.streamMerge?.audioTranscode, true);
+  assert.equal(collision.audioTrackIndex, 1);
+  assert.equal(collision.audioUrl, 'https://cdn.example/video.mkv?token=rotated');
+  assert.equal(collision.secondaryAudio, undefined);
+});
+
+it('clears secondary audio when the winning video is promoted', () => {
+  const id = createSession(
+    'https://cdn.example/video-old.mkv',
+    'https://cdn.example/audio.m4a'
+  );
+  const session = muxRegistry.get(id)!;
+  session.secondaryAudio = { trackIndex: 1, language: 'eng' };
+  session.backupVideos = [
+    { url: 'https://cdn.example/video-backup.mkv' },
+  ];
+  assert.equal(
+    tryPromoteBackup(
+      session,
+      Object.assign(new Error('video 404'), { role: 'video' }),
+      id,
+      1
+    ),
+    true
+  );
+  assert.equal(session.videoUrl, 'https://cdn.example/video-backup.mkv');
+  assert.equal(session.secondaryAudio, undefined);
+});
+
 it('walks the whole audio backup queue on sync-incompatible donors only', async () => {
   const { MUX_SYNC_INCOMPATIBLE_CODE } = await import('@aiostreams/core');
   const id = createSession(

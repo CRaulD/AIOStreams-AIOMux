@@ -1,0 +1,165 @@
+import path from 'node:path';
+import { createLogger } from '../utils/index.js';
+
+const logger = createLogger('mux');
+
+export const DEFAULT_HLS_CACHE_MAX_BYTES = 5 * 1024 ** 3;
+export const STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS = 14_000;
+export const STREAM_MERGE_HLS_SYNC_WAIT_MAX_MS = 14_000;
+export const STREAM_MERGE_HLS_FOLLOW_WINDOW_SECONDS = 180;
+export const STREAM_MERGE_HLS_IDLE_CLOSE_DEFAULT_MS = 20_000;
+export const STREAM_MERGE_HLS_BACKGROUND_READRATE_DEFAULT = 1.5;
+export const STREAM_MERGE_HLS_BACKGROUND_READRATE_BEST_OF_BOTH = 4;
+export const AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT = 9;
+const AIOMUX_MAX_PROBE_CANDIDATES_MIN = 1;
+const AIOMUX_MAX_PROBE_CANDIDATES_MAX = 12;
+
+export function envPositiveMs(
+  name: string,
+  fallback: number,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+/**
+ * Opt-in selector for the best confirmed video + best confirmed audio
+ * (independent roles, strict filters first and per-role fallback). Off by
+ * default so the validated selection path stays the default.
+ */
+export function streamMergeBestOfBothEnabled(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return env.STREAM_MERGE_BEST_OF_BOTH === '1';
+}
+
+/** Opt-in switch for the HLS session manager (`./hls-session.js`). */
+export function muxHlsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.MUX_HLS_ENABLED === '1';
+}
+
+export function muxHlsPrefetch(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.MUX_HLS_PREFETCH === '1';
+}
+
+export function muxHlsCacheDir(env: NodeJS.ProcessEnv = process.env): string {
+  return path.resolve(
+    env.MUX_HLS_CACHE_DIR || path.join(process.cwd(), 'data', 'mux-hls-cache')
+  );
+}
+
+export function muxHlsCacheMaxBytes(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.MUX_HLS_CACHE_MAX_BYTES?.trim();
+  if (!raw) return DEFAULT_HLS_CACHE_MAX_BYTES;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value <= 0) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid MUX_HLS_CACHE_MAX_BYTES; using default'
+    );
+    return DEFAULT_HLS_CACHE_MAX_BYTES;
+  }
+  return value;
+}
+
+export function muxHlsPrefetchAhead(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.MUX_HLS_PREFETCH_AHEAD?.trim();
+  if (!raw) return 1;
+  if (/^[1-4]$/.test(raw)) return Number(raw);
+  logger.warn(
+    { value: '<invalid>' },
+    'invalid MUX_HLS_PREFETCH_AHEAD; using default'
+  );
+  return 1;
+}
+
+/**
+ * First-open sync budget for best-of-both sessions. Legacy/off keeps the
+ * session default 2s critical wait. MUX_HLS_SYNC_WAIT_MS=0 restores that
+ * fallback; values are capped so index + detection stay under the player's
+ * ~20s startup watchdog.
+ */
+export function muxHlsSyncWaitMs(
+  env: NodeJS.ProcessEnv = process.env
+): number | undefined {
+  if (!streamMergeBestOfBothEnabled(env)) return undefined;
+  const raw = env.MUX_HLS_SYNC_WAIT_MS?.trim();
+  if (!raw) return STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS;
+  if (!/^\d+$/.test(raw)) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid MUX_HLS_SYNC_WAIT_MS; using default'
+    );
+    return STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS;
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    return STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS;
+  }
+  if (value === 0) return undefined;
+  return Math.min(value, STREAM_MERGE_HLS_SYNC_WAIT_MAX_MS);
+}
+
+export function muxHlsIdleCloseMs(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  return envPositiveMs(
+    'MUX_HLS_IDLE_CLOSE_MS',
+    STREAM_MERGE_HLS_IDLE_CLOSE_DEFAULT_MS,
+    env
+  );
+}
+
+export function muxHlsBackgroundReadRate(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const fallback = streamMergeBestOfBothEnabled(env)
+    ? STREAM_MERGE_HLS_BACKGROUND_READRATE_BEST_OF_BOTH
+    : STREAM_MERGE_HLS_BACKGROUND_READRATE_DEFAULT;
+  const raw = env.MUX_HLS_BACKGROUND_READRATE?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (Number.isFinite(value) && value >= 1 && value <= 4) return value;
+  logger.warn(
+    { value: '<invalid>' },
+    'invalid MUX_HLS_BACKGROUND_READRATE; using default'
+  );
+  return fallback;
+}
+
+/**
+ * Bounded per-role probe candidate cap. Optional server-side env knob
+ * (`AIOMUX_MAX_PROBE_CANDIDATES`), clamped to `[1, 12]` with default `9`.
+ */
+export function muxMaxProbeCandidates(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.AIOMUX_MAX_PROBE_CANDIDATES?.trim();
+  if (!raw) return AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT;
+  if (!/^-?\d+$/.test(raw)) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid AIOMUX_MAX_PROBE_CANDIDATES; using default'
+    );
+    return AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT;
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid AIOMUX_MAX_PROBE_CANDIDATES; using default'
+    );
+    return AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT;
+  }
+  return Math.min(
+    AIOMUX_MAX_PROBE_CANDIDATES_MAX,
+    Math.max(AIOMUX_MAX_PROBE_CANDIDATES_MIN, value)
+  );
+}

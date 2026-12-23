@@ -13,7 +13,11 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHlsSession } from './hls-session.js';
-import { detectDubOffsetSec } from './audio-sync.js';
+import {
+  _audioSyncTestConstants,
+  detectDubOffsetSec,
+  hasStrictCrossFileConsensus,
+} from './audio-sync.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
 
@@ -640,6 +644,196 @@ describe('dubbed audio track auto-sync', () => {
       );
     } finally {
       await session.close();
+    }
+  });
+
+  it('cross-file: detects offset between mono-track dub donor and separate reference file', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-cross-sync-'));
+    try {
+      const durationSec = 35;
+      const refTrack = makeMusicBed(durationSec, 707);
+      const dubBase = makeMusicBed(durationSec, 707);
+      addCenterDialogue(refTrack, durationSec, 708, 125);
+      addCenterDialogue(dubBase, durationSec, 709, 210);
+      const dubTrack = shiftTracks(dubBase, 0.35);
+      const refWav = join(tmp, 'cross-ref.wav');
+      const dubWav = join(tmp, 'cross-dub.wav');
+      const refMkv = join(tmp, 'cross-ref.mkv');
+      const dubMkv = join(tmp, 'cross-dub.mkv');
+      writeStereoWav(refWav, refTrack);
+      writeStereoWav(dubWav, dubTrack);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', refWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng', refMkv,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', dubWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=por', dubMkv,
+      ]);
+
+      const result = await detectDubOffsetSec({
+        audioUrl: dubMkv,
+        audioTrackIndex: 0,
+        referenceUrl: refMkv,
+        durationSec,
+      });
+      assert.ok(result, 'expected cross-file offset result');
+      assert.equal(result.crossFile, true);
+      assert.ok(result.agreeingWindows >= 3);
+      assert.ok(
+        Math.abs(result.offsetSec - 0.35) < 0.04,
+        `expected ~0.35s, got ${result.offsetSec}`
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('cross-file: returns null for unrelated audio files', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-cross-unrel-'));
+    try {
+      const durationSec = 35;
+      const refTrack = makeMusicBed(durationSec, 801);
+      const unrelatedTrack = makeMusicBed(durationSec, 999);
+      addCenterDialogue(refTrack, durationSec, 802, 130);
+      addCenterDialogue(unrelatedTrack, durationSec, 998, 220);
+      const refWav = join(tmp, 'cross-unrel-ref.wav');
+      const dubWav = join(tmp, 'cross-unrel-dub.wav');
+      const refMkv = join(tmp, 'cross-unrel-ref.mkv');
+      const dubMkv = join(tmp, 'cross-unrel-dub.mkv');
+      writeStereoWav(refWav, refTrack);
+      writeStereoWav(dubWav, unrelatedTrack);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', refWav, '-c:a', 'aac', '-b:a', '128k', refMkv,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', dubWav, '-c:a', 'aac', '-b:a', '128k', dubMkv,
+      ]);
+
+      const result = await detectDubOffsetSec({
+        audioUrl: dubMkv,
+        audioTrackIndex: 0,
+        referenceUrl: refMkv,
+        durationSec,
+      });
+      assert.equal(result, null);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+  it('requires strict cross-file consensus thresholds', () => {
+    const { CROSS_FILE_SYNC_MIN_CONFIDENCE, MIN_AGREEING_WINDOWS, MAX_CLUSTER_SPREAD_SEC } =
+      _audioSyncTestConstants;
+    const valid = {
+      offsetSec: 0.35,
+      confidence: CROSS_FILE_SYNC_MIN_CONFIDENCE,
+      agreeingWindows: MIN_AGREEING_WINDOWS,
+      spreadSec: MAX_CLUSTER_SPREAD_SEC,
+    };
+    assert.equal(hasStrictCrossFileConsensus(valid), true);
+    assert.equal(hasStrictCrossFileConsensus(null), false);
+    assert.equal(hasStrictCrossFileConsensus(undefined), false);
+    for (const result of [
+      { ...valid, confidence: CROSS_FILE_SYNC_MIN_CONFIDENCE - 0.001 },
+      { ...valid, agreeingWindows: MIN_AGREEING_WINDOWS - 1 },
+      { ...valid, spreadSec: MAX_CLUSTER_SPREAD_SEC + 0.001 },
+      { ...valid, offsetSec: 0.995 },
+      { ...valid, offsetSec: Number.NaN },
+      { ...valid, confidence: Number.POSITIVE_INFINITY },
+      { ...valid, spreadSec: Number.NaN },
+    ]) {
+      assert.equal(
+        hasStrictCrossFileConsensus(result),
+        false,
+        JSON.stringify(result)
+      );
+    }
+  });
+
+  it('returns null before starting and aborts an in-flight probe', async () => {
+    assert.equal(
+      await detectDubOffsetSec({
+        audioUrl: 'http://127.0.0.1:1/never-opened.mkv',
+        audioTrackIndex: 0,
+        durationSec: 60,
+        signal: AbortSignal.abort(),
+      }),
+      null
+    );
+
+    let markReceived!: () => void;
+    const received = new Promise<void>((resolve) => {
+      markReceived = resolve;
+    });
+    const server = createServer((_req, _res) => {
+      markReceived();
+      // Deliberately stall: the abort below must terminate ffprobe.
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const controller = new AbortController();
+      const pending = detectDubOffsetSec({
+        audioUrl: `http://127.0.0.1:${port}/stalled.mkv`,
+        audioTrackIndex: 0,
+        durationSec: 60,
+        timeoutMs: 5_000,
+        signal: controller.signal,
+      });
+      await Promise.race([
+        received,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('ffprobe never connected')), 2_000)
+        ),
+      ]);
+      const abortedAt = Date.now();
+      controller.abort();
+      assert.equal(await pending, null);
+      assert.ok(
+        Date.now() - abortedAt < 2_000,
+        'in-flight abort must settle promptly'
+      );
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('bounds a stalled probe by timeoutMs', async () => {
+    let markReceived!: () => void;
+    const received = new Promise<void>((resolve) => {
+      markReceived = resolve;
+    });
+    const server = createServer((_req, _res) => {
+      markReceived();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const startedAt = Date.now();
+      const pending = detectDubOffsetSec({
+        audioUrl: `http://127.0.0.1:${port}/stalled.mkv`,
+        audioTrackIndex: 0,
+        durationSec: 60,
+        timeoutMs: 350,
+      });
+      await Promise.race([
+        received,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('ffprobe never connected')), 2_000)
+        ),
+      ]);
+      assert.equal(await pending, null);
+      const elapsed = Date.now() - startedAt;
+      assert.ok(elapsed >= 250, `timed out too early: ${elapsed}ms`);
+      assert.ok(elapsed < 2_500, `timed out too late: ${elapsed}ms`);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

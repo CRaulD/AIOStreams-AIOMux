@@ -31,14 +31,17 @@ export * from './mux/capacity-guard.js';
 export * from './utils/capacity-model.js';
 export {
   createHlsSession,
+  deleteSyncOffsetEntry,
+  isValidSyncOffsetKey,
   isSyncIncompatibleError,
+  listSyncOffsetEntries,
   MuxSyncIncompatibleError,
   MUX_SYNC_INCOMPATIBLE_CODE,
-  muxHlsPrefetchAhead,
   type HlsSession,
   type HlsSessionOptions,
   type HlsSegment,
   type HlsStats,
+  type SyncOffsetSummaryEntry,
 } from './mux/hls-session.js';
 export {
   injectMuxStreams,

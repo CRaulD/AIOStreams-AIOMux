@@ -45,7 +45,11 @@ import {
   type HlsVideoSourceSegment,
 } from './hls-video-index.js';
 import { detectAvOffsetSec } from './av-sync.js';
-import { detectDubOffsetSec } from './audio-sync.js';
+import {
+  detectDubOffsetSec,
+  hasStrictCrossFileConsensus,
+} from './audio-sync.js';
+import type { MuxAudioTranscode, MuxSecondaryAudio } from './index.js';
 import { maxSyncGapSec } from './sync-limits.js';
 
 const CACHE_VERSION = 2;
@@ -159,6 +163,12 @@ export interface HlsSessionOptions {
    * errors stay inconclusive (never treated as a positive mismatch).
    */
   requireSyncConfirm?: boolean;
+  /** Audio-only transcode plan when no TS-copy-compatible donor won. */
+  audioTranscode?: MuxAudioTranscode;
+  /** Optional copy-compatible original-language audio track from the winning video. */
+  secondaryAudio?: MuxSecondaryAudio;
+  /** Optional ISO language code/name for the primary selected audio track. */
+  primaryAudioLanguage?: string;
 }
 
 let activeHlsCriticalOps = 0;
@@ -216,6 +226,10 @@ export interface HlsStats {
   backgroundStarts: number;
   /** Continuous worker spawns triggered by an explicit seek or window rollover. */
   backgroundRestarts: number;
+  /** True when fallback audio-only transcode is active for this session. */
+  audioTranscode?: boolean;
+  /** True when a secondary original-language audio PID is muxed in the same TS segment. */
+  hasSecondaryAudio?: boolean;
 }
 
 export interface HlsSession {
@@ -299,6 +313,9 @@ interface SessionContext {
   autoSyncWaitMs: number;
   autoSyncTimeoutMs: number;
   requireSyncConfirm: boolean;
+  audioTranscode?: MuxAudioTranscode;
+  secondaryAudio?: MuxSecondaryAudio;
+  primaryAudioLanguage?: string;
   /** Background auto-sync still running after the first open; awaited on close. */
   deferredSync?: Promise<void>;
   /** Resolves when the first segment is served; gates the deferred auto-sync. */
@@ -397,13 +414,66 @@ export function muxHlsBackgroundSeconds(): number {
   return DEFAULT_BACKGROUND_SECONDS;
 }
 
-export function muxHlsPrefetchAhead(): number {
-  const raw = process.env.MUX_HLS_PREFETCH_AHEAD?.trim();
-  if (raw && /^[1-4]$/.test(raw)) return Number(raw);
-  if (raw) {
-    logger.warn({ value: '<invalid>' }, 'invalid MUX_HLS_PREFETCH_AHEAD; using default');
+export { muxHlsPrefetchAhead } from './env.js';
+
+export function buildAudioCodecArgs(
+  audioTranscode?: MuxAudioTranscode,
+  streamIndex?: number
+): string[] {
+  const sel = streamIndex !== undefined ? `:a:${streamIndex}` : ':a';
+  if (!audioTranscode) {
+    return [`-c${sel}`, 'copy'];
   }
-  return 1;
+  const args: string[] = [
+    `-c${sel}`,
+    audioTranscode.codec,
+    `-b${sel}`,
+    audioTranscode.bitrate,
+  ];
+  if (audioTranscode.channels && audioTranscode.channels > 0) {
+    args.push(`-ac${sel}`, String(audioTranscode.channels));
+  }
+  args.push(
+    streamIndex !== undefined ? `-filter${sel}` : '-af',
+    'aresample=async=1:first_pts=0'
+  );
+  return args;
+}
+
+function sanitizeIsoLang(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const v = value.trim().toLowerCase();
+  if (/^[a-z]{2,3}$/.test(v)) return v;
+  if (v.startsWith('portug') || v.startsWith('pt-')) return 'por';
+  if (v.startsWith('english') || v.startsWith('en-')) return 'eng';
+  if (v.startsWith('spanish') || v.startsWith('es-')) return 'spa';
+  if (v.startsWith('french') || v.startsWith('fr-')) return 'fra';
+  if (v.startsWith('german') || v.startsWith('de-')) return 'deu';
+  if (v.startsWith('italian') || v.startsWith('it-')) return 'ita';
+  if (v.startsWith('japanese') || v.startsWith('ja-')) return 'jpn';
+  return undefined;
+}
+
+export function buildDualAudioMappingArgs(
+  primaryMap: string,
+  audioTranscode: MuxAudioTranscode | undefined,
+  secondaryAudio: MuxSecondaryAudio | undefined,
+  primaryAudioLanguage: string | undefined
+): string[] {
+  const args: string[] = ['-map', '0:v:0', '-map', primaryMap];
+  if (secondaryAudio) {
+    args.push('-map', `0:a:${secondaryAudio.trackIndex}`);
+  }
+  args.push('-map_chapters', '-1', '-map_metadata', '-1', '-c:v', 'copy');
+  args.push(...buildAudioCodecArgs(audioTranscode, 0));
+  if (secondaryAudio) {
+    args.push('-c:a:1', 'copy', '-disposition:a:0', 'default', '-disposition:a:1', '0');
+    const pLang = sanitizeIsoLang(primaryAudioLanguage);
+    const sLang = sanitizeIsoLang(secondaryAudio.language);
+    if (pLang) args.push('-metadata:s:a:0', `language=${pLang}`);
+    if (sLang) args.push('-metadata:s:a:1', `language=${sLang}`);
+  }
+  return args;
 }
 
 function segmentFile(dir: string, index: number): string {
@@ -557,6 +627,41 @@ async function readSyncOffsetMap(
     return map;
   }
   return new Map();
+}
+
+export interface SyncOffsetSummaryEntry extends SyncOffsetCacheEntry {
+  key: string;
+}
+
+export async function listSyncOffsetEntries(
+  cacheRoot: string
+): Promise<SyncOffsetSummaryEntry[]> {
+  const map = await readSyncOffsetMap(cacheRoot);
+  return [...map.entries()]
+    .map(([key, entry]) => ({ key, ...entry }))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function isValidSyncOffsetKey(key: string): boolean {
+  if (typeof key !== 'string') return false;
+  const cleanKey = key.trim();
+  if (!cleanKey || cleanKey.length > 512) return false;
+  if (cleanKey === '.' || cleanKey === '..') return false;
+  if (/[\u0000-\u001f\u007f/\\]/.test(cleanKey)) return false;
+  return true;
+}
+
+export async function deleteSyncOffsetEntry(
+  key: string,
+  cacheRoot: string
+): Promise<boolean> {
+  const cleanKey = key.trim();
+  if (!isValidSyncOffsetKey(key)) return false;
+  const map = await readSyncOffsetMap(cacheRoot);
+  if (!map.delete(cleanKey)) return false;
+  const file = path.join(cacheRoot, 'sync-offsets.json');
+  await atomicWrite(file, JSON.stringify([...map]));
+  return true;
 }
 
 async function readSyncOffsetCache(
@@ -1801,6 +1906,8 @@ class HlsSessionImpl implements HlsSession {
     return {
       jobs: Object.fromEntries(this.jobCounts),
       ...this.counters,
+      ...(this.ctx.audioTranscode ? { audioTranscode: true } : {}),
+      ...(this.ctx.secondaryAudio ? { hasSecondaryAudio: true } : {}),
     };
   }
 
@@ -2260,9 +2367,12 @@ class HlsSessionImpl implements HlsSession {
           ...(audioDelay > 0 ? ['-itsoffset', audioDelay.toFixed(6)] : []),
           ...inputPacingArgs,
           '-vn', '-ss', audioSeek.toFixed(6), '-t', audioDur.toFixed(6), '-i', this.ctx.audioUrl,
-          '-map', '0:v:0', '-map', map,
-          '-map_chapters', '-1', '-map_metadata', '-1',
-          '-c', 'copy',
+          ...buildDualAudioMappingArgs(
+            map,
+            this.ctx.audioTranscode,
+            this.ctx.secondaryAudio,
+            this.ctx.primaryAudioLanguage
+          ),
           '-threads', '1',
           // Drop negative-PTS audio packets before the seek point so MP4 audio donors align to 0ms.
           '-ss', '0',
@@ -2298,9 +2408,12 @@ class HlsSessionImpl implements HlsSession {
           ...inputPacingArgs,
           '-ss', start.toFixed(6), '-to', end.toFixed(6), '-i', this.ctx.videoUrl,
           ...audioInputArgs,
-          '-map', '0:v:0', '-map', map,
-          '-map_chapters', '-1', '-map_metadata', '-1',
-          '-c', 'copy',
+          ...buildDualAudioMappingArgs(
+            map,
+            this.ctx.audioTranscode,
+            this.ctx.secondaryAudio,
+            this.ctx.primaryAudioLanguage
+          ),
           '-threads', '1',
           ...(start > 0 || offset !== 0 ? ['-copypriorss', '0'] : []),
           '-avoid_negative_ts', 'disabled',
@@ -2596,9 +2709,12 @@ class HlsSessionImpl implements HlsSession {
         '-i', videoWindowPath,
         ...(audioDelay > 0 ? ['-itsoffset', audioDelay.toFixed(6)] : []),
         '-vn', '-ss', audioSeek.toFixed(6), '-t', audioDur.toFixed(6), '-i', this.ctx.audioUrl,
-        '-map', '0:v:0', '-map', map,
-        '-map_chapters', '-1', '-map_metadata', '-1',
-        '-c', 'copy',
+        ...buildDualAudioMappingArgs(
+          map,
+          this.ctx.audioTranscode,
+          this.ctx.secondaryAudio,
+          this.ctx.primaryAudioLanguage
+        ),
         '-ss', '0',
         '-f', 'mpegts',
         '-mpegts_flags', '+initial_discontinuity',
@@ -2621,9 +2737,13 @@ class HlsSessionImpl implements HlsSession {
         '-copyts', '-start_at_zero',
         '-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.videoUrl,
         ...audioInputArgs,
-        '-map', '0:v:0', '-map', map,
-        '-map_chapters', '-1', '-map_metadata', '-1',
-        '-c', 'copy', '-copypriorss', '0', '-avoid_negative_ts', 'disabled',
+        ...buildDualAudioMappingArgs(
+          map,
+          this.ctx.audioTranscode,
+          this.ctx.secondaryAudio,
+          this.ctx.primaryAudioLanguage
+        ),
+        '-copypriorss', '0', '-avoid_negative_ts', 'disabled',
         '-f', 'segment', '-segment_format', 'mpegts',
         '-segment_format_options', 'mpegts_flags=+initial_discontinuity:avoid_negative_ts=disabled',
         '-segment_start_number', String(index),
@@ -2870,6 +2990,9 @@ async function prepareContent(
           })
         ));
       ctx.hlsVideoSegments = hlsIndex.segments;
+      // A generated HLS window replaces input 0; it cannot reliably address the
+      // original playlist audio track, so drop the optional secondary mapping.
+      delete ctx.secondaryAudio;
       const cuts = [
         ...hlsIndex.segments.map((seg) => seg.start),
         hlsIndex.duration,
@@ -3080,6 +3203,7 @@ async function prepareContent(
         };
       };
       const runDetection = async (signal: AbortSignal) => {
+        const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
         const videoPromise = runVideoDetection(signal).then((video) => {
@@ -3094,7 +3218,49 @@ async function prepareContent(
           videoPromise,
           runDubDetection(dubSignal),
         ]);
-        return combineDetection(video, dub);
+        const combined = combineDetection(video, dub);
+        if (combined) return combined;
+        // Scoped cross-file audio-sync fallback: only when visual frame sync
+        // returned inconclusive (null, never mismatch/incompatibleCut) and
+        // direct loopback video is available.
+        const remainingMs =
+          detectionLimitMs - (Date.now() - detectionStartedAt);
+        if (
+          !video &&
+          !ctx.hlsVideoSegments &&
+          canAttemptCrossFileSync(
+            meta!.duration,
+            audioDurationSec,
+            remainingMs,
+            signal.aborted
+          )
+        ) {
+          const cross = await detectDubOffsetSec({
+            audioUrl: ctx.audioUrl,
+            audioTrackIndex: ctx.audioTrackIndex,
+            referenceUrl: videoLoopback,
+            durationSec: Math.min(meta!.duration, audioDurationSec),
+            initialOffsetSec: audioDurationSec - meta!.duration,
+            timeoutMs: Math.min(remainingMs, DUB_SYNC_TIMEOUT_MS),
+            signal,
+          }).catch(() => null);
+          if (
+            !signal.aborted &&
+            cross &&
+            cross.crossFile &&
+            hasStrictCrossFileConsensus(cross)
+          ) {
+            const offset = Math.round(cross.offsetSec * 1000) / 1000;
+            return {
+              offsetSec: offset,
+              confidence: cross.confidence,
+              dubOffsetSec: offset,
+              dubVerified: true,
+              dubConfidence: cross.confidence,
+            };
+          }
+        }
+        return null;
       };
       // The short critical wait may probe right away; when it does not settle in
       // time the probe is cancelled and re-run only after the first segment is
@@ -3264,6 +3430,23 @@ async function prepareContent(
   }
 }
 
+/** Cross-file auto-sync only applies to suspicious (1s, maxSyncGap] duration gaps. */
+export function canAttemptCrossFileSync(
+  videoDurationSec: number,
+  audioDurationSec: number | undefined,
+  remainingMs: number,
+  aborted = false
+): boolean {
+  if (aborted || !Number.isFinite(remainingMs) || remainingMs <= 1_000) {
+    return false;
+  }
+  if (audioDurationSec === undefined || !Number.isFinite(audioDurationSec)) {
+    return false;
+  }
+  const gapSec = Math.abs(audioDurationSec - videoDurationSec);
+  return gapSec > 1 && gapSec <= maxSyncGapSec(videoDurationSec);
+}
+
 /**
  * Opens a VOD HLS session over a ranged MP4 or Matroska video and a ranged
  * audio input. The returned session is ready: `playlist` is complete and
@@ -3357,6 +3540,15 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     autoSyncWaitMs,
     autoSyncTimeoutMs,
     requireSyncConfirm: options.requireSyncConfirm === true,
+    ...(options.audioTranscode ? { audioTranscode: options.audioTranscode } : {}),
+    ...(options.secondaryAudio &&
+    Number.isInteger(options.secondaryAudio.trackIndex) &&
+    options.secondaryAudio.trackIndex >= 0
+      ? { secondaryAudio: options.secondaryAudio }
+      : {}),
+    ...(options.primaryAudioLanguage
+      ? { primaryAudioLanguage: options.primaryAudioLanguage }
+      : {}),
     prefetch: options.prefetch ?? false,
     prefetchAhead: clampPrefetchAhead(options.prefetchAhead),
     readTimeoutMs,

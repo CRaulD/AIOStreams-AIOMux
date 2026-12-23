@@ -1,5 +1,16 @@
 import type { StreamMergeHlsConfig, StreamMergePreset } from '../db/schemas.js';
-import { createLogger } from '../utils/index.js';
+import {
+  STREAM_MERGE_HLS_FOLLOW_WINDOW_SECONDS,
+  STREAM_MERGE_HLS_IDLE_CLOSE_DEFAULT_MS,
+  STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS,
+  STREAM_MERGE_HLS_SYNC_WAIT_MAX_MS,
+  muxHlsBackgroundReadRate,
+  muxHlsCacheMaxBytes,
+  muxHlsIdleCloseMs,
+  muxHlsPrefetch,
+  muxHlsPrefetchAhead,
+  muxHlsSyncWaitMs,
+} from './env.js';
 import {
   STREAM_MERGE_HLS_CUSTOM_DEFAULTS,
   STREAM_MERGE_HLS_CUSTOM_LIMITS,
@@ -7,14 +18,13 @@ import {
   type StreamMergeHlsProfile,
 } from '../utils/stream-merge-hls.js';
 import type { CapacityQualityTier } from '../utils/capacity-model.js';
-import { DEFAULT_HLS_CACHE_MAX_BYTES } from './index.js';
 
-const logger = createLogger('mux');
-
-export const STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS = 14_000;
-export const STREAM_MERGE_HLS_SYNC_WAIT_MAX_MS = 14_000;
-export const STREAM_MERGE_HLS_FOLLOW_WINDOW_SECONDS = 180;
-export const STREAM_MERGE_HLS_IDLE_CLOSE_DEFAULT_MS = 20_000;
+export {
+  STREAM_MERGE_HLS_FOLLOW_WINDOW_SECONDS,
+  STREAM_MERGE_HLS_IDLE_CLOSE_DEFAULT_MS,
+  STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS,
+  STREAM_MERGE_HLS_SYNC_WAIT_MAX_MS,
+};
 
 /** Server-wide env settings a preset profile can inherit or fall back to. */
 export interface StreamMergeHlsServerDefaults {
@@ -56,6 +66,8 @@ export interface StreamMergeSessionSnapshot extends StreamMergeCardSnapshot {
   hls: ResolvedStreamMergeHlsConfig;
   /** Quality of the video the selection actually resolved, once known. */
   playbackQualityTier?: CapacityQualityTier;
+  /** True when the winning audio track uses fallback audio-only transcode. */
+  audioTranscode?: boolean;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -66,42 +78,6 @@ function finiteOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
-function envPositiveMs(
-  env: NodeJS.ProcessEnv,
-  name: string,
-  fallback: number
-): number {
-  const raw = env[name]?.trim();
-  if (!raw || !/^\d+$/.test(raw)) return fallback;
-  const value = Number(raw);
-  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
-}
-
-function envPrefetchAhead(env: NodeJS.ProcessEnv): number {
-  const raw = env.MUX_HLS_PREFETCH_AHEAD?.trim();
-  if (!raw) return 1;
-  if (/^[1-4]$/.test(raw)) return Number(raw);
-  logger.warn(
-    { value: '<invalid>' },
-    'invalid MUX_HLS_PREFETCH_AHEAD; using default'
-  );
-  return 1;
-}
-
-function envCacheMaxBytes(env: NodeJS.ProcessEnv): number {
-  const raw = env.MUX_HLS_CACHE_MAX_BYTES?.trim();
-  if (!raw) return DEFAULT_HLS_CACHE_MAX_BYTES;
-  const value = Number(raw);
-  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value <= 0) {
-    logger.warn(
-      { value: '<invalid>' },
-      'invalid MUX_HLS_CACHE_MAX_BYTES; using default'
-    );
-    return DEFAULT_HLS_CACHE_MAX_BYTES;
-  }
-  return value;
-}
-
 /**
  * The same values the route has always used for legacy sessions. `default`
  * presets inherit these; per-preset profiles override only what a player owns.
@@ -109,59 +85,14 @@ function envCacheMaxBytes(env: NodeJS.ProcessEnv): number {
 export function streamMergeHlsServerDefaults(
   env: NodeJS.ProcessEnv = process.env
 ): StreamMergeHlsServerDefaults {
-  const bestOfBoth = env.STREAM_MERGE_BEST_OF_BOTH === '1';
-
-  let syncWaitMs: number | undefined;
-  if (bestOfBoth) {
-    const raw = env.MUX_HLS_SYNC_WAIT_MS?.trim();
-    if (!raw) {
-      syncWaitMs = STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS;
-    } else if (!/^\d+$/.test(raw)) {
-      logger.warn(
-        { value: '<invalid>' },
-        'invalid MUX_HLS_SYNC_WAIT_MS; using default'
-      );
-      syncWaitMs = STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS;
-    } else {
-      const value = Number(raw);
-      if (!Number.isSafeInteger(value)) {
-        syncWaitMs = STREAM_MERGE_HLS_SYNC_WAIT_DEFAULT_MS;
-      } else if (value === 0) {
-        // 0 restores the HLS session default fallback.
-        syncWaitMs = undefined;
-      } else {
-        syncWaitMs = Math.min(value, STREAM_MERGE_HLS_SYNC_WAIT_MAX_MS);
-      }
-    }
-  }
-
-  const fallbackRate = bestOfBoth ? 4 : 1.5;
-  const rawRate = env.MUX_HLS_BACKGROUND_READRATE?.trim();
-  let backgroundReadRate = fallbackRate;
-  if (rawRate) {
-    const value = Number(rawRate);
-    if (Number.isFinite(value) && value >= 1 && value <= 4) {
-      backgroundReadRate = value;
-    } else {
-      logger.warn(
-        { value: '<invalid>' },
-        'invalid MUX_HLS_BACKGROUND_READRATE; using default'
-      );
-    }
-  }
-
   return {
-    syncWaitMs,
-    prefetch: env.MUX_HLS_PREFETCH === '1',
-    prefetchAhead: envPrefetchAhead(env),
+    syncWaitMs: muxHlsSyncWaitMs(env),
+    prefetch: muxHlsPrefetch(env),
+    prefetchAhead: muxHlsPrefetchAhead(env),
     backgroundSeconds: STREAM_MERGE_HLS_FOLLOW_WINDOW_SECONDS,
-    backgroundReadRate,
-    idleCloseMs: envPositiveMs(
-      env,
-      'MUX_HLS_IDLE_CLOSE_MS',
-      STREAM_MERGE_HLS_IDLE_CLOSE_DEFAULT_MS
-    ),
-    cacheMaxBytes: envCacheMaxBytes(env),
+    backgroundReadRate: muxHlsBackgroundReadRate(env),
+    idleCloseMs: muxHlsIdleCloseMs(env),
+    cacheMaxBytes: muxHlsCacheMaxBytes(env),
   };
 }
 

@@ -1317,6 +1317,7 @@ export async function injectStreamMergePresetStreams(
       languages: preferred.length > 0 ? preferred : undefined,
       trustedAudioAddons: preset.trustedAudioAddons,
       preserveVideoOrder: options.preserveVideoOrder,
+      ...(preset.includeOriginalAudio ? { includeOriginalAudio: true } : {}),
       ...(options.titles ? { titles: options.titles } : {}),
       ...poolOptions,
     };

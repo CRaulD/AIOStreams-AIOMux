@@ -63,6 +63,10 @@ export const CAPACITY_FORECAST_REFERENCE_COST: CapacityWeights = {
 /** Extra CPU reserved while a new stream starts and settles. */
 export const CAPACITY_STARTUP_CPU_REFERENCE_CORES = 0.1;
 
+/** Extra steady/startup CPU reserved when fallback audio-only transcode runs. */
+export const CAPACITY_AUDIO_TRANSCODE_STEADY_CPU_CORES = 0.12;
+export const CAPACITY_AUDIO_TRANSCODE_STARTUP_CPU_CORES = 0.05;
+
 /** Window over which the startup CPU reservation decays to steady state. */
 export const CAPACITY_STARTUP_WINDOW_MS = 15_000;
 
@@ -198,14 +202,23 @@ export interface CapacityForecast {
 /** Forecast cost of one stream, used by the adaptive live-headroom guard. */
 export function capacityForecastForPreset(
   preset: CapacityPresetLike | undefined,
-  qualityTier?: CapacityQualityTier
+  qualityTier?: CapacityQualityTier,
+  options?: { audioTranscode?: boolean }
 ): CapacityForecast {
   const profile = capacityProfileWeights(preset?.hls);
   const quality =
     QUALITY_WEIGHTS[qualityTier ?? capacityQualityTier(preset ?? {})]!;
+  const txSteady = options?.audioTranscode
+    ? CAPACITY_AUDIO_TRANSCODE_STEADY_CPU_CORES
+    : 0;
+  const txStartup = options?.audioTranscode
+    ? CAPACITY_AUDIO_TRANSCODE_STARTUP_CPU_CORES
+    : 0;
   return {
     steady: {
-      cpu: CAPACITY_FORECAST_REFERENCE_COST.cpu * profile.cpu * quality.cpu,
+      cpu:
+        CAPACITY_FORECAST_REFERENCE_COST.cpu * profile.cpu * quality.cpu +
+        txSteady,
       memory:
         CAPACITY_FORECAST_REFERENCE_COST.memory *
         profile.memory *
@@ -218,7 +231,8 @@ export function capacityForecastForPreset(
         quality.bandwidth,
     },
     startupCpu:
-      CAPACITY_STARTUP_CPU_REFERENCE_CORES * profile.cpu * quality.cpu,
+      CAPACITY_STARTUP_CPU_REFERENCE_CORES * profile.cpu * quality.cpu +
+      txStartup,
   };
 }
 
@@ -251,13 +265,18 @@ export function capacityQualityTierForPresetMax(
 /** Full resource cost of one preset at the calibrated reference unit. */
 export function capacityCostForPreset(
   preset: CapacityPresetLike | undefined,
-  qualityTier?: CapacityQualityTier
+  qualityTier?: CapacityQualityTier,
+  options?: { audioTranscode?: boolean }
 ): CapacityWeights {
   const profile = capacityProfileWeights(preset?.hls);
   const quality =
     QUALITY_WEIGHTS[qualityTier ?? capacityQualityTier(preset ?? {})];
   return {
-    cpu: CAPACITY_REFERENCE_COST.cpu * profile.cpu * quality.cpu,
+    cpu:
+      CAPACITY_REFERENCE_COST.cpu * profile.cpu * quality.cpu +
+      (options?.audioTranscode
+        ? CAPACITY_AUDIO_TRANSCODE_STEADY_CPU_CORES
+        : 0),
     memory: CAPACITY_REFERENCE_COST.memory * profile.memory * quality.memory,
     cache: CAPACITY_REFERENCE_COST.cache * profile.cache * quality.cache,
     bandwidth:
@@ -319,11 +338,14 @@ export function presetEquivalentSessions(
   options: {
     includeBandwidth?: boolean;
     qualityTier?: CapacityQualityTier;
+    audioTranscode?: boolean;
     budget?: CapacityBudget;
   } = {}
 ): number {
   return equivalentSessionsForCost(
-    capacityCostForPreset(preset, options.qualityTier),
+    capacityCostForPreset(preset, options.qualityTier, {
+      audioTranscode: options.audioTranscode,
+    }),
     options
   );
 }

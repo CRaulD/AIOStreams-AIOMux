@@ -192,6 +192,8 @@ export interface PlaybackAdmissionOptions {
   presetId?: string;
   /** Actual selected video quality; omitted falls back to the preset estimate. */
   qualityTier?: CapacityQualityTier;
+  /** True when fallback audio-only transcode is active for the session. */
+  audioTranscode?: boolean;
 }
 
 export interface SelectionAdmissionOptions {
@@ -365,9 +367,10 @@ class CapacityGuard {
   private weightFor(
     preset: CapacityPresetLike | undefined,
     state: GuardState,
-    qualityTier?: CapacityQualityTier
+    qualityTier?: CapacityQualityTier,
+    options?: { audioTranscode?: boolean }
   ): number {
-    const cost = capacityCostForPreset(preset, qualityTier);
+    const cost = capacityCostForPreset(preset, qualityTier, options);
     return equivalentSessionsForCost(cost, {
       includeBandwidth: state.bandwidthConfigured,
       budget: state.budget,
@@ -576,8 +579,12 @@ class CapacityGuard {
     options: PlaybackAdmissionOptions = {}
   ): CapacityAdmission {
     const state = this.buildState();
-    const forecast = capacityForecastForPreset(preset, options.qualityTier);
-    const weight = this.weightFor(preset, state, options.qualityTier);
+    const forecast = capacityForecastForPreset(preset, options.qualityTier, {
+      audioTranscode: options.audioTranscode,
+    });
+    const weight = this.weightFor(preset, state, options.qualityTier, {
+      audioTranscode: options.audioTranscode,
+    });
     if (!state.guardEnabled) {
       // Metering stays active while enforcement is off.
       const lease = this.addLease(weight, options.kind ?? 'session', {
@@ -600,8 +607,13 @@ class CapacityGuard {
   }
 
   /** Weight of a preset under the current hardware/uplink configuration. */
-  presetWeight(preset: CapacityPresetLike | undefined): number {
-    return this.weightFor(preset, this.buildState());
+  presetWeight(
+    preset: CapacityPresetLike | undefined,
+    options: { qualityTier?: CapacityQualityTier; audioTranscode?: boolean } = {}
+  ): number {
+    return this.weightFor(preset, this.buildState(), options.qualityTier, {
+      audioTranscode: options.audioTranscode,
+    });
   }
 
   /** Release a specific lease (idempotent). */

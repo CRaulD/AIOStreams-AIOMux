@@ -44,6 +44,12 @@ export interface DetectDubOffsetOptions {
   audioUrl: string;
   /** Relative index among the file's audio streams (`-map 0:a:N`). */
   audioTrackIndex: number;
+  /** Optional separate file containing the original-language reference audio track. */
+  referenceUrl?: string;
+  /** Optional relative audio index in `referenceUrl`. */
+  referenceTrackIndex?: number;
+  /** Optional coarse offset center (`audioDuration - videoDuration`, seconds) for cross-file mode. */
+  initialOffsetSec?: number;
   durationSec: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -74,6 +80,32 @@ export interface DubOffsetResult {
   targetLanguage?: string;
   /** Difference between the target audio and video stream start times reported by ffprobe. */
   containerStartDeltaSec?: number;
+  /** True when correlation matched against a separate `referenceUrl` file. */
+  crossFile?: boolean;
+}
+
+/** Cross-file matching compares two different encodes, so it needs stronger evidence. */
+export const CROSS_FILE_SYNC_MIN_CONFIDENCE = 0.35;
+
+export function hasStrictCrossFileConsensus(
+  result:
+    | Pick<
+        DubOffsetResult,
+        'offsetSec' | 'confidence' | 'agreeingWindows' | 'spreadSec'
+      >
+    | null
+    | undefined
+): boolean {
+  if (!result) return false;
+  return (
+    Number.isFinite(result.offsetSec) &&
+    Math.abs(result.offsetSec) < MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE &&
+    Number.isFinite(result.confidence) &&
+    result.confidence >= CROSS_FILE_SYNC_MIN_CONFIDENCE &&
+    result.agreeingWindows >= MIN_AGREEING_WINDOWS &&
+    Number.isFinite(result.spreadSec) &&
+    result.spreadSec <= MAX_CLUSTER_SPREAD_SEC + 1e-6
+  );
 }
 
 interface FfprobeStream {
@@ -123,10 +155,11 @@ function runProcess(
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else resolve(Buffer.concat(chunks, total));
@@ -141,7 +174,7 @@ function runProcess(
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       child.kill('SIGKILL');
       finish(new Error('dub-sync ffmpeg timeout'));
     }, Math.max(100, timeoutMs));
@@ -184,10 +217,11 @@ function runDualAudioProcess(
     let firstTotal = 0;
     let secondTotal = 0;
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else {
@@ -207,7 +241,7 @@ function runDualAudioProcess(
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       child.kill('SIGKILL');
       finish(new Error('dub-sync ffmpeg timeout'));
     }, Math.max(100, timeoutMs));
@@ -632,6 +666,71 @@ function correlate(
   };
 }
 
+function decodeCrossFileWindow(
+  audioUrl: string,
+  targetTrackIndex: number,
+  referenceUrl: string,
+  referenceTrackIndex: number,
+  targetStartSec: number,
+  refStartSec: number,
+  durationSec: number,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<[Buffer, Buffer]> {
+  const maxBytes = Math.ceil(durationSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
+  return runDualAudioProcess(
+    [
+      '-hide_banner',
+      '-nostdin',
+      '-loglevel',
+      'error',
+      '-ss',
+      targetStartSec.toFixed(3),
+      '-t',
+      durationSec.toFixed(3),
+      '-i',
+      audioUrl,
+      '-ss',
+      refStartSec.toFixed(3),
+      '-t',
+      durationSec.toFixed(3),
+      '-i',
+      referenceUrl,
+      '-map',
+      `0:a:${targetTrackIndex}`,
+      '-vn',
+      '-sn',
+      '-dn',
+      '-ac',
+      '2',
+      '-ar',
+      String(SAMPLE_RATE),
+      '-threads',
+      '1',
+      '-f',
+      'f32le',
+      'pipe:1',
+      '-map',
+      `1:a:${referenceTrackIndex}`,
+      '-vn',
+      '-sn',
+      '-dn',
+      '-ac',
+      '2',
+      '-ar',
+      String(SAMPLE_RATE),
+      '-threads',
+      '1',
+      '-f',
+      'f32le',
+      'pipe:3',
+    ],
+    timeoutMs,
+    signal,
+    maxBytes
+  );
+}
+
 async function analyzeWindow(
   audioUrl: string,
   targetTrackIndex: number,
@@ -639,17 +738,38 @@ async function analyzeWindow(
   startSec: number,
   durationSec: number,
   timeoutMs: number,
-  signal: AbortSignal | undefined
+  signal: AbortSignal | undefined,
+  crossFile?: { referenceUrl: string; initialOffsetSec: number }
 ): Promise<WindowCandidates> {
-  const [targetBuf, refBuf] = await decodeWindow(
-    audioUrl,
-    targetTrackIndex,
-    referenceTrackIndex,
-    startSec,
-    durationSec,
-    timeoutMs,
-    signal
-  );
+  const refStartSec = startSec;
+  if (crossFile && startSec + crossFile.initialOffsetSec < -1e-6) {
+    return { startSec, candidates: [] };
+  }
+  const targetStartSec = crossFile
+    ? Math.max(0, startSec + crossFile.initialOffsetSec)
+    : startSec;
+  const baseOffsetSec = crossFile ? targetStartSec - refStartSec : 0;
+  const [targetBuf, refBuf] = crossFile
+    ? await decodeCrossFileWindow(
+        audioUrl,
+        targetTrackIndex,
+        crossFile.referenceUrl,
+        referenceTrackIndex,
+        targetStartSec,
+        refStartSec,
+        durationSec,
+        timeoutMs,
+        signal
+      )
+    : await decodeWindow(
+        audioUrl,
+        targetTrackIndex,
+        referenceTrackIndex,
+        startSec,
+        durationSec,
+        timeoutMs,
+        signal
+      );
   const target = splitStereo(targetBuf);
   const reference = splitStereo(refBuf);
   const targetMidRms = rms(target.mid);
@@ -681,7 +801,7 @@ async function analyzeWindow(
     if (!result) continue;
     candidates.push({
       startSec,
-      offsetSec: result.offsetSec,
+      offsetSec: baseOffsetSec + result.offsetSec,
       score: result.score,
       prominence: result.prominence,
       mode: mode.mode,
@@ -794,6 +914,7 @@ function compactWindow(w: DubSyncWindowResult) {
 export async function detectDubOffsetSec(
   options: DetectDubOffsetOptions
 ): Promise<DubOffsetResult | null> {
+  if (options.signal?.aborted) return null;
   const started = Date.now();
   const timeoutMs = options.timeoutMs ?? DEFAULT_DUB_SYNC_TIMEOUT_MS;
   const deadline = started + timeoutMs;
@@ -803,12 +924,53 @@ export async function detectDubOffsetSec(
     Math.min(timeoutMs, 5_000),
     options.signal
   ).catch(() => null);
-  if (!probe) return null;
+  if (!probe || options.signal?.aborted) return null;
   const target = probe.streams.find(
     (s) => s.relativeAudioIndex === options.audioTrackIndex
   );
   if (!target) return null;
-  const reference = pickReferenceStream(probe.streams, target);
+  let reference = pickReferenceStream(probe.streams, target);
+  let crossFileConfig:
+    | { referenceUrl: string; initialOffsetSec: number }
+    | undefined;
+  let refDurationSec = probe.durationSec;
+  if (
+    !reference &&
+    options.referenceUrl &&
+    options.referenceUrl !== options.audioUrl &&
+    remainingMs() > 700 &&
+    !options.signal?.aborted
+  ) {
+    const refProbe = await probeStreams(
+      options.referenceUrl,
+      Math.min(remainingMs(), 5_000),
+      options.signal
+    ).catch(() => null);
+    if (refProbe && !options.signal?.aborted) {
+      const explicitRef =
+        options.referenceTrackIndex !== undefined
+          ? refProbe.streams.find(
+              (s) => s.relativeAudioIndex === options.referenceTrackIndex
+            )
+          : undefined;
+      reference =
+        explicitRef ??
+        refProbe.streams.find((s) => !s.commentary && !s.forced) ??
+        refProbe.streams[0];
+      if (reference) {
+        const initialOffsetSec =
+          typeof options.initialOffsetSec === 'number' &&
+          Number.isFinite(options.initialOffsetSec)
+            ? options.initialOffsetSec
+            : 0;
+        crossFileConfig = {
+          referenceUrl: options.referenceUrl,
+          initialOffsetSec,
+        };
+        refDurationSec = refProbe.durationSec;
+      }
+    }
+  }
   if (!reference) return null;
   const video = probe.videoStartTime;
   const containerStartDeltaSec =
@@ -820,6 +982,9 @@ export async function detectDubOffsetSec(
     options.durationSec > 0 ? options.durationSec : Infinity,
     probe.durationSec !== undefined && probe.durationSec > 0
       ? probe.durationSec
+      : Infinity,
+    refDurationSec !== undefined && refDurationSec > 0
+      ? refDurationSec
       : Infinity
   );
   if (!Number.isFinite(usableDuration) || usableDuration < WINDOW_SEC + 2) {
@@ -852,7 +1017,8 @@ export async function detectDubOffsetSec(
             starts[index],
             WINDOW_SEC,
             Math.min(left, WINDOW_TIMEOUT_MS),
-            options.signal
+            options.signal,
+            crossFileConfig
           );
           if (result.candidates.length > 0) windows.push(result);
           else {
@@ -893,6 +1059,17 @@ export async function detectDubOffsetSec(
       WINDOW_CONCURRENCY
     );
     aggregated = aggregateResults(windows);
+  }
+  if (options.signal?.aborted) return null;
+  if (
+    aggregated &&
+    crossFileConfig &&
+    !hasStrictCrossFileConsensus({
+      ...aggregated,
+      agreeingWindows: aggregated.agreeing,
+    })
+  ) {
+    aggregated = null;
   }
   const allCandidates = windows.flatMap((window) => window.candidates);
   const failedLog =
@@ -949,6 +1126,7 @@ export async function detectDubOffsetSec(
     ...(target.language ? { targetLanguage: target.language } : {}),
     ...(reference.language ? { referenceLanguage: reference.language } : {}),
     ...(containerStartDeltaSec !== undefined ? { containerStartDeltaSec } : {}),
+    ...(crossFileConfig ? { crossFile: true } : {}),
   };
 }
 
@@ -959,4 +1137,5 @@ export const _audioSyncTestConstants = {
   EXTRA_WINDOW_FRACTIONS,
   MIN_AGREEING_WINDOWS,
   MAX_CLUSTER_SPREAD_SEC,
+  CROSS_FILE_SYNC_MIN_CONFIDENCE,
 };

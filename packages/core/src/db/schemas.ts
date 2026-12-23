@@ -806,6 +806,8 @@ const streamMergeSelectionShape = {
   audioAddons: z.array(z.string().min(1)).max(20).optional(),
   streamTypes: z.array(StreamTypes).optional(),
   filters: StreamMergeFiltersSchema,
+  /** Opt-in: keep a copy-compatible original-language audio track alongside the dub in the same MPEG-TS segment. */
+  includeOriginalAudio: z.boolean().optional(),
 };
 
 function parseResolutionHeight(res?: string): number | null {
