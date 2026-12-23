@@ -255,6 +255,10 @@ export async function generateHlsSegment(
     'generating independent HLS segment with codec copy'
   );
 
+  if (options.signal?.aborted) {
+    throw new Error('HLS segment generation aborted');
+  }
+
   await new Promise<void>((resolve, reject) => {
     const child = spawn('ffmpeg', args, {
       stdio: ['ignore', 'ignore', 'pipe'],
@@ -291,11 +295,17 @@ interface CacheEntry {
   bytes: number;
 }
 
+interface PendingEntry {
+  promise: Promise<Buffer>;
+  controller: AbortController;
+  waiters: number;
+}
+
 export class HlsSegmentCache {
   readonly directory: string;
   readonly maxBytes: number;
   private entries = new Map<string, CacheEntry>();
-  private pending = new Map<string, Promise<Buffer>>();
+  private pending = new Map<string, PendingEntry>();
   private retainedBytes = 0;
   private counters = { hits: 0, misses: 0 };
 
@@ -316,8 +326,12 @@ export class HlsSegmentCache {
   async get(
     sessionId: string,
     index: number,
-    generate: (temporaryPath: string) => Promise<void>
+    generate: (temporaryPath: string, signal: AbortSignal) => Promise<void>,
+    signal?: AbortSignal
   ): Promise<Buffer> {
+    if (signal?.aborted) {
+      throw new Error('HLS segment generation aborted');
+    }
     const safeSession = sessionId.replace(/[^a-zA-Z0-9-]/g, '_');
     const key = `${safeSession}/${index}`;
     const cached = this.entries.get(key);
@@ -329,24 +343,66 @@ export class HlsSegmentCache {
         this.counters.hits++;
         return buffer;
       } catch {
-        this.retainedBytes -= cached.bytes;
-        this.entries.delete(key);
+        if (this.entries.get(key) === cached) {
+          this.retainedBytes = Math.max(0, this.retainedBytes - cached.bytes);
+          this.entries.delete(key);
+        }
       }
     }
-    const pending = this.pending.get(key);
+    let pending = this.pending.get(key);
     if (pending) {
       this.counters.hits++;
-      return pending;
+    } else {
+      this.counters.misses++;
+      const controller = new AbortController();
+      const promise = this.generate(safeSession, key, index, (tmp) =>
+        generate(tmp, controller.signal)
+      ).finally(() => {
+        if (this.pending.get(key) === pending) {
+          this.pending.delete(key);
+        }
+      });
+      pending = { promise, controller, waiters: 0 };
+      this.pending.set(key, pending);
     }
 
-    this.counters.misses++;
-    const promise = this.generate(safeSession, key, index, generate);
-    this.pending.set(key, promise);
-    try {
-      return await promise;
-    } finally {
-      this.pending.delete(key);
+    const active = pending;
+    active.waiters += 1;
+    if (!signal) {
+      try {
+        return await active.promise;
+      } finally {
+        active.waiters = Math.max(0, active.waiters - 1);
+      }
     }
+
+    return await new Promise<Buffer>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        active.waiters = Math.max(0, active.waiters - 1);
+        if (active.waiters === 0) active.controller.abort();
+        reject(new Error('HLS segment generation aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      active.promise.then(
+        (buf) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          active.waiters = Math.max(0, active.waiters - 1);
+          resolve(buf);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          active.waiters = Math.max(0, active.waiters - 1);
+          reject(err);
+        }
+      );
+    });
   }
 
   private async generate(
@@ -367,7 +423,9 @@ export class HlsSegmentCache {
       await rename(temporaryPath, path);
       const buffer = await readFile(path);
       const previous = this.entries.get(key);
-      if (previous) this.retainedBytes -= previous.bytes;
+      if (previous) {
+        this.retainedBytes = Math.max(0, this.retainedBytes - previous.bytes);
+      }
       this.entries.delete(key);
       this.entries.set(key, { path, bytes: info.size });
       this.retainedBytes += info.size;
@@ -378,7 +436,7 @@ export class HlsSegmentCache {
         const oldestKey = this.entries.keys().next().value!;
         const oldest = this.entries.get(oldestKey)!;
         this.entries.delete(oldestKey);
-        this.retainedBytes -= oldest.bytes;
+        this.retainedBytes = Math.max(0, this.retainedBytes - oldest.bytes);
         await rm(oldest.path, { force: true });
       }
       return buffer;

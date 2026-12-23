@@ -725,6 +725,8 @@ const hlsFollowActivity = new Map<
 >();
 const hlsFollowClosures = new Map<string, Promise<void>>();
 const hlsFollowEpochs = new Map<string, number>();
+const MAX_STATELESS_INFLIGHT_PER_SESSION = 2;
+const statelessInFlightBySession = new Map<string, number>();
 /** Mux sessions that previously opened a follow-seek worker (idle reopen marker). */
 const hlsFollowKnown = new Set<string>();
 
@@ -1087,6 +1089,16 @@ export async function sweepIdleHlsSessions(now = Date.now()): Promise<void> {
       hlsFollowActivity.delete(sessionId);
     }
   }
+  for (const sessionId of [...hlsFollowEpochs.keys()]) {
+    if (
+      !hlsFollowSessions.has(sessionId) &&
+      !hlsFollowOpening.has(sessionId) &&
+      !hlsFollowClosures.has(sessionId) &&
+      !muxRegistry.peek(sessionId)
+    ) {
+      hlsFollowEpochs.delete(sessionId);
+    }
+  }
   // Release reservations for expired mux sessions and for stateless/idle
   // requests that are no longer backed by a follow-seek worker.
   for (const sessionId of [...hlsPlaybackLeases.keys()]) {
@@ -1138,6 +1150,8 @@ export async function closeAllHlsSessions(): Promise<void> {
     }
     hlsFollowActivity.clear();
     hlsFollowKnown.clear();
+    hlsFollowEpochs.clear();
+    statelessInFlightBySession.clear();
     return;
   }
   const opened = await Promise.allSettled(pending);
@@ -1154,6 +1168,8 @@ export async function closeAllHlsSessions(): Promise<void> {
   }
   hlsFollowActivity.clear();
   hlsFollowKnown.clear();
+  hlsFollowEpochs.clear();
+  statelessInFlightBySession.clear();
 }
 
 // peek() does not slide the HLS TTL; close only when the registry expired the
@@ -1626,6 +1642,17 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
     }
   }
 
+  const inFlightCount = statelessInFlightBySession.get(sessionId) ?? 0;
+  if (inFlightCount >= MAX_STATELESS_INFLIGHT_PER_SESSION) {
+    res.set('retry-after', '2');
+    res.status(503).set('cache-control', 'no-store').json({
+      error: 'Too many concurrent segment requests for this session; retry shortly',
+      code: 'session_limit',
+      retryable: true,
+    });
+    return;
+  }
+  statelessInFlightBySession.set(sessionId, inFlightCount + 1);
   const abort = new AbortController();
   const onClientClose = () => abort.abort();
   res.on('close', onClientClose);
@@ -1639,17 +1666,21 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
       return;
     }
     const cacheBefore = hlsCache.stats();
-    const body = await hlsCache.get(sessionId, segmentIndex, (outputPath) =>
-      withHlsInputs(session, abort.signal, (video, audio) =>
-        generateHlsSegment({
-          video,
-          audio,
-          audioTrackIndex: session.audioTrackIndex,
-          segment,
-          outputPath,
-          signal: abort.signal,
-        })
-      )
+    const body = await hlsCache.get(
+      sessionId,
+      segmentIndex,
+      (outputPath, segSignal) =>
+        withHlsInputs(session, segSignal, (video, audio) =>
+          generateHlsSegment({
+            video,
+            audio,
+            audioTrackIndex: session.audioTrackIndex,
+            segment,
+            outputPath,
+            signal: segSignal,
+          })
+        ),
+      abort.signal
     );
     const waitMs = Date.now() - requestStartedAt;
     const cacheAfter = hlsCache.stats();
@@ -1681,6 +1712,9 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
     hlsError(res, sessionId, error, `segment ${rawIndex} generation`);
   } finally {
     res.removeListener('close', onClientClose);
+    const remaining = (statelessInFlightBySession.get(sessionId) ?? 1) - 1;
+    if (remaining <= 0) statelessInFlightBySession.delete(sessionId);
+    else statelessInFlightBySession.set(sessionId, remaining);
   }
 });
 

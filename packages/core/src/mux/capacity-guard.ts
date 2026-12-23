@@ -330,12 +330,13 @@ class CapacityGuard {
         lease.forecast.steady.cpu + lease.forecast.startupCpu * decay;
       leasesCpuCurrent += cpuCurrent;
       if (age < CAPACITY_STARTUP_WINDOW_MS) {
-        // The measured sample may not include this stream yet, so reserve its
-        // current forecast until the startup window settles.
+        // The measured OS/cgroup sample may not include this stream's CPU, RSS,
+        // or written cache segments yet, so reserve them only while settling
+        // instead of double-counting steady sessions forever.
         leasesYoungReserveCpu += cpuCurrent;
+        leasesMemory += lease.forecast.steady.memory * decay;
+        leasesCache += lease.forecast.steady.cache * decay;
       }
-      leasesMemory += lease.forecast.steady.memory;
-      leasesCache += lease.forecast.steady.cache;
       leasesBandwidth += lease.forecast.steady.bandwidth;
     }
     return {

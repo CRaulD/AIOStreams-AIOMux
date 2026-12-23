@@ -274,7 +274,7 @@ interface RootState {
   metaByKey: Map<string, CacheMetadata>;
   persistByKey: Map<string, PersistState>;
   activeKeys: Map<string, number>;
-  pinned: Set<string>;
+  pinned: Map<string, number>;
 }
 
 interface SessionContext {
@@ -1055,7 +1055,7 @@ async function getRoot(
       metaByKey: new Map(),
       persistByKey: new Map(),
       activeKeys: new Map(),
-      pinned: new Set(),
+      pinned: new Map(),
     };
     roots.set(dir, state);
     state.ready = scanRoot(state);
@@ -1127,11 +1127,25 @@ async function evictInactiveTo(state: RootState, need: number): Promise<number> 
   return freed;
 }
 
+function pinSegment(root: RootState, pin: string): void {
+  root.pinned.set(pin, (root.pinned.get(pin) ?? 0) + 1);
+}
+
+function unpinSegment(root: RootState, pin: string): void {
+  const next = (root.pinned.get(pin) ?? 0) - 1;
+  if (next <= 0) root.pinned.delete(pin);
+  else root.pinned.set(pin, next);
+}
+
+function isPinned(root: RootState, pin: string): boolean {
+  return (root.pinned.get(pin) ?? 0) > 0;
+}
+
 async function evictOldestSegmentsTo(state: RootState, need: number): Promise<number> {
   const candidates: Array<{ key: string; seg: SegmentMeta }> = [];
   for (const [key, meta] of state.metaByKey) {
     for (const seg of meta.segments) {
-      if (seg.bytes <= 0 || state.pinned.has(`${key}:${seg.index}`)) continue;
+      if (seg.bytes <= 0 || isPinned(state, `${key}:${seg.index}`)) continue;
       candidates.push({ key, seg });
     }
   }
@@ -1145,7 +1159,7 @@ async function evictOldestSegmentsTo(state: RootState, need: number): Promise<nu
       !meta ||
       meta.segments[candidate.seg.index] !== candidate.seg ||
       candidate.seg.bytes <= 0 ||
-      state.pinned.has(`${candidate.key}:${candidate.seg.index}`)
+      isPinned(state, `${candidate.key}:${candidate.seg.index}`)
     ) {
       continue;
     }
@@ -1868,7 +1882,7 @@ class HlsSessionImpl implements HlsSession {
       this.done.delete(index);
     }
     const pin = `${this.ctx.key}:${index}`;
-    this.ctx.root.pinned.add(pin);
+    pinSegment(this.ctx.root, pin);
     try {
       const file = segmentFile(this.ctx.dir, index);
       const meta = this.ctx.root.metaByKey.get(this.ctx.key);
@@ -1990,7 +2004,7 @@ class HlsSessionImpl implements HlsSession {
       this.done.set(index, result);
       return result;
     } finally {
-      this.ctx.root.pinned.delete(pin);
+      unpinSegment(this.ctx.root, pin);
     }
   }
 
@@ -2450,15 +2464,23 @@ class HlsSessionImpl implements HlsSession {
         );
       }
       const target = segmentFile(this.ctx.dir, index);
-      await chmod(produced, 0o600);
-      await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-      await chmod(path.dirname(target), 0o700);
+      const pin = `${this.ctx.key}:${index}`;
+      pinSegment(this.ctx.root, pin);
+      let size = 0;
+      try {
+        await chmod(produced, 0o600);
+        await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        await chmod(path.dirname(target), 0o700);
+        if (!this.isBackgroundCurrent(state)) return;
+        await rename(produced, target);
+        size = await sizeOf(target);
+        if (size === 0) throw new Error(`background seg${index} produced no file`);
+        await recordSegmentBytes(this.ctx, index, size, onEvict);
+      } finally {
+        unpinSegment(this.ctx.root, pin);
+      }
       if (!this.isBackgroundCurrent(state)) return;
-      await rename(produced, target);
-      const size = await sizeOf(target);
-      if (size === 0) throw new Error(`background seg${index} produced no file`);
-      await recordSegmentBytes(this.ctx, index, size, onEvict);
-      if (!this.isBackgroundCurrent(state)) return;
+      if ((await sizeOf(target)) === 0) continue;
       this.counters.bytesGenerated += size;
       this.done.set(index, this.makeResult(index, target, size));
       state.nextIndex = index + 1;
@@ -2506,6 +2528,10 @@ class HlsSessionImpl implements HlsSession {
     } catch (error) {
       if (this.isBackgroundCurrent(state)) this.failBackground(state, error);
     } finally {
+      if (exited === undefined && state.child) {
+        try { state.child.kill('SIGKILL'); } catch { /* noop */ }
+        await Promise.race([exit.catch(() => undefined), sleep(1000)]);
+      }
       await rm(state.dir, { recursive: true, force: true }).catch(() => undefined);
       this.activeJobs.delete(state.child as ChildProcess);
     }
@@ -2537,10 +2563,10 @@ class HlsSessionImpl implements HlsSession {
     const jobDir = path.join(this.ctx.dir, 'jobs', `seg-${index}-${randomUUID()}`);
     await rm(jobDir, { recursive: true, force: true });
     await mkdir(jobDir, { recursive: true, mode: 0o700 });
-    if (this.closed) {
-      await rm(jobDir, { recursive: true, force: true });
-      throw new Error('HLS session is closed');
-    }
+    try {
+      if (this.closed) {
+        throw new Error('HLS session is closed');
+      }
     const map = this.ctx.audioTrackIndex === null ? '1:a:0' : `1:a:${this.ctx.audioTrackIndex}`;
     const relative = (segment.end - segment.start).toFixed(6);
     let args: string[];
@@ -2656,38 +2682,43 @@ class HlsSessionImpl implements HlsSession {
       await rm(jobDir, { recursive: true, force: true });
       throw new Error(`ffmpeg seg${index} produced no file`);
     }
-    if (
-      this.ctx.audioUrl &&
-      index < this.segments.length - 1 &&
-      !(await tsHasAudioPackets(produced))
-    ) {
-      await rm(jobDir, { recursive: true, force: true });
-      throw tagInputError(
-        new Error(`ffmpeg seg${index} missing audio packets`),
-        'audio'
-      );
+      const audioStartsLater =
+        this.ctx.audioOffsetSec < 0 &&
+        segment.end <= -this.ctx.audioOffsetSec + 0.1;
+      if (
+        this.ctx.audioUrl &&
+        !audioStartsLater &&
+        index < this.segments.length - 1 &&
+        !(await tsHasAudioPackets(produced))
+      ) {
+        throw tagInputError(
+          new Error(`ffmpeg seg${index} missing audio packets`),
+          'audio'
+        );
+      }
+      await chmod(produced, 0o600);
+      await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      await chmod(path.dirname(target), 0o700);
+      await rename(produced, target);
+      const finalSize = await sizeOf(target);
+      if (finalSize === 0) throw new Error(`ffmpeg seg${index} produced no file`);
+      await recordSegmentBytes(this.ctx, index, finalSize, onEvict);
+      const readyAt = Date.now();
+      if (readyAt - spawnedAt >= 1500) {
+        logger.info(
+          {
+            segment: index,
+            ms: readyAt - spawnedAt,
+            bytes: finalSize,
+            ...openBreakdown(this.ctx, spawnedAt, readyAt),
+          },
+          'HLS cold segment timing'
+        );
+      }
+      return this.makeResult(index, target, finalSize);
+    } finally {
+      await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
     }
-    await chmod(produced, 0o600);
-    await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await chmod(path.dirname(target), 0o700);
-    await rename(produced, target);
-    await rm(jobDir, { recursive: true, force: true });
-    const finalSize = await sizeOf(target);
-    if (finalSize === 0) throw new Error(`ffmpeg seg${index} produced no file`);
-    await recordSegmentBytes(this.ctx, index, finalSize, onEvict);
-    const readyAt = Date.now();
-    if (readyAt - spawnedAt >= 1500) {
-      logger.info(
-        {
-          segment: index,
-          ms: readyAt - spawnedAt,
-          bytes: finalSize,
-          ...openBreakdown(this.ctx, spawnedAt, readyAt),
-        },
-        'HLS cold segment timing'
-      );
-    }
-    return this.makeResult(index, target, finalSize);
   }
 }
 
@@ -2848,6 +2879,12 @@ async function prepareContent(
         meta.segments.length === hlsIndex.segments.length &&
         Math.abs(meta.duration - hlsIndex.duration) <= 0.5;
       if (!meta || !sameTimeline) {
+        if (meta && !sameTimeline) {
+          await rm(path.join(ctx.dir, 'segments'), {
+            recursive: true,
+            force: true,
+          }).catch(() => undefined);
+        }
         const now = Date.now();
         meta = {
           version: CACHE_VERSION,

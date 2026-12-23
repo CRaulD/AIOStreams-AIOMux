@@ -6,7 +6,7 @@
  * never returns filesystem paths or command output; only numeric metrics and
  * fixed status enums leave this module.
  */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -58,7 +58,12 @@ export interface CapacityProbeOptions {
 export const AIOMUX_OOM_COOLDOWN_MS = 10 * 60 * 1000;
 
 let ffmpegCache: { at: number; available: boolean } | null = null;
+let ffmpegRefreshInFlight = false;
 const FFMPEG_CACHE_TTL_MS = 30_000;
+const MIN_CPU_SAMPLE_WINDOW_MS = 250;
+const PROBE_CACHE_TTL_MS = 500;
+let defaultProbeCache: { at: number; probe: CapacityHardwareProbe } | null =
+  null;
 
 let lastCpuSample: {
   key: string;
@@ -192,15 +197,24 @@ function cpuUsageCores(
     return 0;
   }
   const previous = lastCpuSample;
-  lastCpuSample = { key: sampleKey, usageSeconds, at };
   if (!previous || previous.key !== sampleKey) {
+    lastCpuSample = { key: sampleKey, usageSeconds, at };
     smoothedCpuUsage = null;
     return 0;
   }
-  const elapsedSeconds = (at - previous.at) / 1000;
+  const elapsedMs = at - previous.at;
   const usedSeconds = usageSeconds - previous.usageSeconds;
-  if (elapsedSeconds <= 0 || usedSeconds < 0)
+  if (elapsedMs < 0 || usedSeconds < 0) {
+    lastCpuSample = { key: sampleKey, usageSeconds, at };
     return smoothedCpuUsage?.value ?? 0;
+  }
+  // Ignore burst calls within the minimum window without overwriting the
+  // baseline sample, so rapid polls/presets never distort the EWMA.
+  if (elapsedMs < MIN_CPU_SAMPLE_WINDOW_MS) {
+    return smoothedCpuUsage?.value ?? 0;
+  }
+  lastCpuSample = { key: sampleKey, usageSeconds, at };
+  const elapsedSeconds = elapsedMs / 1000;
   const raw = Math.min(cores, Math.max(0, usedSeconds / elapsedSeconds));
   if (!smoothedCpuUsage || smoothedCpuUsage.key !== sampleKey) {
     smoothedCpuUsage = { key: sampleKey, value: raw };
@@ -213,6 +227,27 @@ function cpuUsageCores(
     };
   }
   return smoothedCpuUsage.value;
+}
+
+function readLinuxMemAvailable(): number | null {
+  if (process.platform !== 'linux') return null;
+  const raw = readText('/proc/meminfo');
+  if (!raw) return null;
+  const match = raw.match(/^MemAvailable:\s+(\d+)\s+kB$/m);
+  if (!match) return null;
+  const kb = Number(match[1]);
+  return Number.isFinite(kb) && kb >= 0 ? kb * 1024 : null;
+}
+
+function hostCpuUsageSeconds(): number | null {
+  const cpus = os.cpus();
+  if (!cpus || cpus.length === 0) return null;
+  let busyMs = 0;
+  for (const cpu of cpus) {
+    busyMs +=
+      cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.irq;
+  }
+  return busyMs / 1000;
 }
 
 function cgroupMemory(
@@ -240,12 +275,13 @@ function cgroupMemory(
         : events.oom !== undefined
           ? events.oom
           : null;
+    const fallbackFree = readLinuxMemAvailable() ?? os.freemem();
     return {
       totalBytes,
       usedBytes:
         current !== null && current >= 0
           ? current
-          : Math.max(0, hostTotal - os.freemem()),
+          : Math.max(0, hostTotal - fallbackFree),
       cacheBytes: Math.max(0, cacheBytes),
       oomKillCount,
     };
@@ -287,6 +323,16 @@ function hostMemory(): {
 } {
   const totalBytes = os.totalmem();
   const free = os.freemem();
+  const memAvailable = readLinuxMemAvailable();
+  if (memAvailable !== null) {
+    const reclaimable = Math.max(0, memAvailable - free);
+    return {
+      totalBytes,
+      usedBytes: Math.max(0, totalBytes - free),
+      cacheBytes: reclaimable,
+      oomKillCount: null,
+    };
+  }
   return {
     totalBytes,
     usedBytes: Math.max(0, totalBytes - free),
@@ -487,7 +533,19 @@ export function isFfmpegAvailableSync(
   options: { ffmpegAvailable?: boolean } = {}
 ): boolean {
   if (options.ffmpegAvailable !== undefined) return options.ffmpegAvailable;
-  if (ffmpegCache && now - ffmpegCache.at < FFMPEG_CACHE_TTL_MS) {
+  if (ffmpegCache) {
+    if (now - ffmpegCache.at >= FFMPEG_CACHE_TTL_MS && !ffmpegRefreshInFlight) {
+      ffmpegRefreshInFlight = true;
+      execFile(
+        'ffmpeg',
+        ['-version'],
+        { timeout: 2_000, windowsHide: true },
+        (error) => {
+          ffmpegRefreshInFlight = false;
+          ffmpegCache = { at: Date.now(), available: !error };
+        }
+      );
+    }
     return ffmpegCache.available;
   }
   let available = false;
@@ -510,6 +568,19 @@ export function resetCapacityProbeState(): void {
   lastCpuSample = null;
   smoothedCpuUsage = null;
   ffmpegCache = null;
+  ffmpegRefreshInFlight = false;
+  defaultProbeCache = null;
+}
+
+function isDefaultProbeCall(options: CapacityProbeOptions): boolean {
+  return (
+    options.cgroupRoot === undefined &&
+    options.cacheDir === undefined &&
+    options.stateFile === undefined &&
+    options.env === undefined &&
+    options.now === undefined &&
+    options.ffmpegAvailable === undefined
+  );
 }
 
 /** Read hardware/container metrics synchronously (small cgroup files only). */
@@ -518,6 +589,18 @@ export function probeCapacityHardwareSync(
 ): CapacityHardwareProbe {
   const env = options.env ?? process.env;
   const now = options.now ?? Date.now();
+  const useDefaultCache = isDefaultProbeCall(options);
+  if (
+    useDefaultCache &&
+    defaultProbeCache &&
+    now - defaultProbeCache.at < PROBE_CACHE_TTL_MS &&
+    defaultProbeCache.probe.bandwidthMbps ===
+      (options.uplinkMbpsOverride !== undefined
+        ? normalizeUplinkMbps(options.uplinkMbpsOverride)
+        : parseUplinkMbps(env))
+  ) {
+    return defaultProbeCache.probe;
+  }
   const root = resolveCgroupRoot(options);
   const version = detectCgroupVersion(root);
   const source: CapacityHardwareProbe['source'] = version;
@@ -530,6 +613,8 @@ export function probeCapacityHardwareSync(
     cores = cpu.cores;
     cpuUsage = cpuUsageCores(cpu.sampleKey, cpu.usageSeconds, now, cores);
     memory = cgroupMemory(root, version);
+  } else {
+    cpuUsage = cpuUsageCores('host:cpus', hostCpuUsageSeconds(), now, cores);
   }
 
   const baseline = process.memoryUsage().rss;
@@ -548,7 +633,7 @@ export function probeCapacityHardwareSync(
     memory.totalBytes - Math.max(0, memory.usedBytes - memory.cacheBytes)
   );
 
-  return {
+  const result: CapacityHardwareProbe = {
     ts: now,
     source,
     cpuCores: cores,
@@ -575,4 +660,8 @@ export function probeCapacityHardwareSync(
     oomDetectedAt: oom.lastOomAt,
     oomCooldownMs: cooldownMs,
   };
+  if (useDefaultCache) {
+    defaultProbeCache = { at: now, probe: result };
+  }
+  return result;
 }

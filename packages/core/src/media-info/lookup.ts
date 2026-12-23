@@ -359,6 +359,34 @@ export async function trustedProbeMediaInfoFor(
     : undefined;
 }
 
+/** Batched local stored probe lookup for a candidate pool (one DB roundtrip). */
+export async function trustedProbeMediaInfoBatch(
+  streams: ParsedStream[],
+  metadata?: TitleMetadata
+): Promise<Map<string, MediaInfoRecord>> {
+  const out = new Map<string, MediaInfoRecord>();
+  const urls: string[] = [];
+  const identities: MediaInfoIdentity[] = [];
+  const seen = new Set<string>();
+  for (const stream of streams) {
+    if (!stream.url || seen.has(stream.url)) continue;
+    const identity = mediaInfoIdentity(stream);
+    if (!identity) continue;
+    seen.add(stream.url);
+    urls.push(stream.url);
+    identities.push(identity);
+  }
+  if (identities.length === 0) return out;
+  const found = await findRecords(identities, async () => metadata, true);
+  for (let i = 0; i < found.length; i++) {
+    const hit = found[i];
+    if (hit && isTrustedProbeRecord(hit.record, hit.origin)) {
+      out.set(urls[i]!, hit.record);
+    }
+  }
+  return out;
+}
+
 /** Persist an AIOMux ffprobe result so formatter and future selections share it. */
 export async function storeProbeMediaInfo(
   stream: ParsedStream,

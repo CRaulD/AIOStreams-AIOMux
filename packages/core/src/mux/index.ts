@@ -29,6 +29,7 @@ import { probeMediaInfo } from '../media-info/ffprobe.js';
 import {
   mediaInfoIdentity,
   storeProbeMediaInfo,
+  trustedProbeMediaInfoBatch,
   trustedProbeMediaInfoFor,
 } from '../media-info/lookup.js';
 import type { MediaInfoRecord } from '../media-info/record.js';
@@ -1259,6 +1260,97 @@ const probeFileSizeCache = new Map<string, number>();
 const probeMediaInfoCache = new Map<string, MediaInfoRecord>();
 const probeHlsUrlCache = new Map<string, string>();
 
+interface InFlightOpenEntry {
+  promise: Promise<Awaited<ReturnType<typeof openProbedInput>>>;
+  controller: AbortController;
+  waiters: number;
+}
+/** Single-flight deduplication for concurrent identical probe opens across presets. */
+const inFlightProbeOpens = new Map<string, InFlightOpenEntry>();
+
+function openSingleFlightKey(
+  url: string,
+  headers: Record<string, string> | undefined,
+  useBlockCache: boolean
+): string {
+  const headerSig = headers
+    ? Object.entries(headers)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k.toLowerCase()}=${v}`)
+        .join('\0')
+    : '';
+  return `${url}\0${useBlockCache ? '1' : '0'}\0${headerSig}`;
+}
+
+function openProbedSingleFlight(
+  url: string,
+  signal: AbortSignal,
+  headers: Record<string, string> | undefined,
+  useBlockCache: boolean
+): Promise<Awaited<ReturnType<typeof openProbedInput>>> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException('Aborted', 'AbortError')
+    );
+  }
+  const key = openSingleFlightKey(url, headers, useBlockCache);
+  let entry = inFlightProbeOpens.get(key);
+  if (entry?.controller.signal.aborted) {
+    inFlightProbeOpens.delete(key);
+    entry = undefined;
+  }
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = muxProbe
+      .open(url, controller.signal, headers, undefined, useBlockCache)
+      .finally(() => {
+        if (inFlightProbeOpens.get(key) === entry) {
+          inFlightProbeOpens.delete(key);
+        }
+      });
+    entry = { promise, controller, waiters: 0 };
+    inFlightProbeOpens.set(key, entry);
+  }
+  entry.waiters += 1;
+  const activeEntry = entry;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const release = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+      if (activeEntry.waiters === 0) {
+        if (inFlightProbeOpens.get(key) === activeEntry) {
+          inFlightProbeOpens.delete(key);
+        }
+        activeEntry.controller.abort();
+      }
+    };
+    const onAbort = () => {
+      release();
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    activeEntry.promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+        reject(error);
+      }
+    );
+  });
+}
+
 /** Test hook: forget probed URLs so each case sees its own circuits and caches. */
 export function resetMuxProbeState(): void {
   probeMediaInfoCache.clear();
@@ -1269,6 +1361,7 @@ export function resetMuxProbeState(): void {
   probeSnapshots.clear();
   probeCircuitFailures.clear();
   probeCircuitDeferred.clear();
+  inFlightProbeOpens.clear();
 }
 
 function openedFileName(file: unknown): string | undefined {
@@ -1282,9 +1375,20 @@ function openedFileName(file: unknown): string | undefined {
 /** Reuse a trustworthy stored container probe, still only after open revalidation. */
 async function storedProbeMediaInfo(
   stream: ParsedStream,
-  file?: string
+  file?: string,
+  prefetched?: ReadonlyMap<string, MediaInfoRecord>
 ): Promise<MediaInfoRecord | undefined> {
   const url = stream.url;
+  if (url && prefetched?.has(url)) {
+    const hit = prefetched.get(url)!;
+    rememberBounded(probeMediaInfoCache, url, hit, MAX_PROBE_SNAPSHOTS);
+    return hit;
+  }
+  // When a batch prefetch already ran for this selection, only hit the DB
+  // again if `open()` revealed a filename that the stream metadata lacked.
+  if (prefetched && (!file || stream.filename)) {
+    return undefined;
+  }
   try {
     const record = await trustedProbeMediaInfoFor(stream, undefined, file);
     if (record && url) {
@@ -1368,7 +1472,8 @@ async function probeRealResolution(
   parentSignal?: AbortSignal,
   opened?: Set<string>,
   openTimeoutMs: number = OPEN_TIMEOUT_MS,
-  deadlineAt?: number
+  deadlineAt?: number,
+  prefetchedMediaInfo?: ReadonlyMap<string, MediaInfoRecord>
 ): Promise<number | null> {
   const url = stream.url!;
   const headers = stream.requestHeaders ?? stream.responseHeaders;
@@ -1397,7 +1502,12 @@ async function probeRealResolution(
       cached: false,
     });
     try {
-      input = await muxProbe.open(url, signal, headers, undefined, !/\.m3u8(\?|#|$)/i.test(url));
+      input = await openProbedSingleFlight(
+        url,
+        signal,
+        headers,
+        !/\.m3u8(\?|#|$)/i.test(url)
+      );
     } catch (error) {
       const reason =
         isAbortError(error) ||
@@ -1469,7 +1579,11 @@ async function probeRealResolution(
   // the ffprobe, it never turns a dead origin into a playable candidate.
   if (cached !== undefined && cached > 0) return cached;
   if (!known && mediaInfoIdentity(stream)) {
-    known = await storedProbeMediaInfo(stream, openedFileName(input.file));
+    known = await storedProbeMediaInfo(
+      stream,
+      openedFileName(input.file),
+      prefetchedMediaInfo
+    );
   }
   if (known) {
     const track = pickVideoTrack(known);
@@ -1557,7 +1671,9 @@ async function probeRealResolution(
     clearTimeout(timeout);
   }
   // Cache only confirmed resolutions; failures must be re-probed next time.
-  if (result !== null && result > 0) probeResolutionCache.set(url, result);
+  if (result !== null && result > 0) {
+    rememberBounded(probeResolutionCache, url, result, MAX_PROBE_SNAPSHOTS);
+  }
   return result;
 }
 
@@ -1739,7 +1855,8 @@ async function selectVideoWithProbe(
   opened?: Set<string>,
   preferenceGraceMs = 0,
   preserveOrder = false,
-  deadlineAt?: number
+  deadlineAt?: number,
+  prefetchedMediaInfo?: ReadonlyMap<string, MediaInfoRecord>
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -1832,7 +1949,8 @@ async function selectVideoWithProbe(
         controller.signal,
         opened,
         batchOpenTimeoutMs,
-        deadlineAt
+        deadlineAt,
+        prefetchedMediaInfo
       ).then(
         (real) => ({
           stream: s,
@@ -1976,7 +2094,8 @@ async function selectVideoWithProbeBestOfBoth(
   diag: MuxDiagnostics,
   signal?: AbortSignal,
   opened?: Set<string>,
-  deadlineAt?: number
+  deadlineAt?: number,
+  prefetchedMediaInfo?: ReadonlyMap<string, MediaInfoRecord>
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -2042,7 +2161,8 @@ async function selectVideoWithProbeBestOfBoth(
         controller.signal,
         opened,
         batchOpenTimeoutMs,
-        deadlineAt
+        deadlineAt,
+        prefetchedMediaInfo
       ).then((real) => ({ stream: s, real }));
       probing.then(
         (result) => {
@@ -2747,7 +2867,8 @@ async function probeAudioTrackIndex(
   opened?: Set<string>,
   deadlineAt?: number,
   filters?: StreamMergeBucketFilters,
-  bestOfBoth = false
+  bestOfBoth = false,
+  prefetchedMediaInfo?: ReadonlyMap<string, MediaInfoRecord>
 ): Promise<AudioTrackProbe> {
   const openBudgetMs = clampTimeoutToDeadline(OPEN_TIMEOUT_MS, deadlineAt);
   const probeBudgetMs = clampTimeoutToDeadline(AUDIO_PROBE_TIMEOUT_MS, deadlineAt);
@@ -2797,9 +2918,12 @@ async function probeAudioTrackIndex(
       probeMs: null,
       cached: false,
     });
-    input = await muxProbe
-      .open(url, signal, headers, undefined, !/\.m3u8(\?|#|$)/i.test(url))
-      .catch((error) => {
+    input = await openProbedSingleFlight(
+      url,
+      signal,
+      headers,
+      !/\.m3u8(\?|#|$)/i.test(url)
+    ).catch((error) => {
         const reason =
           controller.signal.aborted && !parentSignal?.aborted
             ? 'open_timeout'
@@ -2827,7 +2951,8 @@ async function probeAudioTrackIndex(
   if (!mediaInfo && mediaInfoIdentity(stream)) {
     mediaInfo = await storedProbeMediaInfo(
       stream,
-      input ? openedFileName(input.file) : undefined
+      input ? openedFileName(input.file) : undefined,
+      prefetchedMediaInfo
     );
   }
   if (mediaInfo) {
@@ -2851,7 +2976,7 @@ async function probeAudioTrackIndex(
       ? { ...selection.result, resolvedUrl }
       : selection.result;
     if (result.hasAudio && result.index !== null) {
-      probeAudioTrackCache.set(cacheKey, result);
+      rememberBounded(probeAudioTrackCache, cacheKey, result, MAX_PROBE_SNAPSHOTS);
     }
     return result;
   }
@@ -2922,7 +3047,7 @@ async function probeAudioTrackIndex(
       );
       // Cache only selected tracks; failures are re-probed next time.
       if (result.hasAudio && result.index !== null) {
-        probeAudioTrackCache.set(cacheKey, result);
+        rememberBounded(probeAudioTrackCache, cacheKey, result, MAX_PROBE_SNAPSHOTS);
       }
       return result;
     });
@@ -3401,6 +3526,18 @@ async function selectMuxPairWithProbe(
   );
   // One origin open per URL per selection; a later role reuses its probe cache.
   const opened = new Set<string>();
+  const prefetchedMediaInfo = await trustedProbeMediaInfoBatch([
+    ...ranked,
+    ...audioRanked,
+  ]).catch(() => new Map<string, MediaInfoRecord>());
+  for (const [prefetchedUrl, record] of prefetchedMediaInfo) {
+    rememberBounded(
+      probeMediaInfoCache,
+      prefetchedUrl,
+      record,
+      MAX_PROBE_SNAPSHOTS
+    );
+  }
   const videoGraceMs =
     options.preserveVideoOrder &&
     (options.timeoutMs === undefined ||
@@ -3503,7 +3640,8 @@ async function selectMuxPairWithProbe(
         opened,
         selectionDeadlineAt,
         options.filters,
-        bestOfBoth
+        bestOfBoth,
+        prefetchedMediaInfo
       );
       prewarmInFlight.set(audio.url!, p);
       p.then(
@@ -3551,7 +3689,8 @@ async function selectMuxPairWithProbe(
       opened,
       selectionDeadlineAt,
       options.filters,
-      bestOfBoth
+      bestOfBoth,
+      prefetchedMediaInfo
     );
   };
   try {
@@ -3563,7 +3702,8 @@ async function selectMuxPairWithProbe(
       diag,
       options.signal,
       opened,
-      selectionDeadlineAt
+      selectionDeadlineAt,
+      prefetchedMediaInfo
     );
     if (!videoSelection.video && strictVideoPool.length > 0) {
       const fallbackPool = safeVideoPool.filter(
@@ -3580,7 +3720,8 @@ async function selectMuxPairWithProbe(
           diag,
           options.signal,
           opened,
-          selectionDeadlineAt
+          selectionDeadlineAt,
+          prefetchedMediaInfo
         );
         videoSelection = {
           video: fallbackSelection.video,
@@ -3602,7 +3743,8 @@ async function selectMuxPairWithProbe(
       opened,
       videoGraceMs,
       Boolean(options.preserveVideoOrder),
-      selectionDeadlineAt
+      selectionDeadlineAt,
+      prefetchedMediaInfo
     );
   }
   const {
@@ -4704,8 +4846,18 @@ interface MuxSession {
   expiry?: NodeJS.Timeout;
 }
 
+const MAX_MUX_SESSIONS = 2000;
+
 export class MuxRegistry {
   private sessions = new Map<string, MuxSession>();
+
+  private evictIfFull(): void {
+    while (this.sessions.size >= MAX_MUX_SESSIONS) {
+      const oldestId = this.sessions.keys().next().value;
+      if (oldestId === undefined) break;
+      this.discard(oldestId);
+    }
+  }
 
   create(
     videoUrl: string,
@@ -4714,15 +4866,18 @@ export class MuxRegistry {
     audioHeaders?: Record<string, string>,
     audioTrackIndex: number | null = null
   ): string {
+    this.evictIfFull();
     const sessionId = randomUUID();
-    this.sessions.set(sessionId, {
+    const session: MuxSession = {
       videoUrl,
       audioUrl,
       audioTrackIndex,
       videoHeaders,
       audioHeaders,
       createdAt: Date.now(),
-    });
+    };
+    this.sessions.set(sessionId, session);
+    this.scheduleExpiry(sessionId, session, MUX_TTL_MS);
     return sessionId;
   }
 
@@ -4731,6 +4886,7 @@ export class MuxRegistry {
     hls = false,
     streamMerge?: StreamMergeSessionSnapshot
   ): string {
+    this.evictIfFull();
     const sessionId = randomUUID();
     const session: MuxSession = {
       videoUrl: '',
