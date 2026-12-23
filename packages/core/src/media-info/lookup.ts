@@ -313,22 +313,19 @@ export function isTrustedProbeRecord(
   ) {
     return false;
   }
-  if (!Array.isArray(record.tracks) || record.tracks.length === 0) return false;
-  if (
-    !record.tracks.some(
-      (track) => track.type === 'video' || track.type === 'audio'
-    )
-  ) {
-    return false;
-  }
-  const complete = record.tracks.every(
+  if (!Array.isArray(record.tracks)) return false;
+  // Only video/audio tracks are needed to reuse a probe; container language
+  // tags are optional and subtitles are ignored by the muxer's track pick.
+  const relevant = record.tracks.filter(
+    (track) => track.type === 'video' || track.type === 'audio'
+  );
+  if (relevant.length === 0) return false;
+  const complete = relevant.every(
     (track) =>
       Number.isInteger(track.index) &&
       track.index >= 0 &&
       typeof track.codec === 'string' &&
-      track.codec.trim().length > 0 &&
-      typeof track.language === 'string' &&
-      track.language.trim().length > 0
+      track.codec.trim().length > 0
   );
   if (!complete) return false;
   const reportedBy = record.reportedBy?.trim().toLowerCase();

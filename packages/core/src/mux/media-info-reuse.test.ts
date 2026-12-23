@@ -94,6 +94,32 @@ function makeUsenetStream(
   });
 }
 
+function realisticProbeRecord(): MediaInfoRecord {
+  return {
+    chapters: false,
+    duration: 3600,
+    reportedBy: 'ffprobe',
+    tracks: [
+      {
+        type: 'video',
+        index: 0,
+        codec: 'hevc',
+        width: 1920,
+        height: 1080,
+      },
+      {
+        type: 'audio',
+        index: 1,
+        codec: 'eac3',
+        language: 'por',
+        channels: 6,
+      },
+      { type: 'audio', index: 2, codec: 'aac', channels: 2 },
+      { type: 'subtitle', index: 3, codec: 'subrip' },
+    ],
+  };
+}
+
 function completeRecord(
   role: 'video' | 'audio',
   overrides: Partial<MediaInfoRecord> = {}
@@ -205,6 +231,36 @@ describe('AIOMux stored MediaInfo reuse', () => {
     assert.ok(opened.includes(audio.url!), 'audio origin was opened');
   });
 
+  it('reuses a realistic probe with untagged video, subtitle and audio tracks', async (t) => {
+    const video = makeUsenetStream(
+      'https://realistic.video.test/video.mkv',
+      'Show.S01E01.1080p.mkv',
+      'video'
+    );
+    const audio = makeUsenetStream(
+      'https://realistic.audio.test/audio.mkv',
+      'Show.S01E01.PT.mkv',
+      'audio'
+    );
+    await seedStoredRecord(video, realisticProbeRecord());
+    await seedStoredRecord(audio, realisticProbeRecord());
+    const opened = mockOpen(t);
+    const mediaInfo = t.mock.method(muxProbe, 'mediaInfo', async () => {
+      throw new Error('ffprobe must not run on a realistic trusted record');
+    });
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.video, video);
+    assert.equal(pair.audio, audio);
+    assert.equal(mediaInfo.mock.callCount(), 0);
+    assert.ok(opened.includes(video.url!), 'video origin was opened');
+    assert.ok(opened.includes(audio.url!), 'audio origin was opened');
+  });
+
   it('never turns a dead origin into a candidate when a stored probe exists', async (t) => {
     const video = makeUsenetStream(
       'https://dead.video.test/video.mkv',
@@ -267,7 +323,7 @@ describe('AIOMux stored MediaInfo reuse', () => {
         trusted: false,
       },
       {
-        label: 'missing language on a track',
+        label: 'video track without language',
         record: completeRecord('video', {
           tracks: [
             {
@@ -279,13 +335,58 @@ describe('AIOMux stored MediaInfo reuse', () => {
             },
           ],
         }),
+        trusted: true,
+      },
+      {
+        label: 'audio track without language',
+        record: completeRecord('audio', {
+          tracks: [{ type: 'audio', index: 0, codec: 'aac', channels: 2 }],
+        }),
+        trusted: true,
+      },
+      {
+        label: 'subtitle without language or codec',
+        record: completeRecord('video', {
+          tracks: [
+            {
+              type: 'video',
+              index: 0,
+              codec: 'h264',
+              width: 1920,
+              height: 1080,
+            },
+            { type: 'subtitle', index: 1 },
+          ],
+        }),
+        trusted: true,
+      },
+      {
+        label: 'subtitle-only record',
+        record: completeRecord('video', {
+          tracks: [{ type: 'subtitle', index: 0, codec: 'subrip' }],
+        }),
         trusted: false,
       },
       {
-        label: 'missing codec on a track',
+        label: 'missing codec on an audio track',
         record: completeRecord('audio', {
           tracks: [
             { type: 'audio', index: 0, language: 'por', channels: 2 },
+          ],
+        }),
+        trusted: false,
+      },
+      {
+        label: 'negative track index on a video track',
+        record: completeRecord('video', {
+          tracks: [
+            {
+              type: 'video',
+              index: -1,
+              codec: 'h264',
+              width: 1920,
+              height: 1080,
+            },
           ],
         }),
         trusted: false,
