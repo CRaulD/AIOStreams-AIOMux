@@ -919,8 +919,37 @@ function isSlowArchiveVideo(stream: ParsedStream): boolean {
   return /(?:^|\/\/|\.|%2f)archive\.org(?:\/|%2f|$)/i.test(url);
 }
 
+/** Only http(s) URLs may enter AIOMux merge pools; blocks local paths/file://. */
+export function isHttpMuxUrl(url: string | undefined): url is string {
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+}
+
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Strip invalid RFC 7230 header names, CR/LF/NUL injection bytes, and Host
+ * overrides before formatting `-headers` for ffmpeg/ffprobe.
+ */
+export function sanitizeHttpHeaders(
+  headers?: Record<string, string>
+): Array<[string, string]> {
+  const seen = new Set<string>();
+  const out: Array<[string, string]> = [];
+  for (const [rawKey, rawValue] of Object.entries(headers ?? {})) {
+    const key = rawKey.trim();
+    if (!VALID_HEADER_NAME_RE.test(key)) continue;
+    const lower = key.toLowerCase();
+    if (lower === 'host' || seen.has(lower)) continue;
+    if (typeof rawValue !== 'string' || /[\r\n\0]/.test(rawValue)) continue;
+    seen.add(lower);
+    out.push([key, rawValue]);
+  }
+  return out;
+}
+
 /** Safety guards that never relax in the per-role fallback. */
 export function isMergeVideoSafeCandidate(stream: ParsedStream): boolean {
+  if (stream.url && !isHttpMuxUrl(stream.url)) return false;
   if (isDashManifest(stream) || isSlowArchiveVideo(stream)) return false;
   if (pendingDownloadReason(stream) || unplayableVideoReason(stream)) {
     return false;
@@ -948,6 +977,7 @@ export function isMergeVideoCandidate(
 
 /** Safety guards that never relax in the per-role audio fallback. */
 export function isMergeAudioSafeCandidate(stream: ParsedStream): boolean {
+  if (stream.url && !isHttpMuxUrl(stream.url)) return false;
   // MPEG-DASH manifests (.mpd) cannot be opened by httpReader/HLS follow-seek.
   return !(isDashManifest(stream) || pendingDownloadReason(stream));
 }
@@ -1251,11 +1281,12 @@ function openedFileName(file: unknown): string | undefined {
 
 /** Reuse a trustworthy stored container probe, still only after open revalidation. */
 async function storedProbeMediaInfo(
-  stream: ParsedStream
+  stream: ParsedStream,
+  file?: string
 ): Promise<MediaInfoRecord | undefined> {
   const url = stream.url;
   try {
-    const record = await trustedProbeMediaInfoFor(stream);
+    const record = await trustedProbeMediaInfoFor(stream, undefined, file);
     if (record && url) {
       rememberBounded(probeMediaInfoCache, url, record, MAX_PROBE_SNAPSHOTS);
     }
@@ -1438,7 +1469,7 @@ async function probeRealResolution(
   // the ffprobe, it never turns a dead origin into a playable candidate.
   if (cached !== undefined && cached > 0) return cached;
   if (!known && mediaInfoIdentity(stream)) {
-    known = await storedProbeMediaInfo(stream);
+    known = await storedProbeMediaInfo(stream, openedFileName(input.file));
   }
   if (known) {
     const track = pickVideoTrack(known);
@@ -2794,7 +2825,10 @@ async function probeAudioTrackIndex(
   // The open above already revalidated the origin; the caches only spare the
   // ffprobe, they never turn a dead origin into a usable audio donor.
   if (!mediaInfo && mediaInfoIdentity(stream)) {
-    mediaInfo = await storedProbeMediaInfo(stream);
+    mediaInfo = await storedProbeMediaInfo(
+      stream,
+      input ? openedFileName(input.file) : undefined
+    );
   }
   if (mediaInfo) {
     rememberBounded(probeMediaInfoCache, url, mediaInfo, MAX_PROBE_SNAPSHOTS);
@@ -4297,6 +4331,7 @@ async function selectMuxPairWithProbe(
       );
       selectedVideo = alternate.stream;
       selectedVideoUrl = resolved;
+      if (attemptInfo) attemptInfo.videoUrl = alternate.stream.url;
       videoDurationSec = alternate.durationSec;
       videoFps = alternate.stream.url
         ? extractSourceVideoFps(probeMediaInfoCache.get(alternate.stream.url))
@@ -4527,20 +4562,26 @@ async function selectMuxPairWithProbe(
   // donors agree on a duration cluster that the chosen video cannot match,
   // retry the next video with that cluster as priority.
   const alternateVideos = bestOfBoth ? safeVideoPool : strictVideoPool;
-  // Audio files also appear in the video pool (best-of-both pools every URL
-  // by safety guard only). Do not burn a retry on a stream that was just
-  // probed as an audio-only donor.
-  const audioOnlyLike = new Set<ParsedStream>([
-    ...audioPool,
-    ...confirmedAudios.map((entry) => entry.audio),
-    ...durationMismatchAudios.map((entry) => entry.audio),
-  ]);
+  // Audio-only streams also appear in the video pool; skip only candidates
+  // already probed with zero video tracks so Dual/Multi-audio videos stay
+  // eligible for video retries.
+  const isConfirmedAudioOnly = (stream: ParsedStream): boolean => {
+    const url = stream.url;
+    if (!url) return true;
+    const snap = probeSnapshots.get(url);
+    if (snap?.videoTracks === 0) return true;
+    const info = probeMediaInfoCache.get(url);
+    if (info && !info.tracks.some((track) => track.type === 'video')) {
+      return true;
+    }
+    return false;
+  };
   const hasAlternateVideo = alternateVideos.some(
     (stream) =>
       stream !== selectedVideo &&
       !!stream.url &&
       stream.url !== selectedVideo.url &&
-      !audioOnlyLike.has(stream)
+      !isConfirmedAudioOnly(stream)
   );
   const durationFailure = audioFailures.some(
     (failure) =>
@@ -4846,14 +4887,9 @@ export function inputHeaders(
   if (!/^https?:\/\//i.test(url)) return [];
   const detectedHls = hlsHeaders(url);
   extra ??= detectedHls;
-  const seen = new Set<string>();
-  const lines: string[] = [];
-  for (const [key, value] of Object.entries(extra ?? {})) {
-    const lower = key.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
-    lines.push(`${key}: ${value}`);
-  }
+  const sanitized = sanitizeHttpHeaders(extra);
+  const seen = new Set(sanitized.map(([key]) => key.toLowerCase()));
+  const lines = sanitized.map(([key, value]) => `${key}: ${value}`);
   if (!seen.has('user-agent')) {
     lines.push(
       'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'

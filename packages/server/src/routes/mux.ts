@@ -2,8 +2,12 @@ import { Router, Request, Response } from 'express';
 import {
   createLogger,
   deferSlowVideoOrigin,
+  extractHlsVideoIndex,
+  isHttpMuxUrl,
+  makeUrlLogSafe,
   muxRegistry,
   openProbedInput,
+  withHlsVideoProxy,
   withLoopbackUrl,
   buildHlsPlaylist,
   createHlsCacheFromEnv,
@@ -34,12 +38,15 @@ const router: Router = Router();
 
 const logger = createLogger('mux');
 
-/** Addon URLs carry signatures in the query (psig=...); never log them raw. */
+/** Addon URLs carry signatures, tokens, or Basic Auth; never log them raw. */
 function masked(url: string): string {
   try {
     const u = new URL(url);
+    u.username = '';
+    u.password = '';
     u.search = '';
-    return u.toString();
+    u.hash = '';
+    return makeUrlLogSafe(u.toString());
   } catch {
     return '<unparseable url>';
   }
@@ -391,9 +398,25 @@ async function withHlsInput<T>(
   headers: Record<string, string> | undefined,
   consume: (inputUrl: string) => Promise<T>
 ): Promise<T> {
-  // Local files do not need the HTTP reader/loopback used for remote origins.
-  if (!/^https?:\/\//i.test(url)) return consume(url);
+  if (!isHttpMuxUrl(url)) {
+    // Only unit tests feed synthetic local files; production strictly requires http(s).
+    if (process.env.NODE_ENV === 'test') return consume(url);
+    throw new Error('HLS input must use an http(s) URL');
+  }
   const input = await openMuxInput(url, signal, headers);
+  if (input.file.hlsUrl) {
+    const hlsIndex = await extractHlsVideoIndex(input.file.hlsUrl, {
+      headers,
+      timeoutMs: 15_000,
+      signal,
+    });
+    return withHlsVideoProxy(
+      hlsIndex.segments,
+      headers,
+      (proxy) => consume(proxy.windowUrl(0, hlsIndex.segments.length - 1)),
+      { timeoutMs: 25_000 }
+    );
+  }
   return withLoopbackUrl(input.file, consume, input.sequential);
 }
 
@@ -553,7 +576,7 @@ function hlsError(
     return;
   }
   logger.error({ sessionId, err: detail }, `HLS ${operation} failed`);
-  if (res.destroyed) return;
+  if (res.destroyed || res.headersSent) return;
   if (error instanceof HlsCopyError) {
     res.status(422).json({ error: error.message });
     return;
@@ -1428,11 +1451,8 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
         follow = await getOrOpenFollowSeekSession(sessionId, session, true);
       }
     } catch (error) {
-      if (isSyncIncompatibleError(error)) {
-        hlsError(res, sessionId, error, `segment ${rawIndex} opening`);
-        return;
-      }
-      throw error;
+      hlsError(res, sessionId, error, `segment ${rawIndex} opening`);
+      return;
     }
   }
   if (waitForWarmOpen) {
@@ -1569,16 +1589,13 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
           try {
             follow = await getOrOpenFollowSeekSession(sessionId, session, true);
           } catch (openError) {
-            if (isSyncIncompatibleError(openError)) {
-              hlsError(
-                res,
-                sessionId,
-                openError,
-                `segment ${rawIndex} delivery`
-              );
-              return;
-            }
-            throw openError;
+            hlsError(
+              res,
+              sessionId,
+              openError,
+              `segment ${rawIndex} delivery`
+            );
+            return;
           }
           if (!follow) break;
           continue;

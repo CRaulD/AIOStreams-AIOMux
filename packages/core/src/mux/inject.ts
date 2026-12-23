@@ -324,6 +324,8 @@ export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   hiddenDonors?: ParsedStream[];
   /** Requested metadata titles (original + aliases) used by the title guard. */
   titles?: string[];
+  /** Caller/tenant scope so selectionReuseCache never leaks sessions across users. */
+  userScope?: string;
   /** Override the background selection deadline (tests only). */
   selectionTimeoutMs?: number;
 }
@@ -349,6 +351,7 @@ interface SelectionReuseEntry {
   sessionId: string;
   createdAt: number;
   selectedPair: MuxPair | null;
+  directOnly?: boolean;
 }
 
 const selectionReuseCache = new Map<string, SelectionReuseEntry>();
@@ -375,6 +378,17 @@ function stableVideoIdentity(video: ParsedStream): string {
   return `${origin}${pathname}:${video.size ?? 0}`;
 }
 
+function videoAuthScope(video: ParsedStream): string {
+  const headers = video.requestHeaders
+    ? Object.entries(video.requestHeaders).sort(([a], [b]) =>
+        a.localeCompare(b)
+      )
+    : null;
+  return createHash('sha256')
+    .update(JSON.stringify({ url: video.url ?? '', headers }))
+    .digest('hex');
+}
+
 function buildSelectionReuseKey(
   mode: 'server' | 'client' | 'hls',
   baseUrl: string,
@@ -384,7 +398,13 @@ function buildSelectionReuseKey(
   trustedAudioAddons: string[] | undefined,
   poolOptions: StreamMergePoolOptions,
   preserveVideoOrder: boolean | undefined,
-  presetKey?: { presetId: string; hls: ResolvedStreamMergeHlsConfig }
+  extra?: {
+    userScope?: string;
+    titles?: string[];
+    selfAudioDelivery?: StreamMergeSelfAudioDelivery;
+    presetId?: string;
+    hls?: ResolvedStreamMergeHlsConfig;
+  }
 ): string {
   return createHash('sha256')
     .update(
@@ -394,12 +414,17 @@ function buildSelectionReuseKey(
         label,
         preferred,
         videoIdentity: stableVideoIdentity(video),
+        // Always scope by caller identity; fall back to full URL+headers hash
+        // when a direct caller omits userScope so auth-bearing URLs never leak.
+        scope: extra?.userScope ?? `anon:${videoAuthScope(video)}`,
+        titles: extra?.titles ?? null,
+        selfAudioDelivery: extra?.selfAudioDelivery ?? 'hls',
         trustedAudioAddons: trustedAudioAddons ?? null,
         poolOptions,
         preserveVideoOrder: Boolean(preserveVideoOrder),
         bestOfBoth: streamMergeBestOfBothEnabled(),
-        ...(presetKey
-          ? { presetId: presetKey.presetId, hls: presetKey.hls }
+        ...(extra?.presetId
+          ? { presetId: extra.presetId, hls: extra.hls }
           : {}),
       })
     )
@@ -409,10 +434,11 @@ function buildSelectionReuseKey(
 function getReusableSelection(key: string): SelectionReuseEntry | undefined {
   const entry = selectionReuseCache.get(key);
   if (!entry) return undefined;
-  if (
-    Date.now() - entry.createdAt > SELECTION_REUSE_TTL_MS ||
-    !muxRegistry.peek(entry.sessionId)
-  ) {
+  const expired = Date.now() - entry.createdAt > SELECTION_REUSE_TTL_MS;
+  const usable =
+    (entry.directOnly === true && entry.selectedPair !== null) ||
+    Boolean(muxRegistry.peek(entry.sessionId));
+  if (expired || !usable) {
     selectionReuseCache.delete(key);
     return undefined;
   }
@@ -930,7 +956,8 @@ export async function injectStreamMergeStreams(
           video,
           trustedAudioAddons,
           poolOptions,
-          options.preserveVideoOrder
+          options.preserveVideoOrder,
+          { userScope: options.userScope, titles: options.titles }
         )
       : undefined;
   let reuseEntry = reuseKey ? getReusableSelection(reuseKey) : undefined;
@@ -1183,6 +1210,8 @@ export interface StreamMergePresetInjectionOptions {
   hiddenDonors?: ParsedStream[];
   /** Requested metadata titles (original + aliases) used by the title guard. */
   titles?: string[];
+  /** Caller/tenant scope so selectionReuseCache never leaks sessions across users. */
+  userScope?: string;
   /** Language fallback used by presets that leave language empty. */
   preferredLanguages?: string[];
   refreshStreams?: () => Promise<ParsedStream[]>;
@@ -1440,10 +1469,35 @@ export async function injectStreamMergePresetStreams(
             preset.trustedAudioAddons,
             poolOptions,
             options.preserveVideoOrder,
-            { presetId: preset.id, hls }
+            {
+              userScope: options.userScope,
+              titles: options.titles,
+              selfAudioDelivery: directSelfAudio ? 'direct' : 'hls',
+              presetId: preset.id,
+              hls,
+            }
           )
         : undefined;
     let reuseEntry = reuseKey ? getReusableSelection(reuseKey) : undefined;
+    if (
+      directSelfAudio &&
+      reuseEntry?.directOnly &&
+      reuseEntry.selectedPair?.video.url
+    ) {
+      const pair = reuseEntry.selectedPair;
+      return {
+        kind: 'direct',
+        key: pair.video.url!,
+        index,
+        card: buildDirectMergeStream(
+          pair.video,
+          label,
+          pinToTop,
+          pair.audioTrack,
+          card
+        ),
+      };
+    }
     let sessionId: string;
     if (reuseEntry) {
       sessionId = reuseEntry.sessionId;
@@ -1617,6 +1671,7 @@ export async function injectStreamMergePresetStreams(
           );
           // The selection session existed only to confirm the pair; direct
           // cards never expose it or start HLS playback, so drop it now.
+          reuseEntry.directOnly = true;
           muxRegistry.discard(sessionId);
           return {
             kind: 'direct',

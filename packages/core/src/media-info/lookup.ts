@@ -334,13 +334,25 @@ export function isTrustedProbeRecord(
   return reportedBy === 'ffprobe' || (!reportedBy && origin === LOCAL_ORIGIN);
 }
 
+/**
+ * Fast AIOMux probes omit chapters/frames/HDR10+ and use version 0 so they
+ * never overwrite full local probes (version >= MEDIA_INFO_VERSION) and never
+ * prevent the background full prober (`hasCurrent`) from upgrading the row.
+ */
+const MEDIA_INFO_FAST_VERSION = 0;
+
 /** Local stored probe for a stream, without remote lookup network work. */
 export async function trustedProbeMediaInfoFor(
   stream: ParsedStream,
-  metadata?: TitleMetadata
+  metadata?: TitleMetadata,
+  file?: string
 ): Promise<MediaInfoRecord | undefined> {
-  const identity = mediaInfoIdentity(stream);
-  if (!identity) return undefined;
+  const baseIdentity = mediaInfoIdentity(stream);
+  if (!baseIdentity) return undefined;
+  const identity =
+    file && !baseIdentity.file && !baseIdentity.filename
+      ? { ...baseIdentity, file }
+      : baseIdentity;
   const [found] = await findRecords([identity], async () => metadata, true);
   return found && isTrustedProbeRecord(found.record, found.origin)
     ? found.record
@@ -389,7 +401,7 @@ export async function storeProbeMediaInfo(
           ? size
           : null,
       info,
-      version: MEDIA_INFO_VERSION,
+      version: MEDIA_INFO_FAST_VERSION,
       title: identity.title ?? null,
     }))
   );

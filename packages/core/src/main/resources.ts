@@ -517,6 +517,7 @@ export async function processStreams(
             preserveVideoOrder: true,
             hiddenDonors,
             titles: mergeTitles,
+            userScope: userScopeKey(ctx.userData),
             preferredLanguages: [
               ...new Set([...preferredLanguages, 'Portuguese' as const]),
             ],
@@ -551,6 +552,7 @@ export async function processStreams(
             filters: streamMerge.filters,
             hiddenDonors: bestOfBoth ? hiddenDonors : undefined,
             titles: mergeTitles,
+            userScope: userScopeKey(ctx.userData),
           }
         );
       }

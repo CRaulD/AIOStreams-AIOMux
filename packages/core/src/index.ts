@@ -57,6 +57,10 @@ export {
   httpSequentialReader,
 } from './media-info/readers.js';
 export {
+  extractHlsVideoIndex,
+  withHlsVideoProxy,
+} from './mux/hls-video-index.js';
+export {
   withLoopbackUrl,
   type FileReader,
 } from './media-info/loopback.js';

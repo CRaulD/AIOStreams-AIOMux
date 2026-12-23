@@ -2231,10 +2231,15 @@ class HlsSessionImpl implements HlsSession {
         const audioSeek = Math.max(0, rawAudioStart);
         const audioDelay = rawAudioStart < 0 ? -rawAudioStart : 0;
         const audioDur = Math.max(0.001, end - start - audioDelay);
+        const hlsProtocolWhitelist =
+          this.ctx.hlsVideoProxy &&
+          /^http:\/\/127\.0\.0\.1:\d+\//.test(this.ctx.audioUrl)
+            ? 'file,http,tcp,crypto'
+            : 'file,http,https,tcp,tls,crypto';
         args = [
           '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
           '-fflags', '+discardcorrupt',
-          '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+          '-protocol_whitelist', hlsProtocolWhitelist,
           '-allowed_extensions', 'ALL',
           ...inputPacingArgs,
           '-i', videoWindowPath,
@@ -2552,10 +2557,15 @@ class HlsSessionImpl implements HlsSession {
       const audioSeek = Math.max(0, rawAudioStart);
       const audioDelay = rawAudioStart < 0 ? -rawAudioStart : 0;
       const audioDur = Math.max(0.001, segment.end - segment.start - audioDelay);
+      const hlsProtocolWhitelist =
+        this.ctx.hlsVideoProxy &&
+        /^http:\/\/127\.0\.0\.1:\d+\//.test(this.ctx.audioUrl)
+          ? 'file,http,tcp,crypto'
+          : 'file,http,https,tcp,tls,crypto';
       args = [
         '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
         '-fflags', '+discardcorrupt',
-        '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+        '-protocol_whitelist', hlsProtocolWhitelist,
         '-allowed_extensions', 'ALL',
         '-i', videoWindowPath,
         ...(audioDelay > 0 ? ['-itsoffset', audioDelay.toFixed(6)] : []),
@@ -3375,6 +3385,32 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
       await closing;
     };
 
+    const withAudioLoopback = async (
+      use: (audioLoopback: string) => Promise<void>
+    ): Promise<void> => {
+      if (audio.hlsUrl) {
+        const audioHlsIndex = await withInputRole('audio', () =>
+          extractHlsVideoIndex(audio.hlsUrl!, {
+            headers: audioHeaders,
+            timeoutMs: readTimeoutMs,
+            signal: lifetime.signal,
+          })
+        );
+        await withHlsVideoProxy(
+          audioHlsIndex.segments,
+          audioHeaders,
+          async (audioProxy) => {
+            await use(
+              audioProxy.windowUrl(0, audioHlsIndex.segments.length - 1)
+            );
+          },
+          { timeoutMs: readTimeoutMs }
+        );
+        return;
+      }
+      await withLoopbackUrl(timedReader(audio, readTimeoutMs), use);
+    };
+
     if (ctx.hlsVideoUrl) {
       const hlsIndex = await withInputRole('video', () =>
         extractHlsVideoIndex(ctx.hlsVideoUrl!, {
@@ -3388,7 +3424,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
         ctx.hlsVideoHeaders,
         async (proxy) => {
           ctx.hlsVideoProxy = proxy;
-          await withLoopbackUrl(timedReader(audio, readTimeoutMs), async (audioLoopback) => {
+          await withAudioLoopback(async (audioLoopback) => {
             await openSessionInLoopbacks(ctx.hlsVideoUrl!, audioLoopback, hlsIndex);
           });
         },
@@ -3396,7 +3432,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
       );
     } else {
       await withLoopbackUrl(timedReader(video, readTimeoutMs), async (videoLoopback) => {
-        await withLoopbackUrl(timedReader(audio, readTimeoutMs), async (audioLoopback) => {
+        await withAudioLoopback(async (audioLoopback) => {
           await openSessionInLoopbacks(videoLoopback, audioLoopback);
         });
       });
