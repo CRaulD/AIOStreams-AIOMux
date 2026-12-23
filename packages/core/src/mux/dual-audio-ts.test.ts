@@ -34,11 +34,43 @@ describe('dual-audio ffmpeg mapping args', () => {
         '-ac:a:0',
         '2',
         '-filter:a:0',
-        'aresample=async=1:first_pts=0',
+        'aresample=async=1',
       ]
     );
     assert.deepEqual(
       buildAudioCodecArgs({ codec: 'eac3', bitrate: '448k' }),
+      [
+        '-c:a',
+        'eac3',
+        '-b:a',
+        '448k',
+        '-af',
+        'aresample=async=1',
+      ]
+    );
+    assert.deepEqual(
+      buildAudioCodecArgs(
+        { codec: 'aac', bitrate: '192k', channels: 2 },
+        0,
+        { resetFirstPts: true }
+      ),
+      [
+        '-c:a:0',
+        'aac',
+        '-b:a:0',
+        '192k',
+        '-ac:a:0',
+        '2',
+        '-filter:a:0',
+        'aresample=async=1:first_pts=0',
+      ]
+    );
+    assert.deepEqual(
+      buildAudioCodecArgs(
+        { codec: 'eac3', bitrate: '448k' },
+        undefined,
+        { resetFirstPts: true }
+      ),
       [
         '-c:a',
         'eac3',
@@ -54,6 +86,47 @@ describe('dual-audio ffmpeg mapping args', () => {
         { codec: 'aac', bitrate: '192k', channels: 2 },
         { trackIndex: 2, language: 'English' },
         'Portuguese'
+      ),
+      [
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-map',
+        '0:a:2',
+        '-map_chapters',
+        '-1',
+        '-map_metadata',
+        '-1',
+        '-c:v',
+        'copy',
+        '-c:a:0',
+        'aac',
+        '-b:a:0',
+        '192k',
+        '-ac:a:0',
+        '2',
+        '-filter:a:0',
+        'aresample=async=1',
+        '-c:a:1',
+        'copy',
+        '-disposition:a:0',
+        'default',
+        '-disposition:a:1',
+        '0',
+        '-metadata:s:a:0',
+        'language=por',
+        '-metadata:s:a:1',
+        'language=eng',
+      ]
+    );
+    assert.deepEqual(
+      buildDualAudioMappingArgs(
+        '1:a:0',
+        { codec: 'aac', bitrate: '192k', channels: 2 },
+        { trackIndex: 2, language: 'English' },
+        'Portuguese',
+        { resetFirstPts: true }
       ),
       [
         '-map',

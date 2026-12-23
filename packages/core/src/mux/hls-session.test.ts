@@ -2,9 +2,6 @@ import { after, before, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  createHash,
-} from 'node:crypto';
-import {
   cpSync,
   existsSync,
   mkdirSync,
@@ -20,6 +17,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  cacheKey,
   createHlsSession,
   hlsMetadataWriteCount,
   muxHlsBackground,
@@ -229,23 +227,13 @@ function probeSegment(file: string): SegmentProbe {
   };
 }
 
-/** Mirrors the controller's canonical key so tests can inspect cache dirs. */
+/** Uses the controller's canonical key so tests can inspect cache dirs. */
 function keyOf(options: HlsSessionOptions): string {
-  const canonical = (headers: Record<string, string>): [string, string][] => {
-    const byName = new Map<string, string>();
-    for (const [key, value] of Object.entries(headers)) {
-      const name = key.trim().toLowerCase();
-      if (name) byName.set(name, String(value).trim());
-    }
-    return [...byName.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  };
-  return createHash('sha256').update(JSON.stringify([
-    options.videoUrl,
-    options.audioUrl,
-    options.audioTrackIndex ?? 0,
-    canonical({ ...options.headers, ...options.videoHeaders }),
-    canonical({ ...options.headers, ...options.audioHeaders }),
-  ])).digest('hex');
+  return cacheKey(
+    options,
+    { ...options.headers, ...options.videoHeaders },
+    { ...options.headers, ...options.audioHeaders }
+  );
 }
 
 let dir: string;

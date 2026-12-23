@@ -285,15 +285,37 @@ describe('audio-only transcode fallback', () => {
       });
       assert.equal(session.stats().audioTranscode, true);
       const lastIdx = Math.max(0, session.segments.length - 1);
+      assert.ok(lastIdx > 0);
+      assert.ok(session.segments[lastIdx]!.start > 0);
       const seg = await session.getSegment(lastIdx);
       const { stdout } = await execFileAsync('ffprobe', [
         '-v', 'error', '-print_format', 'json', '-show_streams', seg.file,
       ]);
-      const parsed = JSON.parse(stdout) as { streams: Array<{ codec_type: string; codec_name: string }> };
+      const parsed = JSON.parse(stdout) as {
+        streams: Array<{
+          codec_type: string;
+          codec_name: string;
+          start_time?: string;
+        }>;
+      };
       const v = parsed.streams.find((s) => s.codec_type === 'video');
       const a = parsed.streams.find((s) => s.codec_type === 'audio');
       assert.equal(v?.codec_name, 'h264');
       assert.equal(a?.codec_name, 'aac');
+      const videoStart = Number(v?.start_time);
+      const audioStart = Number(a?.start_time);
+      assert.ok(Number.isFinite(videoStart), `invalid video start_time: ${v?.start_time}`);
+      assert.ok(Number.isFinite(audioStart), `invalid audio start_time: ${a?.start_time}`);
+      // -copyts seeks retain the segment start PTS; first_pts=0 would pin
+      // audio near 0 while video advances to the seek position.
+      assert.ok(
+        audioStart > session.segments[lastIdx]!.start,
+        `audio start_time reset to ${audioStart} (segment start ${session.segments[lastIdx]!.start})`
+      );
+      assert.ok(
+        Math.abs(audioStart - videoStart) < 0.25,
+        `audio start_time ${audioStart} misaligned with video start_time ${videoStart}`
+      );
     } finally {
       if (session) await session.close().catch(() => undefined);
       if (server) {

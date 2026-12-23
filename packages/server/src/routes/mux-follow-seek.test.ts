@@ -43,6 +43,8 @@ let activeHlsFollowOpeningCount: typeof import('./mux.js').activeHlsFollowOpenin
 let hlsFollowBackgroundReadRate: typeof import('./mux.js').hlsFollowBackgroundReadRate;
 let hlsFirstPlaySyncWaitMs: typeof import('./mux.js').hlsFirstPlaySyncWaitMs;
 let followSeekTuningForSession: typeof import('./mux.js').followSeekTuningForSession;
+let buildFollowHlsCacheKey: typeof import('./mux.js').buildFollowHlsCacheKey;
+let followContentKey: typeof import('./mux.js').followContentKey;
 let StreamMergeSchema: typeof import('@aiostreams/core').StreamMergeSchema;
 let resolveStreamMergeHlsConfig: typeof import('@aiostreams/core').resolveStreamMergeHlsConfig;
 let rangedOrigin: Origin;
@@ -221,6 +223,8 @@ before(async () => {
     hlsFollowBackgroundReadRate,
     hlsFirstPlaySyncWaitMs,
     followSeekTuningForSession,
+    buildFollowHlsCacheKey,
+    followContentKey,
   } = await import('./mux.js'));
 
   const videoFile = join(root, 'video.mp4');
@@ -721,6 +725,61 @@ it('promotes at most one backup per role per session and never touches the other
   );
   assert.equal(session.videoUrl, 'https://cdn.example/video-2.mkv');
   assert.equal(session.backupVideos.length, 1);
+});
+
+it('builds distinct follow-seek cache and content keys for audio layouts', () => {
+  const id = createSession(
+    'https://cdn.example/video.mkv',
+    'https://cdn.example/audio.m4a'
+  );
+  const session = muxRegistry.get(id)!;
+  configureSyncIdentity(session, 'audio.m4a');
+  const baseCache = buildFollowHlsCacheKey(session);
+  const baseContent = followContentKey(session);
+  assert.ok(baseCache);
+
+  const secondaryVariants = [
+    undefined,
+    { trackIndex: 1, language: 'eng' },
+    { trackIndex: 2, language: 'eng' },
+    { trackIndex: 1, language: 'spa' },
+    { trackIndex: 1 },
+  ];
+  const cacheKeys: string[] = [];
+  const contentKeys: string[] = [];
+  for (const secondaryAudio of secondaryVariants) {
+    session.secondaryAudio = secondaryAudio;
+    session.audioTranscode = undefined;
+    const cache = buildFollowHlsCacheKey(session);
+    assert.ok(cache);
+    cacheKeys.push(cache);
+    contentKeys.push(followContentKey(session));
+  }
+  assert.equal(new Set(cacheKeys).size, cacheKeys.length);
+  assert.equal(new Set(contentKeys).size, contentKeys.length);
+
+  const transcodeVariants = [
+    undefined,
+    { codec: 'aac' as const, bitrate: '192k', channels: 2 },
+    { codec: 'eac3' as const, bitrate: '448k', channels: 2 },
+    { codec: 'aac' as const, bitrate: '256k', channels: 2 },
+    { codec: 'aac' as const, bitrate: '192k', channels: 6 },
+    { codec: 'aac' as const, bitrate: '192k' },
+  ];
+  const transcodeCacheKeys: string[] = [];
+  const transcodeContentKeys: string[] = [];
+  session.secondaryAudio = undefined;
+  for (const audioTranscode of transcodeVariants) {
+    session.audioTranscode = audioTranscode;
+    const cache = buildFollowHlsCacheKey(session);
+    assert.ok(cache);
+    transcodeCacheKeys.push(cache);
+    transcodeContentKeys.push(followContentKey(session));
+  }
+  assert.equal(new Set(transcodeCacheKeys).size, transcodeCacheKeys.length);
+  assert.equal(new Set(transcodeContentKeys).size, transcodeContentKeys.length);
+  assert.equal(transcodeCacheKeys[0], baseCache);
+  assert.equal(transcodeContentKeys[0], baseContent);
 });
 
 it('recomputes audio transcode and validates secondary audio when backup audio is promoted', () => {

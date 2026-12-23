@@ -820,7 +820,22 @@ function buildSyncCacheKey(session: MuxSession): string | undefined {
  * rotated signed URL (FenixFlix audio token, Comet playback token) reuses the
  * previous index and warm segments instead of rebuilding everything cold.
  */
-function buildFollowHlsCacheKey(session: MuxSession): string | undefined {
+function followAudioVariant(session: MuxSession): unknown[] {
+  const secondary = session.secondaryAudio;
+  const transcode = session.audioTranscode;
+  return [
+    secondary
+      ? [secondary.trackIndex, secondary.language ?? null]
+      : null,
+    transcode
+      ? [transcode.codec, transcode.bitrate, transcode.channels ?? null]
+      : null,
+  ];
+}
+
+export function buildFollowHlsCacheKey(
+  session: MuxSession
+): string | undefined {
   const syncKey = buildSyncCacheKey(session);
   if (!syncKey) return undefined;
   let videoHost = '';
@@ -830,12 +845,24 @@ function buildFollowHlsCacheKey(session: MuxSession): string | undefined {
     // keep empty host
   }
   return createHash('sha256')
-    .update(`follow-hls:${syncKey}:${videoHost}`)
+    .update(
+      JSON.stringify([
+        'follow-hls',
+        syncKey,
+        videoHost,
+        ...followAudioVariant(session),
+      ])
+    )
     .digest('hex');
 }
 
-function followContentKey(session: MuxSession): string {
-  return `${session.videoUrl}\0${session.audioUrl ?? ''}\0${session.audioTrackIndex ?? ''}`;
+export function followContentKey(session: MuxSession): string {
+  return JSON.stringify([
+    session.videoUrl,
+    session.audioUrl ?? '',
+    session.audioTrackIndex ?? null,
+    ...followAudioVariant(session),
+  ]);
 }
 
 /**

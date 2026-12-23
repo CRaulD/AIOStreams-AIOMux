@@ -418,7 +418,8 @@ export { muxHlsPrefetchAhead } from './env.js';
 
 export function buildAudioCodecArgs(
   audioTranscode?: MuxAudioTranscode,
-  streamIndex?: number
+  streamIndex?: number,
+  options: { resetFirstPts?: boolean } = {}
 ): string[] {
   const sel = streamIndex !== undefined ? `:a:${streamIndex}` : ':a';
   if (!audioTranscode) {
@@ -435,7 +436,9 @@ export function buildAudioCodecArgs(
   }
   args.push(
     streamIndex !== undefined ? `-filter${sel}` : '-af',
-    'aresample=async=1:first_pts=0'
+    options.resetFirstPts
+      ? 'aresample=async=1:first_pts=0'
+      : 'aresample=async=1'
   );
   return args;
 }
@@ -458,14 +461,15 @@ export function buildDualAudioMappingArgs(
   primaryMap: string,
   audioTranscode: MuxAudioTranscode | undefined,
   secondaryAudio: MuxSecondaryAudio | undefined,
-  primaryAudioLanguage: string | undefined
+  primaryAudioLanguage: string | undefined,
+  options: { resetFirstPts?: boolean } = {}
 ): string[] {
   const args: string[] = ['-map', '0:v:0', '-map', primaryMap];
   if (secondaryAudio) {
     args.push('-map', `0:a:${secondaryAudio.trackIndex}`);
   }
   args.push('-map_chapters', '-1', '-map_metadata', '-1', '-c:v', 'copy');
-  args.push(...buildAudioCodecArgs(audioTranscode, 0));
+  args.push(...buildAudioCodecArgs(audioTranscode, 0, options));
   if (secondaryAudio) {
     args.push('-c:a:1', 'copy', '-disposition:a:0', 'default', '-disposition:a:1', '0');
     const pLang = sanitizeIsoLang(primaryAudioLanguage);
@@ -695,7 +699,7 @@ async function writeSyncOffsetCache(
   }
 }
 
-function cacheKey(
+export function cacheKey(
   options: HlsSessionOptions,
   videoHeaders: Record<string, string>,
   audioHeaders: Record<string, string>
@@ -706,6 +710,19 @@ function cacheKey(
     options.audioTrackIndex ?? 0,
     canonicalHeaders(videoHeaders),
     canonicalHeaders(audioHeaders),
+    options.secondaryAudio
+      ? [
+          options.secondaryAudio.trackIndex,
+          options.secondaryAudio.language ?? null,
+        ]
+      : null,
+    options.audioTranscode
+      ? [
+          options.audioTranscode.codec,
+          options.audioTranscode.bitrate,
+          options.audioTranscode.channels ?? null,
+        ]
+      : null,
   ];
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');
 }
@@ -2371,7 +2388,8 @@ class HlsSessionImpl implements HlsSession {
             map,
             this.ctx.audioTranscode,
             this.ctx.secondaryAudio,
-            this.ctx.primaryAudioLanguage
+            this.ctx.primaryAudioLanguage,
+            { resetFirstPts: true }
           ),
           '-threads', '1',
           // Drop negative-PTS audio packets before the seek point so MP4 audio donors align to 0ms.
@@ -2713,7 +2731,8 @@ class HlsSessionImpl implements HlsSession {
           map,
           this.ctx.audioTranscode,
           this.ctx.secondaryAudio,
-          this.ctx.primaryAudioLanguage
+          this.ctx.primaryAudioLanguage,
+          { resetFirstPts: true }
         ),
         '-ss', '0',
         '-f', 'mpegts',

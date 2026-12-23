@@ -389,7 +389,7 @@ function videoAuthScope(video: ParsedStream): string {
     .digest('hex');
 }
 
-function buildSelectionReuseKey(
+export function buildSelectionReuseKey(
   mode: 'server' | 'client' | 'hls',
   baseUrl: string,
   label: string,
@@ -404,6 +404,7 @@ function buildSelectionReuseKey(
     selfAudioDelivery?: StreamMergeSelfAudioDelivery;
     presetId?: string;
     hls?: ResolvedStreamMergeHlsConfig;
+    includeOriginalAudio?: boolean;
   }
 ): string {
   return createHash('sha256')
@@ -422,6 +423,7 @@ function buildSelectionReuseKey(
         trustedAudioAddons: trustedAudioAddons ?? null,
         poolOptions,
         preserveVideoOrder: Boolean(preserveVideoOrder),
+        includeOriginalAudio: extra?.includeOriginalAudio === true,
         bestOfBoth: streamMergeBestOfBothEnabled(),
         ...(extra?.presetId
           ? { presetId: extra.presetId, hls: extra.hls }
@@ -1476,6 +1478,7 @@ export async function injectStreamMergePresetStreams(
               selfAudioDelivery: directSelfAudio ? 'direct' : 'hls',
               presetId: preset.id,
               hls,
+              includeOriginalAudio: preset.includeOriginalAudio === true,
             }
           )
         : undefined;
