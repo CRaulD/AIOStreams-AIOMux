@@ -26,6 +26,11 @@ import {
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { withBlockCache } from '../media-info/block-cache.js';
 import { probeMediaInfo } from '../media-info/ffprobe.js';
+import {
+  mediaInfoIdentity,
+  storeProbeMediaInfo,
+  trustedProbeMediaInfoFor,
+} from '../media-info/lookup.js';
 import type { MediaInfoRecord } from '../media-info/record.js';
 import {
   hlsAudioCodec,
@@ -1236,6 +1241,61 @@ export function resetMuxProbeState(): void {
   probeCircuitDeferred.clear();
 }
 
+function openedFileName(file: unknown): string | undefined {
+  if (typeof file !== 'object' || file === null || !('name' in file)) {
+    return undefined;
+  }
+  const name = (file as { name?: unknown }).name;
+  return typeof name === 'string' && name.trim() ? name : undefined;
+}
+
+/** Reuse a trustworthy stored container probe, still only after open revalidation. */
+async function storedProbeMediaInfo(
+  stream: ParsedStream
+): Promise<MediaInfoRecord | undefined> {
+  const url = stream.url;
+  try {
+    const record = await trustedProbeMediaInfoFor(stream);
+    if (record && url) {
+      rememberBounded(probeMediaInfoCache, url, record, MAX_PROBE_SNAPSHOTS);
+    }
+    return record;
+  } catch (err) {
+    logger.debug(
+      {
+        url: url ? makeUrlLogSafe(url) : undefined,
+        err: (err as Error)?.message,
+      },
+      'stored media info lookup failed; probing with ffprobe'
+    );
+    return undefined;
+  }
+}
+
+/** Write a fresh AIOMux probe back so formatter and later selections reuse it. */
+function writeProbeMediaInfo(
+  stream: ParsedStream,
+  record: MediaInfoRecord | undefined,
+  file?: string,
+  size?: number
+): Promise<void> | undefined {
+  // Streams without a stored-media identity keep the original hot-path timing.
+  if (!record || !mediaInfoIdentity(stream)) return undefined;
+  return (async () => {
+    try {
+      await storeProbeMediaInfo(stream, record, { file, size });
+    } catch (err) {
+      logger.debug(
+        {
+          url: stream.url ? makeUrlLogSafe(stream.url) : undefined,
+          err: (err as Error)?.message,
+        },
+        'could not store AIOMux probe in media info'
+      );
+    }
+  })();
+}
+
 export async function openProbedInput(
   url: string,
   signal: AbortSignal,
@@ -1285,7 +1345,7 @@ async function probeRealResolution(
   // A reuse path always returns below, before the input is read.
   let input!: Awaited<ReturnType<typeof openProbedInput>>;
   const cached = probeResolutionCache.get(url);
-  const known = probeMediaInfoCache.get(url);
+  let known = probeMediaInfoCache.get(url);
   const reuseCache =
     opened?.has(url) === true && (cached !== undefined || known !== undefined);
   const controller = new AbortController();
@@ -1377,6 +1437,9 @@ async function probeRealResolution(
   // The open above already revalidated the origin; a cached result only spares
   // the ffprobe, it never turns a dead origin into a playable candidate.
   if (cached !== undefined && cached > 0) return cached;
+  if (!known && mediaInfoIdentity(stream)) {
+    known = await storedProbeMediaInfo(stream);
+  }
   if (known) {
     const track = pickVideoTrack(known);
     mergeSnapshot(url, {
@@ -1419,7 +1482,7 @@ async function probeRealResolution(
             ),
           input.sequential
         );
-    result = await Promise.resolve(probedInfo).then((info) => {
+    result = await Promise.resolve(probedInfo).then(async (info) => {
       if (!info) {
         mergeSnapshot(url, {
           probeFailed:
@@ -1430,6 +1493,13 @@ async function probeRealResolution(
         return null;
       }
       rememberBounded(probeMediaInfoCache, url, info, MAX_PROBE_SNAPSHOTS);
+      const writeback = writeProbeMediaInfo(
+        stream,
+        info,
+        openedFileName(input.file),
+        input.file.size
+      );
+      if (writeback) await writeback;
       const videos = info.tracks.filter(
         (t): t is ProbedVideoTrack => t.type === 'video'
       );
@@ -2675,7 +2745,7 @@ async function probeAudioTrackIndex(
         ]
       : null,
   ]);
-  const mediaInfo = probeMediaInfoCache.get(url);
+  let mediaInfo = probeMediaInfoCache.get(url);
   const cached = probeAudioTrackCache.get(cacheKey);
   const reuseCache =
     opened?.has(url) === true &&
@@ -2723,6 +2793,9 @@ async function probeAudioTrackIndex(
   }
   // The open above already revalidated the origin; the caches only spare the
   // ffprobe, they never turn a dead origin into a usable audio donor.
+  if (!mediaInfo && mediaInfoIdentity(stream)) {
+    mediaInfo = await storedProbeMediaInfo(stream);
+  }
   if (mediaInfo) {
     rememberBounded(probeMediaInfoCache, url, mediaInfo, MAX_PROBE_SNAPSHOTS);
     const selection = selectAudioTrack(
@@ -2766,9 +2839,16 @@ async function probeAudioTrackIndex(
           true
         ),
       input.sequential
-    ).then((info) => {
+    ).then(async (info) => {
       if (!info) throw new Error('Audio probe returned no media info');
       rememberBounded(probeMediaInfoCache, url, info, MAX_PROBE_SNAPSHOTS);
+      const writeback = writeProbeMediaInfo(
+        stream,
+        info,
+        openedFileName(input.file),
+        input.file.size
+      );
+      if (writeback) await writeback;
       const selection = selectAudioTrack(
         info,
         preferred,

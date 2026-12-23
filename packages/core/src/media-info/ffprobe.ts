@@ -302,9 +302,12 @@ export async function probeMediaInfo(
       .sort((a, b) => a.index - b.index);
     if (tracks.length === 0) return undefined;
     const duration = number(output.format?.duration);
-    return duration !== undefined
-      ? { duration, chapters: false, tracks }
-      : { chapters: false, tracks };
+    return {
+      reportedBy: 'ffprobe',
+      chapters: false,
+      tracks,
+      ...(duration !== undefined ? { duration } : {}),
+    };
   }
   try {
     output = await run(
@@ -341,5 +344,6 @@ export async function probeMediaInfo(
     bitrate: number(output.format?.bit_rate),
     chapters: (output.chapters?.length ?? 0) > 0,
     tracks,
+    reportedBy: 'ffprobe',
   };
 }

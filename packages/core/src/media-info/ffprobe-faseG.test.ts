@@ -80,6 +80,7 @@ describe('ffprobe fast mode (fase G)', () => {
     );
     assert.ok(record);
     assert.equal(record.chapters, false);
+    assert.equal(record.reportedBy, 'ffprobe');
     const kinds = record.tracks.map((track) => track.type);
     assert.ok(kinds.includes('video'), 'fast probe saw the video track');
     assert.ok(kinds.includes('audio'), 'fast probe saw the audio track');
@@ -92,6 +93,7 @@ describe('ffprobe fast mode (fase G)', () => {
     }
     const record = await probeMediaInfo('ffprobe', file);
     assert.ok(record);
+    assert.equal(record.reportedBy, 'ffprobe');
     const kinds = record.tracks.map((track) => track.type);
     assert.ok(kinds.includes('video'), 'default probe saw the video track');
     assert.ok(kinds.includes('audio'), 'default probe saw the audio track');

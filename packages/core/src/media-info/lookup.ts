@@ -23,7 +23,11 @@ import type { StreamContext } from '../streams/context.js';
 import { createLogger, hasTrackLists } from '../utils/index.js';
 import { applyMediaInfo } from './apply.js';
 import { mediaInfoIdentity, type MediaInfoIdentity } from './identity.js';
-import type { MediaInfoRecord, MediaTrack } from './record.js';
+import {
+  MEDIA_INFO_VERSION,
+  type MediaInfoRecord,
+  type MediaTrack,
+} from './record.js';
 import { REMOTE_ORIGIN_PREFIX, remoteRows } from './remote.js';
 import { noteLookup, sourceOf } from './activity.js';
 
@@ -182,7 +186,8 @@ interface Found {
  */
 async function findRecords(
   identities: MediaInfoIdentity[],
-  metadata: () => Promise<TitleMetadata | undefined>
+  metadata: () => Promise<TitleMetadata | undefined>,
+  localOnly = false
 ): Promise<(Found | undefined)[]> {
   const aliases = await UsenetLibraryRepository.resolveAliases(
     identities.flatMap((i) => (i.nzbHash ? [i.nzbHash] : []))
@@ -203,7 +208,9 @@ async function findRecords(
     add(row);
   }
   const unknown = keys.filter((k) => !k.some((key) => rowsByKey.has(key)));
-  for (const row of await remoteRows(unknown.flat())) add(row);
+  if (!localOnly) {
+    for (const row of await remoteRows(unknown.flat())) add(row);
+  }
 
   const picks: (Pick | undefined)[] = [];
   for (const [index, identity] of identities.entries()) {
@@ -289,6 +296,107 @@ export async function storedMediaInfoFor(
 ): Promise<MediaInfoRecord | undefined> {
   const [found] = await findRecords([identity], async () => metadata);
   return found?.record;
+}
+
+/**
+ * Only a real container probe can skip AIOMux's own ffprobe: records a store
+ * inferred from an indexer/addon, or partial records, stay fallback-only.
+ */
+export function isTrustedProbeRecord(
+  record: MediaInfoRecord,
+  origin: string
+): boolean {
+  if (
+    typeof record.duration !== 'number' ||
+    !Number.isFinite(record.duration) ||
+    record.duration <= 0
+  ) {
+    return false;
+  }
+  if (!Array.isArray(record.tracks) || record.tracks.length === 0) return false;
+  if (
+    !record.tracks.some(
+      (track) => track.type === 'video' || track.type === 'audio'
+    )
+  ) {
+    return false;
+  }
+  const complete = record.tracks.every(
+    (track) =>
+      Number.isInteger(track.index) &&
+      track.index >= 0 &&
+      typeof track.codec === 'string' &&
+      track.codec.trim().length > 0 &&
+      typeof track.language === 'string' &&
+      track.language.trim().length > 0
+  );
+  if (!complete) return false;
+  const reportedBy = record.reportedBy?.trim().toLowerCase();
+  // Existing rows written before `reportedBy` was stamped are still ours:
+  // only the local prober writes origin `local`.
+  return reportedBy === 'ffprobe' || (!reportedBy && origin === LOCAL_ORIGIN);
+}
+
+/** Local stored probe for a stream, without remote lookup network work. */
+export async function trustedProbeMediaInfoFor(
+  stream: ParsedStream,
+  metadata?: TitleMetadata
+): Promise<MediaInfoRecord | undefined> {
+  const identity = mediaInfoIdentity(stream);
+  if (!identity) return undefined;
+  const [found] = await findRecords([identity], async () => metadata, true);
+  return found && isTrustedProbeRecord(found.record, found.origin)
+    ? found.record
+    : undefined;
+}
+
+/** Persist an AIOMux ffprobe result so formatter and future selections share it. */
+export async function storeProbeMediaInfo(
+  stream: ParsedStream,
+  record: MediaInfoRecord,
+  options: { file?: string; size?: number } = {}
+): Promise<boolean> {
+  const identity = mediaInfoIdentity(stream);
+  if (!identity) return false;
+  const file =
+    identity.file ?? identity.filename ?? options.file ?? stream.filename;
+  if (!file) return false;
+  if (
+    !record.tracks.some(
+      (track) => track.type === 'video' || track.type === 'audio'
+    )
+  ) {
+    return false;
+  }
+  const keys = new Set(identity.releaseKeys);
+  if (identity.nzbHash) {
+    const aliases = await UsenetLibraryRepository.resolveAliases([
+      identity.nzbHash,
+    ]).catch(() => new Map<string, string>());
+    const contentKey = nzbContentKey(
+      aliases.get(identity.nzbHash) ?? identity.nzbHash
+    );
+    if (contentKey) keys.add(contentKey);
+  }
+  if (keys.size === 0) return false;
+  const size = options.size ?? record.size;
+  const info: MediaInfoRecord = { ...record, reportedBy: 'ffprobe' };
+  await MediaInfoRepository.upsert(
+    [...keys].map((releaseKey) => ({
+      releaseKey,
+      file,
+      origin: LOCAL_ORIGIN,
+      releaseFiles: 0,
+      size:
+        typeof size === 'number' && Number.isFinite(size) && size > 0
+          ? size
+          : null,
+      info,
+      version: MEDIA_INFO_VERSION,
+      title: identity.title ?? null,
+    }))
+  );
+  return true;
 }
 
 export async function resolveStoredMediaInfo(
