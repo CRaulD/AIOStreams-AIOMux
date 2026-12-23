@@ -32,7 +32,7 @@ Images are built for `linux/amd64` and `linux/arm64`. See the [README Docker Qui
 Open the **AIOMux** tab in AIOStreams settings:
 
 <p align="center">
-  <img src="images/aiomux/main.png" alt="AIOMux settings page with the preset list and global card display options" width="820">
+  <img src="images/aiomux/features.webp" alt="AIOMux: preset list, HLS playback profiles and server capacity panel" width="900">
 </p>
 
 When AIOMux is enabled, it always builds its own donor pool independently from AIOStreams' global content filters. `STREAM_MERGE_BEST_OF_BOTH=1` must be set on the server for multi-preset cards and the independent pool; with the flag off the legacy single-card behavior is preserved.

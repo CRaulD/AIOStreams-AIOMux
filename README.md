@@ -38,7 +38,7 @@ Portuguese (Brazil)) from another source, delivering one playable **HLS VOD** st
 startup and full seeking support.
 
 <p align="center">
-  <img src="docs/images/aiomux/main.png" alt="AIOMux configuration in AIOStreams settings: language, video addons, audio addons and pool filters" width="820">
+  <img src="docs/images/aiomux/features.webp" alt="AIOMux: preset management, tuned HLS playback profiles and server capacity estimation" width="900">
 </p>
 
 - **Independent donor pool (always active with AIOMux).** AIOMux collects its own donors before
@@ -71,6 +71,12 @@ startup and full seeking support.
   cached offset waits for detection on first open so playback starts aligned; later opens use
   the cache and are fast. If detection cannot confirm an offset, the session falls back to
   offset 0.
+- **Optional server capacity meter and adaptive guard.** With `AIOMUX_CAPACITY_ENABLED=1`,
+  the Server capacity panel and `GET /api/v1/aiomux/capacity` show a one-line ceiling estimate
+  per active preset (based on its maximum selectable resolution), live CPU/RAM and projected
+  load, plus an optional simulator. With `AIOMUX_GUARD_ENABLED=1`, new plays are held only
+  when projected load reaches the reserve target; running plays are never interrupted, and
+  actual playback resolution is charged. Both flags are off by default.
 - **Resilience & series friendly.** Promotes backup video/audio donors on failure, supports
   *Pre-cache Next Episode* (`?warm=1`), and pauses background remux work while segments are
   being delivered.
