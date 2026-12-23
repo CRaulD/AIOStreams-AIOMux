@@ -402,22 +402,6 @@ const QUALITY_TIER_LABELS: Record<CapacityQualityTier, string> = {
   '2160p': '4K',
 };
 
-function formatPlaysNumber(value: number): string {
-  return (Math.round(value * 10) / 10).toFixed(1);
-}
-
-function formatPlaysCount(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0';
-  const rounded = Math.round(value * 10) / 10;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-}
-
-function formatPlaysRange(min: number, max: number): string {
-  if (!Number.isFinite(min) || !Number.isFinite(max)) return '—';
-  if (Math.abs(max - min) < 0.05) return `≈${formatPlaysNumber(min)}`;
-  return `≈${formatPlaysNumber(min)}–${formatPlaysNumber(max)}`;
-}
-
 function formatProfileLabel(profile: string): string {
   if (profile === 'default') return 'Default';
   return profile.charAt(0).toUpperCase() + profile.slice(1);
@@ -438,16 +422,9 @@ interface PresetCeilingRow {
   key: string;
   label: string;
   detail: string;
-  minTier: CapacityQualityTier;
-  maxTier: CapacityQualityTier;
-  /** Safe simultaneous screens at the heaviest selectable resolution (guaranteed floor). */
-  worstSafe: number;
-  /** Safe simultaneous screens at the lightest selectable resolution. */
-  bestSafe: number;
-  /** Raw max screens at the heaviest selectable resolution. */
-  worstRaw: number;
-  /** Raw max screens at the lightest selectable resolution. */
-  bestRaw: number;
+  tier: CapacityQualityTier;
+  safeScreens: number;
+  rawScreens: number;
   bottleneck: CapacityResource | null;
 }
 
@@ -460,15 +437,11 @@ function PresetCapacityRow({
   scaleMax: number;
   liveSessions: number;
 }) {
-  const hasRange = row.minTier !== row.maxTier;
   const max = Math.max(1, scaleMax);
   const pct = (v: number) => Math.min(100, Math.max(0, (v / max) * 100));
-  const guaranteedPct = pct(row.worstSafe);
-  const rangePct = pct(Math.max(0, row.bestSafe - row.worstSafe));
-  const rawPct = pct(Math.max(0, row.bestRaw - row.bestSafe));
-  const tooltip = hasRange
-    ? `${QUALITY_TIER_LABELS[row.maxTier]}: ${row.worstSafe} safe (${row.worstRaw} max) · ${QUALITY_TIER_LABELS[row.minTier]}: ${row.bestSafe} safe (${row.bestRaw} max)`
-    : `${row.bestSafe} safe / ${row.bestRaw} max`;
+  const safePct = pct(row.safeScreens);
+  const rawPct = pct(Math.max(0, row.rawScreens - row.safeScreens));
+  const tooltip = `Up to ${QUALITY_TIER_LABELS[row.tier]}: ~${row.safeScreens} safe (~${row.rawScreens} max)`;
 
   return (
     <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 py-2 sm:grid-cols-[minmax(0,10.5rem)_minmax(0,1fr)_auto]">
@@ -480,63 +453,34 @@ function PresetCapacityRow({
       </div>
 
       <div className="text-right text-[11px] tabular-nums sm:order-3">
-        {hasRange ? (
-          <span>
-            <span
-              className={cn(
-                'font-semibold',
-                row.worstSafe > 0 ? 'text-emerald-300' : 'text-amber-300'
-              )}
-            >
-              {row.worstSafe}
-            </span>{' '}
-            <span className="text-[--muted]">
-              {QUALITY_TIER_LABELS[row.maxTier]}
-            </span>
-            <span className="text-[--muted]"> · </span>
-            <span className="font-semibold text-emerald-300/80">
-              {row.bestSafe}
-            </span>{' '}
-            <span className="text-[--muted]">
-              {QUALITY_TIER_LABELS[row.minTier]}
-            </span>
-          </span>
-        ) : (
-          <span>
-            <span
-              className={cn(
-                'font-semibold',
-                row.bestSafe > 0 ? 'text-emerald-300' : 'text-amber-300'
-              )}
-            >
-              {row.bestSafe} safe
-            </span>
-            <span className="text-[--muted]"> / {row.bestRaw} max</span>
-          </span>
-        )}
+        <span
+          className={cn(
+            'font-semibold',
+            row.safeScreens > 0 ? 'text-emerald-300' : 'text-amber-300'
+          )}
+        >
+          ~{row.safeScreens}
+        </span>{' '}
+        <span className="text-[--muted]">
+          {row.safeScreens === 1 ? 'screen' : 'screens'}
+        </span>
       </div>
 
       <div
         className="relative col-span-2 h-2 overflow-hidden rounded-full bg-white/[0.06] sm:order-2 sm:col-span-1"
         title={tooltip}
       >
-        {guaranteedPct > 0 && (
+        {safePct > 0 && (
           <div
             className="absolute inset-y-0 left-0 rounded-l-full bg-emerald-400"
-            style={{ width: `${guaranteedPct}%` }}
-          />
-        )}
-        {rangePct > 0 && (
-          <div
-            className="absolute inset-y-0 bg-emerald-400/35"
-            style={{ left: `${guaranteedPct}%`, width: `${rangePct}%` }}
+            style={{ width: `${safePct}%` }}
           />
         )}
         {rawPct > 0 && (
           <div
             className="absolute inset-y-0 rounded-r-full bg-amber-400/35"
             style={{
-              left: `${guaranteedPct + rangePct}%`,
+              left: `${safePct}%`,
               width: `${rawPct}%`,
             }}
           />
@@ -770,33 +714,24 @@ function ServerCapacityPanel({
       if (!entry.enabled) return [];
       const preset = presets[entry.index];
       if (!preset) return [];
-      const best = estimateStaggeredCapacity(preset, capacity.budget, {
+      const tier = entry.qualityMax;
+      const estimate = estimateStaggeredCapacity(preset, capacity.budget, {
         ...baseOpts,
-        qualityTier: entry.quality,
+        qualityTier: tier,
       });
-      const worst =
+      const tierLabel =
         entry.qualityMax !== entry.quality
-          ? estimateStaggeredCapacity(preset, capacity.budget, {
-              ...baseOpts,
-              qualityTier: entry.qualityMax,
-            })
-          : best;
-      const tierText =
-        entry.qualityMax !== entry.quality
-          ? `${QUALITY_TIER_LABELS[entry.quality]}–${QUALITY_TIER_LABELS[entry.qualityMax]}`
-          : QUALITY_TIER_LABELS[entry.quality];
+          ? `Up to ${QUALITY_TIER_LABELS[tier]}`
+          : QUALITY_TIER_LABELS[tier];
       return [
         {
           key: `preset-${entry.id}`,
           label: entry.name,
-          detail: `${tierText} · ${formatProfileLabel(entry.profile)}`,
-          minTier: entry.quality,
-          maxTier: entry.qualityMax,
-          worstSafe: worst.safeScreens,
-          bestSafe: best.safeScreens,
-          worstRaw: worst.rawScreens,
-          bestRaw: best.rawScreens,
-          bottleneck: worst.bottleneck ?? best.bottleneck,
+          detail: `${tierLabel} · ${formatProfileLabel(entry.profile)}`,
+          tier,
+          safeScreens: estimate.safeScreens,
+          rawScreens: estimate.rawScreens,
+          bottleneck: estimate.bottleneck,
         },
       ];
     });
@@ -812,12 +747,12 @@ function ServerCapacityPanel({
   const scaleMax = Math.max(
     1,
     liveSessions + 1,
-    ...rows.map((row) => Math.max(row.bestRaw, row.bestSafe))
+    ...rows.map((row) => Math.max(row.rawScreens, row.safeScreens))
   );
   const minSafe =
-    rows.length > 0 ? Math.min(...rows.map((r) => r.worstSafe)) : 0;
+    rows.length > 0 ? Math.min(...rows.map((r) => r.safeScreens)) : 0;
   const maxSafe =
-    rows.length > 0 ? Math.max(...rows.map((r) => r.bestSafe)) : 0;
+    rows.length > 0 ? Math.max(...rows.map((r) => r.safeScreens)) : 0;
   const panelBottleneck =
     rows.find((r) => r.bottleneck)?.bottleneck ?? capacity.budget.bottleneck;
 
@@ -870,20 +805,20 @@ function ServerCapacityPanel({
               ) : minSafe === maxSafe ? (
                 <>
                   Up to{' '}
-                  <span className="text-emerald-300">{maxSafe}</span>{' '}
+                  <span className="text-emerald-300">~{maxSafe}</span>{' '}
                   simultaneous {maxSafe === 1 ? 'screen' : 'screens'}
                 </>
               ) : (
                 <>
                   <span className="text-emerald-300">
-                    {minSafe}–{maxSafe}
+                    ~{minSafe}–{maxSafe}
                   </span>{' '}
                   simultaneous screens
                 </>
               )}
             </p>
             <p className="text-[11px] text-[--muted]">
-              Staggered starts (steady load + 1 startup peak) · {reservePct}%
+              Estimate · varies by CPU speed &amp; bitrate · {reservePct}%
               reserve
             </p>
           </div>
@@ -1849,7 +1784,6 @@ export function StreamMergeCard() {
           <SortableList rows={sortable}>
             {presets.map((preset, index) => {
               const key = sortable.keyAt(index);
-              const presetImpact = capacityImpact.presets[index];
               return (
                 <SortableRow key={key} id={key}>
                   <div className={rowActionsClass}>
@@ -1909,18 +1843,6 @@ export function StreamMergeCard() {
                       <span className="truncate text-sm font-medium text-white">
                         {preset.name}
                       </span>
-                      {capacityEnabled && presetImpact && preset.enabled && (
-                        <span
-                          className="shrink-0 text-[11px] tabular-nums text-[--muted]"
-                          title={`Load relative to a Balanced 1080p play, from this preset's guaranteed ${presetImpact.quality} up to its highest selectable ${presetImpact.qualityMax} (${presetImpact.profile} profile). Playback is charged by the selected stream's actual resolution.`}
-                        >
-                          {formatPlaysRange(
-                            presetImpact.equivalent,
-                            presetImpact.equivalentMax
-                          )}{' '}
-                          eq. load
-                        </span>
-                      )}
                       {!preset.enabled && (
                         <span className="shrink-0 rounded-full border border-[--border] px-2 py-0.5 text-[10px] uppercase tracking-wide text-[--muted]">
                           Hidden
