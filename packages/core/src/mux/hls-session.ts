@@ -416,6 +416,45 @@ export function muxHlsBackgroundSeconds(): number {
 
 export { muxHlsPrefetchAhead } from './env.js';
 
+/**
+ * Input pacing options for the background remux worker.
+ *
+ * FFmpeg's `-readrate` derives its initial wall-clock budget from each used
+ * stream's first post-seek DTS. On seeked remuxes (multiple audio tracks,
+ * edit-list/container offsets) a mapped stream can report a baseline near zero
+ * or without PTS while the other packets carry the seek timestamp. Readrate
+ * then treats the whole seek offset as lag and sleeps for roughly
+ * `(seekStart - initialBurst) / readRate` seconds before emitting the first
+ * segment. At a 2-minute seek with readRate 4 that is ~23s, enough to exceed
+ * the first-segment timeout and stall every seeked worker.
+ *
+ * Keep pacing for workers that start at the file head (where it protects slow
+ * VMs), but never pace a worker that starts at a seek offset. Its `nice 19`
+ * priority still yields CPU to foreground segment delivery.
+ */
+export function backgroundInputPacingArgs(
+  startSec: number,
+  readRate: number
+): string[] {
+  const paceAtHead =
+    Number.isFinite(readRate) &&
+    readRate > 0 &&
+    Number.isFinite(startSec) &&
+    startSec <= 0;
+  return [
+    ...(paceAtHead
+      ? [
+          '-readrate',
+          readRate.toFixed(2),
+          '-readrate_initial_burst',
+          String(BACKGROUND_READRATE_INITIAL_BURST_SECONDS),
+        ]
+      : []),
+    '-threads',
+    '1',
+  ];
+}
+
 export function buildAudioCodecArgs(
   audioTranscode?: MuxAudioTranscode,
   streamIndex?: number,
@@ -2346,15 +2385,10 @@ class HlsSessionImpl implements HlsSession {
       // Optional readrate pacing keeps the worker just ahead of playback instead
       // of saturating the VM's CPUs. The initial burst lets the first segments
       // land quickly so startup is not delayed by the steady-state pace.
-      const inputPacingArgs = [
-        ...(this.ctx.backgroundReadRate > 0
-          ? [
-              '-readrate', this.ctx.backgroundReadRate.toFixed(2),
-              '-readrate_initial_burst', String(BACKGROUND_READRATE_INITIAL_BURST_SECONDS),
-            ]
-          : []),
-        '-threads', '1',
-      ];
+      const inputPacingArgs = backgroundInputPacingArgs(
+        start,
+        this.ctx.backgroundReadRate
+      );
       if (this.ctx.hlsVideoSegments) {
         const videoWindowPath = path.join(dir, 'video-window.m3u8');
         const windowPlaylist = this.ctx.hlsVideoProxy

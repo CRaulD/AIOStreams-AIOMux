@@ -17,6 +17,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  backgroundInputPacingArgs,
   cacheKey,
   createHlsSession,
   hlsMetadataWriteCount,
@@ -355,6 +356,20 @@ describe('HLS VOD controller (fase 8B)', () => {
   after(async () => {
     await origin?.close();
     if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('paces the background worker only when it starts at the file head', () => {
+    const head = backgroundInputPacingArgs(0, 4);
+    assert.deepEqual(head, [
+      '-readrate', '4.00', '-readrate_initial_burst', '12', '-threads', '1',
+    ]);
+    for (const start of [0.001, 5, 106.231]) {
+      const seeked = backgroundInputPacingArgs(start, 4);
+      assert.equal(seeked.includes('-readrate'), false, `seek ${start}s must not readrate-pace`);
+      assert.equal(seeked.includes('-readrate_initial_burst'), false);
+      assert.deepEqual(seeked.filter((arg) => arg === '-threads'), ['-threads']);
+    }
+    assert.deepEqual(backgroundInputPacingArgs(0, 0), ['-threads', '1']);
   });
 
   it('delivers a complete VOD playlist and decodable arbitrary seeks', async (t) => {
