@@ -611,6 +611,200 @@ describe('injectStreamMergePresetStreams', () => {
     );
   });
 
+  it('emits one direct AIOMux card per file when self audio wins and direct delivery is on', async (t) => {
+    t.mock.method(muxProbe, 'open', async (url: string) => hlsFile(url));
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response(''));
+    const base = 'https://preset-direct.test';
+    const sessionsBefore = new Set(sessionIds());
+    const native = makeStream({
+      url: `${base}/video.mkv`,
+      filename: 'Movie.2160p.PT.mkv',
+      requestHeaders: { authorization: 'Bearer direct-secret' },
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        languages: ['Portuguese'],
+        audioTracks: [{ lang: 'por', channels: '2.0' }],
+      }),
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+      if (url.endsWith('/video.mkv')) {
+        return {
+          chapters: false,
+          duration: 100,
+          tracks: [
+            { type: 'video', index: 0, width: 3840, height: 2160 },
+            {
+              type: 'audio',
+              index: 1,
+              language: 'por',
+              codec: 'aac',
+              channels: 2,
+              channelLayout: 'stereo',
+              bitrate: 192000,
+            },
+          ],
+        };
+      }
+      return { chapters: false, duration: 100, tracks: [] };
+    });
+    const direct = await injectStreamMergePresetStreams(
+      [native],
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'pt',
+              name: 'Portuguese',
+              language: 'Portuguese',
+            }),
+            index: 0,
+          },
+          {
+            preset: preset({
+              id: 'pt-2',
+              name: 'Portuguese 2',
+              language: 'Portuguese',
+            }),
+            index: 1,
+          },
+        ],
+        selfAudioDelivery: 'direct',
+        pinToTop: true,
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+    const directCards = cardsOf(direct);
+    assert.equal(directCards.length, 1, 'deduplicated to one card per file');
+    assert.equal(fetchMock.mock.callCount(), 0, 'direct mode never warms HLS');
+    assert.deepEqual(
+      sessionIds().filter((id) => !sessionsBefore.has(id)),
+      [],
+      'direct mode leaves no HLS selection session behind'
+    );
+    const card = directCards[0]!;
+    assert.equal(card.url, native.url);
+    assert.equal(card.id, `stream-merge-direct-pt-${native.id}`);
+    assert.equal(card.indexer, 'streammerge');
+    assert.equal(card.streamMergeOrigin?.mode, 'confirmed');
+    assert.equal(card.streamMergeOrigin?.presetId, 'pt');
+    assert.equal(card.streamMergeOrigin?.presetName, 'Portuguese');
+    assert.equal(card.addon.name, 'AIOMux · Portuguese');
+    assert.equal(card.addon.pinPosition, 'top');
+    assert.deepEqual(card.requestHeaders, {
+      authorization: 'Bearer direct-secret',
+    });
+    assert.doesNotMatch(String(card.url), /\/mux\//);
+    assert.equal(direct.length, 2, 'native stream remains alongside the card');
+    assert.equal(direct[0], native);
+  });
+
+  it('keeps building HLS when external audio wins even if direct self-audio delivery is on', async (t) => {
+    mockProbe(t);
+    const video = makeStream({
+      url: 'https://preset-direct-external.test/video.mkv',
+      filename: 'Movie.1080p.mkv',
+    });
+    const ptAudio = audioStream(
+      'https://preset-direct-external.test/audio.mkv',
+      'Portuguese',
+      'por'
+    );
+    const result = await injectStreamMergePresetStreams(
+      [video, ptAudio],
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'pt',
+              name: 'Portuguese',
+              language: 'Portuguese',
+            }),
+            index: 0,
+          },
+        ],
+        selfAudioDelivery: 'direct',
+        onlyMerged: true,
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+    assert.equal(result.length, 1);
+    assert.match(
+      result[0]!.url!,
+      /^http:\/\/127\.0\.0\.1:9\/mux\/.+\/index\.m3u8$/
+    );
+  });
+
+  it('returns only the deduplicated direct card when onlyMerged is on', async (t) => {
+    t.mock.method(muxProbe, 'open', async (url: string) => hlsFile(url));
+    const base = 'https://preset-direct-only.test';
+    const native = makeStream({
+      url: `${base}/video.mkv`,
+      filename: 'Movie.2160p.PT.mkv',
+      parsedFile: parsedFile({
+        resolution: '2160p',
+        languages: ['Portuguese'],
+        audioTracks: [{ lang: 'por', channels: '2.0' }],
+      }),
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+      if (url.endsWith('/video.mkv')) {
+        return {
+          chapters: false,
+          duration: 100,
+          tracks: [
+            { type: 'video', index: 0, width: 3840, height: 2160 },
+            {
+              type: 'audio',
+              index: 1,
+              language: 'por',
+              codec: 'aac',
+              channels: 2,
+            },
+          ],
+        };
+      }
+      return { chapters: false, duration: 100, tracks: [] };
+    });
+    const result = await injectStreamMergePresetStreams(
+      [native],
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'pt',
+              name: 'Portuguese',
+              language: 'Portuguese',
+            }),
+            index: 0,
+          },
+          {
+            preset: preset({
+              id: 'pt-2',
+              name: 'Portuguese 2',
+              language: 'Portuguese',
+            }),
+            index: 1,
+          },
+        ],
+        selfAudioDelivery: 'direct',
+        onlyMerged: true,
+        waitBudgetMs: 5_000,
+        preserveVideoOrder: true,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+    assert.equal(result.length, 1);
+    assert.equal(result[0]!.url, native.url);
+    assert.equal(result[0]!.streamMergeOrigin?.presetId, 'pt');
+  });
+
   it('runs one shared refresh per list request for every preset', async (t) => {
     mockProbe(t);
     const base = 'https://preset-refresh.test';

@@ -240,6 +240,7 @@ const baseMerge = (): StreamMergeConfig => ({
   enabled: false,
   pinToTop: false,
   onlyMerged: false,
+  selfAudioDelivery: 'hls',
   mode: 'hls',
   filters: emptyFilters(),
   presets: [defaultPreset()],
@@ -1717,6 +1718,17 @@ export function StreamMergeCard() {
             onValueChange={(value) => {
               update((next) => {
                 next.onlyMerged = value;
+              });
+            }}
+          />
+          <Switch
+            label="Point to the file when the video already has the audio"
+            help="In best-of-both mode, when the winning video's own target-language track wins, show one AIOMux card pointing to the original video URL instead of building HLS. Merges using external audio still build HLS, and legacy flag-off behavior is unchanged. Direct cards keep the original stream's URL, headers and player hints, and bypass the AIOMux cache, background worker and capacity guard for playback."
+            side="right"
+            value={merge.selfAudioDelivery === 'direct'}
+            onValueChange={(value) => {
+              update((next) => {
+                next.selfAudioDelivery = value ? 'direct' : 'hls';
               });
             }}
           />

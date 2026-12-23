@@ -35,6 +35,7 @@ import {
   type StreamMergeCardSnapshot,
   type StreamMergeSessionSnapshot,
 } from './presets.js';
+import type { StreamMergeSelfAudioDelivery } from '../utils/stream-merge-hls.js';
 
 const logger = createLogger('mux');
 
@@ -591,6 +592,71 @@ export function buildServerOrHlsMergeStream(
 }
 
 /**
+ * Confirmed card for a winning video that already carries the target audio.
+ * It points at the original video URL instead of creating an HLS session and
+ * keeps the native playback headers/hints so the player fetches the file
+ * directly. This mode is opt-in (`streamMerge.selfAudioDelivery === 'direct'`).
+ */
+export function buildDirectMergeStream(
+  video: ParsedStream,
+  label: string,
+  pinToTop = false,
+  confirmedAudioTrack?: MuxAudioTrackDetails,
+  card?: StreamMergeCardSnapshot
+): ParsedStream {
+  const cardLabel =
+    streamMergeBestOfBothEnabled() && confirmedAudioTrack
+      ? formatAudioTrackDetails(label, confirmedAudioTrack)
+      : label;
+  const cardName = card ? streamMergeCardName(card.presetName) : 'AIOMux';
+  return {
+    ...video,
+    id: `stream-merge-direct-${card ? `${card.presetId}-` : ''}${video.id}`,
+    type: 'http',
+    indexer: 'streammerge',
+    url: video.url!,
+    filename: video.filename ?? `AIOMux ${label}`,
+    parsedFile: {
+      audioChannels: [],
+      visualTags: [],
+      audioTags: [],
+      ...video.parsedFile,
+      languages: [
+        ...new Set([...(video.parsedFile?.languages ?? []), cardLabel]),
+      ],
+    },
+    addon: cardAddon(card, pinToTop),
+    streamMergeOrigin: {
+      mode: 'confirmed',
+      label,
+      ...presetOriginFields(card),
+      video: originPartOf(video),
+      audio: audioOriginOf(video, label, confirmedAudioTrack),
+    },
+    originalName: cardName,
+    originalDescription: `AIOMux direct: Video [${describeOrigin(video)}] + Audio ${cardLabel} [${describeOrigin(video)}].`,
+    // Reuse the original file as-is: keep its URL/headers/player hints and only
+    // drop extra donor alternatives.
+    nzbUrl: undefined,
+    infoUrl: undefined,
+    releaseKey: undefined,
+    servers: undefined,
+    rarUrls: undefined,
+    zipUrls: undefined,
+    '7zipUrls': undefined,
+    tgzUrls: undefined,
+    tarUrls: undefined,
+    ytId: undefined,
+    externalUrl: undefined,
+    failoverVariants: undefined,
+    passthrough: undefined,
+    preloading: undefined,
+    message: undefined,
+    error: undefined,
+  };
+}
+
+/**
  * Non-playable diagnostic card emitted when the capacity guard blocks a preset
  * or its selection fails for operational reasons. It carries no donor URL,
  * headers or session id, so it can never start playback or leak the stream.
@@ -1107,6 +1173,8 @@ export interface StreamMergePresetInjectionOptions {
   presets: StreamMergePresetInjection[];
   onlyMerged?: boolean;
   pinToTop?: boolean;
+  /** Direct-file cards when the winning video's own audio wins (default hls). */
+  selfAudioDelivery?: StreamMergeSelfAudioDelivery;
   waitBudgetMs?: number;
   preserveVideoOrder?: boolean;
   hiddenDonors?: ParsedStream[];
@@ -1117,9 +1185,13 @@ export interface StreamMergePresetInjectionOptions {
   selectionTimeoutMs?: number;
 }
 
-type PresetInjectionOutcome =
+type PresetCardOutcome =
   | { kind: 'card'; card: ParsedStream; index: number }
-  | { kind: 'diagnostic'; card: ParsedStream; index: number }
+  | { kind: 'direct'; card: ParsedStream; index: number; key: string }
+  | { kind: 'diagnostic'; card: ParsedStream; index: number };
+
+type PresetInjectionOutcome =
+  | PresetCardOutcome
   | { kind: 'native'; videoId: string; index: number }
   | null;
 
@@ -1136,6 +1208,7 @@ export async function injectStreamMergePresetStreams(
 ): Promise<ParsedStream[]> {
   const onlyMerged = options.onlyMerged === true;
   const pinToTop = options.pinToTop === true;
+  const directSelfAudio = options.selfAudioDelivery === 'direct';
   const visible = options.presets
     .filter(({ preset }) => preset.enabled !== false)
     .slice()
@@ -1440,7 +1513,11 @@ export async function injectStreamMergePresetStreams(
                 pair = await selectFrom(retryCandidates);
               }
               entry.selectedPair = pair;
-              if (pair && entry.sessionId) {
+              const directSelfAudioPair =
+                directSelfAudio &&
+                pair !== null &&
+                pair.video.url === pair.audio.url;
+              if (pair && entry.sessionId && !directSelfAudioPair) {
                 warmConfirmedHlsSession(baseUrl, entry.sessionId, hls.prefetch);
               }
               if (
@@ -1509,6 +1586,38 @@ export async function injectStreamMergePresetStreams(
             'Stream Merge preset found no pair within list wait budget, skipping injection'
           );
           return null;
+        }
+        const selfAudio =
+          resolvedPair.video.url !== undefined &&
+          resolvedPair.video.url === resolvedPair.audio.url;
+        if (directSelfAudio && selfAudio) {
+          logger.info(
+            {
+              sessionId,
+              presetId: preset.id,
+              presetName: preset.name,
+              language: label,
+              videoFilename: resolvedPair.video.filename,
+              directFile: true,
+            },
+            'injecting direct Stream Merge preset stream for native audio'
+          );
+          const directCard = buildDirectMergeStream(
+            resolvedPair.video,
+            label,
+            pinToTop,
+            resolvedPair.audioTrack,
+            card
+          );
+          // The selection session existed only to confirm the pair; direct
+          // cards never expose it or start HLS playback, so drop it now.
+          muxRegistry.discard(sessionId);
+          return {
+            kind: 'direct',
+            key: resolvedPair.video.url!,
+            index,
+            card: directCard,
+          };
         }
         // Every shown preset owns a card, even when the winning video already
         // carries the target audio: its HLS session reuses the same input for
@@ -1592,16 +1701,31 @@ export async function injectStreamMergePresetStreams(
   };
 
   const outcomes = await Promise.all(visible.map(runPreset));
+  const seenDirectKeys = new Set<string>();
   const cardEntries = outcomes
     .filter(
-      (
-        entry
-      ): entry is Extract<
-        PresetInjectionOutcome,
-        { kind: 'card' | 'diagnostic' }
-      > => entry?.kind === 'card' || entry?.kind === 'diagnostic'
+      (entry): entry is PresetCardOutcome =>
+        entry?.kind === 'card' ||
+        entry?.kind === 'direct' ||
+        entry?.kind === 'diagnostic'
     )
-    .sort((a, b) => a.index - b.index);
+    .sort((a, b) => a.index - b.index)
+    .filter((entry) => {
+      if (entry.kind !== 'direct') return true;
+      if (seenDirectKeys.has(entry.key)) {
+        logger.info(
+          {
+            presetId: entry.card.streamMergeOrigin?.presetId,
+            presetName: entry.card.streamMergeOrigin?.presetName,
+            directFile: true,
+          },
+          'skipping duplicate direct Stream Merge card for the same file'
+        );
+        return false;
+      }
+      seenDirectKeys.add(entry.key);
+      return true;
+    });
   const nativePinIds = new Set(
     outcomes
       .filter(

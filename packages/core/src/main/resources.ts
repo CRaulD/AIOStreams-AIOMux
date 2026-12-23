@@ -495,6 +495,7 @@ export async function processStreams(
             })),
             onlyMerged: streamMerge.onlyMerged === true,
             pinToTop: streamMerge.pinToTop === true,
+            selfAudioDelivery: streamMerge.selfAudioDelivery,
             waitBudgetMs: streamMergeWaitBudgetMs,
             preserveVideoOrder: true,
             hiddenDonors,

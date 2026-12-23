@@ -88,6 +88,7 @@ describe('UserDataSchema streamMerge', () => {
     });
     const merge = parsed.streamMerge;
     assert.equal(merge?.onlyMerged, false);
+    assert.equal(merge?.selfAudioDelivery, 'hls');
     assert.equal(merge?.minResolution, undefined);
     assert.equal(merge?.maxResolution, undefined);
     assert.equal(merge?.videoAddons, undefined);
@@ -118,6 +119,7 @@ describe('UserDataSchema streamMerge', () => {
       pinToTop: true,
       trustedAudioAddons: ['trusted-addon'],
       onlyMerged: true,
+      selfAudioDelivery: 'direct',
       minResolution: '1080p',
       maxResolution: '2160p',
       videoAddons: ['video-addon'],

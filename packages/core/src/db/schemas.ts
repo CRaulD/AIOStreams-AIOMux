@@ -854,6 +854,11 @@ const StreamMergeRawSchema = z.object({
   pinToTop: z.boolean().default(false),
   /** Only expose streams that can be merged, not every candidate. */
   onlyMerged: z.boolean().default(false),
+  /**
+   * When the winning video's own target-language track wins: build HLS as
+   * usual (`hls`, default) or emit a direct AIOMux card to the original file.
+   */
+  selfAudioDelivery: z.enum(['hls', 'direct']).default('hls'),
   // Legacy single-card fields. They are still accepted (and mirrored from the
   // first visible preset) so flag-off/legacy code paths keep working.
   mode: z.enum(['server', 'client', 'hls']).default('server'),
@@ -914,6 +919,7 @@ export const StreamMergeSchema = StreamMergeRawSchema.transform((raw) => {
     enabled: raw.enabled,
     pinToTop: raw.pinToTop,
     onlyMerged: raw.onlyMerged,
+    selfAudioDelivery: raw.selfAudioDelivery,
     presets,
     mode: mirror.mode,
     ...(mirror.language !== undefined ? { language: mirror.language } : {}),

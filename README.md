@@ -62,6 +62,10 @@ startup and full seeking support.
 - **Formatter-aware card.** The AIOMux card goes through your configured Formatter; the real
   video/audio origins are included without duplication (also exposed to custom templates as
   `merge.*` fields) and the audio details reflect the chosen track without changing sorting.
+- **Direct-file option for native audio.** Global switch (off by default) to show one direct
+  AIOMux card pointing at the original video file when the winning video already carries the
+  target audio, instead of building HLS; external-audio merges still use HLS, and direct cards
+  bypass the AIOMux HLS cache/worker and playback capacity guard.
 - **On-the-fly HLS follow-seek mux.** Reads only the MKV/MP4 header and cue index via HTTP
   `Range` requests and generates `.ts` segments on demand with stream copy (`-c copy`, no
   re-encode) inside a bounded sliding disk cache. Signed origin URLs and headers never reach

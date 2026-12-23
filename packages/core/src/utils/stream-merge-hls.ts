@@ -11,6 +11,9 @@ export const STREAM_MERGE_MAX_VISIBLE_PRESETS = 3;
 export type StreamMergeHlsProfile =
   'default' | 'balanced' | 'fast' | 'eco' | 'custom';
 
+/** How a winning video's own target-language audio is delivered. */
+export type StreamMergeSelfAudioDelivery = 'hls' | 'direct';
+
 export const STREAM_MERGE_HLS_PROFILE_KEYS: readonly StreamMergeHlsProfile[] = [
   'default',
   'balanced',

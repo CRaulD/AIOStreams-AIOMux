@@ -4467,6 +4467,14 @@ export class MuxRegistry {
     this.scheduleExpiry(sessionId, session, HLS_MUX_TTL_MS);
   }
 
+  /** Remove a session immediately instead of waiting for its TTL. */
+  discard(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (session.expiry) clearTimeout(session.expiry);
+    this.sessions.delete(sessionId);
+  }
+
   get(sessionId: string): MuxSession | null {
     const session = this.sessions.get(sessionId);
     if (!session) return null;

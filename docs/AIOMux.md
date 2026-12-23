@@ -49,7 +49,7 @@ When AIOMux is enabled, it always builds its own donor pool independently from A
   - **Audio pool** — Audio addons & trusted, Audio codecs and Audio channels.
 - Each filter category opens in the same drill-in list layout used across AIOStreams. Required passes when at least one value matches (candidates without parsed metadata are not restricted), Excluded always wins and Preferred only adds ranking weight.
 - **Language** is a hard filter for that preset: no audio in the language means no pair and no card. Leave it empty to follow the global Preferred Languages order.
-- **Playback**: every preset plays through the server-side HLS engine using its playback profile. When the winning video already carries the target audio, the preset still gets its own HLS card and the session reuses the same file for the audio track. AIOMux no longer exposes a separate client-side mode; presets saved with an older mode are normalized to HLS when the configuration loads.
+- **Playback**: every preset plays through the server-side HLS engine using its playback profile. When the winning video already carries the target audio, the preset still gets its own HLS card and the session reuses the same file for the audio track — unless the global **Point to the file when the video already has the audio** switch is on (see Card display below). AIOMux no longer exposes a separate client-side mode; presets saved with an older mode are normalized to HLS when the configuration loads.
 
 ### HLS playback profiles
 
@@ -73,6 +73,7 @@ These switches apply to every preset and card:
 - **Enable AIOMux** — injects the shown preset cards into your stream lists.
 - **Pin cards to the top** — places the cards above the other streams in preset order. With it off, cards keep the positions the global sorter gives them, refilled in preset order.
 - **Only show merged cards** — hides every original stream and lists only the confirmed cards in preset order. A title with no confirmed pair can end up with no playable streams.
+- **Point to the file when the video already has the audio** — off by default, so every confirmed preset keeps building an HLS card. When on (best-of-both multi-preset mode), if the winning video already carries the target language track (`video.url === audio.url`), AIOMux emits one direct card per file instead of an HLS session: the card points at the original video URL and preserves the video's filename, Formatter/metadata, origin, request headers and player hints. Presets that resolve the same file share the first direct card (in preset order), and native streams stay visible as usual; with **Only show merged cards**, only the AIOMux cards remain, including the direct card. Merges that use external audio still build HLS. Direct cards never use the AIOMux HLS cache, prefetch/background worker or playback capacity guard (selection/probing still runs normally), so the player fetches the original file directly with its own URL, headers and hints.
 
 ### Server capacity and guard
 
