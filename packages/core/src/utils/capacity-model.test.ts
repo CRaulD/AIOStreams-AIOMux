@@ -4,6 +4,7 @@ import {
   CAPACITY_REFERENCE_COST,
   capacityBottleneckForLoad,
   capacityCostForPreset,
+  capacityProfileWeights,
   capacityProjectedEquivalent,
   capacityQualityTier,
   capacityQualityTierForHeight,
@@ -310,6 +311,17 @@ describe('capacity model', () => {
     const cost = capacityCostForPreset(heavy);
     assert.ok(cost.cpu > CAPACITY_REFERENCE_COST.cpu);
     assert.ok(cost.cache > CAPACITY_REFERENCE_COST.cache);
+  });
+
+  it('ignores foreground prefetch controls while the background worker is on', () => {
+    const custom = (prefetch: boolean, prefetchAhead: number) => ({
+      profile: 'custom',
+      custom: { background: true, prefetch, prefetchAhead },
+    });
+    assert.deepEqual(
+      capacityProfileWeights(custom(false, 1)),
+      capacityProfileWeights(custom(true, 4))
+    );
   });
 
   it('estimates a flexible 1080p-2160p preset at 1080p and only forces 4K from minResolution', () => {

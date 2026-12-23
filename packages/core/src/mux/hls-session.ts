@@ -99,6 +99,8 @@ const BACKGROUND_MAX_READ_RATE = 10;
 const BACKGROUND_WORKER_NICE = 19;
 /** Two cold reads behind the worker cursor this close together mean a rewind, not a probe. */
 const BACKWARD_RUN_WINDOW_MS = 15_000;
+/** A forward seek at least this many segments beyond the cursor restarts the worker. */
+const FORWARD_SEEK_RESTART_SEGMENTS = 2;
 const KEY_DIR = /^[0-9a-f]{64}$/;
 const MAX_PREFETCH_AHEAD = 4;
 const MAX_RUNNING_PREFETCHES = 2;
@@ -115,9 +117,9 @@ export interface HlsSessionOptions {
   audioTrackIndex?: number | null;
   cacheRoot: string;
   cacheMaxBytes: number;
-  /** Opt-in: after a successful getSegment(N), generate the next segments. */
+  /** Opt-in: after a successful getSegment(N), generate the next segments. Ignored while background is on. */
   prefetch?: boolean;
-  /** How many segments after N to prefetch; integers 1..4, default 1. */
+  /** How many segments after N to prefetch when background is off; integers 1..4, default 1. */
   prefetchAhead?: number;
   /** Timeout for every Range read, including the initial head request. */
   readTimeoutMs?: number;
@@ -256,6 +258,8 @@ interface PersistState {
 interface RootState {
   dir: string;
   maxBytes: number;
+  /** Per-open-session cache ceilings sharing this root; the largest one wins. */
+  limits: Map<symbol, number>;
   ready: Promise<void>;
   queue: Promise<void>;
   bytes: number;
@@ -268,6 +272,8 @@ interface RootState {
 
 interface SessionContext {
   root: RootState;
+  /** Token used to unregister this session's cache ceiling on close. */
+  rootLimitToken: symbol;
   key: string;
   dir: string;
   videoUrl: string;
@@ -1009,7 +1015,21 @@ async function scanRoot(state: RootState): Promise<void> {
   }
 }
 
-async function getRoot(cacheRoot: string, maxBytes: number): Promise<RootState> {
+function refreshRootLimit(state: RootState): void {
+  if (state.limits.size === 0) return;
+  state.maxBytes = Math.max(...state.limits.values());
+}
+
+function releaseRootLimit(root: RootState, token: symbol): void {
+  if (!root.limits.delete(token)) return;
+  refreshRootLimit(root);
+}
+
+async function getRoot(
+  cacheRoot: string,
+  maxBytes: number,
+  limitToken: symbol
+): Promise<RootState> {
   const dir = path.resolve(cacheRoot);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await chmod(dir, 0o700);
@@ -1018,6 +1038,7 @@ async function getRoot(cacheRoot: string, maxBytes: number): Promise<RootState> 
     state = {
       dir,
       maxBytes,
+      limits: new Map(),
       ready: Promise.resolve(),
       queue: Promise.resolve(),
       bytes: 0,
@@ -1030,7 +1051,8 @@ async function getRoot(cacheRoot: string, maxBytes: number): Promise<RootState> 
     roots.set(dir, state);
     state.ready = scanRoot(state);
   }
-  state.maxBytes = Math.min(state.maxBytes, maxBytes);
+  state.limits.set(limitToken, maxBytes);
+  refreshRootLimit(state);
   await state.ready;
   return state;
 }
@@ -1792,6 +1814,7 @@ class HlsSessionImpl implements HlsSession {
       const count = this.ctx.root.activeKeys.get(this.ctx.key) ?? 0;
       if (count <= 1) this.ctx.root.activeKeys.delete(this.ctx.key);
       else this.ctx.root.activeKeys.set(this.ctx.key, count - 1);
+      releaseRootLimit(this.ctx.root, this.ctx.rootLimitToken);
     })();
     return this.closePromise;
   }
@@ -1862,14 +1885,38 @@ class HlsSessionImpl implements HlsSession {
       const failedWindow = !!state?.error && index >= state.startIndex && index <= state.lastIndex;
       if (state && !state.error && this.isBackgroundCurrent(state)) {
         if (index >= state.nextIndex && index <= state.lastIndex) {
-          // A worker-owned segment (in order or slightly ahead) has no cold job:
-          // wait for its atomic commit instead of restarting the worker.
+          // A worker-owned segment close ahead has no cold job: wait for its
+          // atomic commit. A distant seek jumps the window to the target
+          // instead of waiting for the worker to walk there sequentially.
           this.backwardRun = undefined;
-          await this.waitForBackground(index, state);
-          const ready = await this.publishedSegment(index);
-          if (ready) {
-            this.counters.bytesServed += ready.size;
-            return ready;
+          if (this.shouldRestartForForwardSeek(state, index)) {
+            const fresh = await this.restartBackground(index, true);
+            if (this.closed) throw new Error('HLS session is closed');
+            const ready = await this.publishedSegment(index);
+            if (ready) {
+              this.counters.bytesServed += ready.size;
+              return ready;
+            }
+            if (fresh) {
+              if (!this.isBackgroundCurrent(fresh)) {
+                throw this.backgroundError('background HLS worker superseded by seek');
+              }
+              if (index >= fresh.nextIndex && index <= fresh.lastIndex) {
+                await this.waitForBackground(index, fresh);
+                const fromWorker = await this.publishedSegment(index);
+                if (fromWorker) {
+                  this.counters.bytesServed += fromWorker.size;
+                  return fromWorker;
+                }
+              }
+            }
+          } else {
+            await this.waitForBackground(index, state);
+            const ready = await this.publishedSegment(index);
+            if (ready) {
+              this.counters.bytesServed += ready.size;
+              return ready;
+            }
           }
         } else if (index < state.nextIndex) {
           // Behind the worker cursor: an isolated probe (e.g. segment 1 on a
@@ -1976,6 +2023,11 @@ class HlsSessionImpl implements HlsSession {
       state.generation === this.backgroundGeneration;
   }
 
+  /** True when the request jumps beyond the worker's next segment to restart at target. */
+  private shouldRestartForForwardSeek(state: BackgroundState, index: number): boolean {
+    return index >= state.nextIndex + FORWARD_SEEK_RESTART_SEGMENTS;
+  }
+
   /** Records a cold read behind the worker cursor; true for sustained backward playback. */
   private noteBackwardRead(index: number): boolean {
     const now = Date.now();
@@ -1991,6 +2043,7 @@ class HlsSessionImpl implements HlsSession {
   /**
    * Only a request past the worker's window moves it. A probe or a rewind
    * behind the cursor never kills a healthy worker; it is served cold instead.
+   * Distant forward seeks are handled earlier by shouldRestartForForwardSeek.
    */
   private backgroundNeedsRestart(state: BackgroundState | undefined, index: number): boolean {
     if (!this.ctx.background || this.closed) return false;
@@ -3146,15 +3199,25 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
 
   const videoHeaders = headersFor(options.headers, options.videoHeaders);
   const audioHeaders = headersFor(options.headers, options.audioHeaders);
-  const root = await getRoot(options.cacheRoot, options.cacheMaxBytes);
+  const rootLimitToken = Symbol('hls-cache-limit');
+  const root = await getRoot(
+    options.cacheRoot,
+    options.cacheMaxBytes,
+    rootLimitToken
+  );
   const stableKey =
     typeof options.cacheDirKey === 'string' && KEY_DIR.test(options.cacheDirKey)
       ? options.cacheDirKey
       : undefined;
   const key = stableKey ?? cacheKey(options, videoHeaders, audioHeaders);
   const dir = path.join(root.dir, key);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  await chmod(dir, 0o700);
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+  } catch (error) {
+    releaseRootLimit(root, rootLimitToken);
+    throw error;
+  }
 
   const lifetime = new AbortController();
   let releaseLoopbacks!: () => void;
@@ -3188,6 +3251,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
   });
   const ctx: SessionContext = {
     root,
+    rootLimitToken,
     key,
     dir,
     videoUrl: '',
@@ -3325,6 +3389,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     lifetime.abort();
     releaseLoopbacks();
     await lifecyclePromise.catch(() => undefined);
+    releaseRootLimit(root, rootLimitToken);
     throw error;
   }
 }

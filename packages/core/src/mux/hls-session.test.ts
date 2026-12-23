@@ -629,6 +629,66 @@ describe('HLS VOD controller (fase 8B)', () => {
     assert.ok(existsSync(cacheRoot));
   });
 
+  it('raises the shared cache limit when a larger session opens after a smaller one', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const sizes: number[] = [];
+    await withSession(optionsFor(newCacheRoot()), async (session) => {
+      for (const index of [0, 1, 2]) {
+        sizes.push((await session.getSegment(index)).size);
+      }
+    });
+    const cacheRoot = newCacheRoot();
+    const low = sizes[0]! + sizes[1]! - 1;
+    const high = sizes[0]! + sizes[1]! + sizes[2]! + 1024 * 1024;
+    await withSession(optionsFor(cacheRoot, { cacheMaxBytes: low }), async (session) => {
+      await session.getSegment(0);
+    });
+    await withSession(optionsFor(cacheRoot, { cacheMaxBytes: high }), async (session) => {
+      await session.getSegment(1);
+      await session.getSegment(2);
+      assert.equal(session.stats().evictions, 0, 'larger session was capped by the old limit');
+      const segmentsDir = join(cacheRoot, keyOf(optionsFor(cacheRoot)), 'segments');
+      for (const index of [0, 1, 2]) {
+        assert.ok(existsSync(join(segmentsDir, `${index}.ts`)));
+      }
+    });
+  });
+
+  it('keeps the largest active cache ceiling and drops it on close', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const sizes: number[] = [];
+    await withSession(optionsFor(newCacheRoot()), async (session) => {
+      for (const index of [0, 1, 2]) {
+        sizes.push((await session.getSegment(index)).size);
+      }
+    });
+    const cacheRoot = newCacheRoot();
+    const lowOptions = optionsFor(cacheRoot, {
+      cacheMaxBytes: sizes[0]! + sizes[1]! - 1,
+    });
+    const highOptions = optionsFor(cacheRoot, {
+      cacheMaxBytes: sizes[0]! + sizes[1]! + sizes[2]! + 1024 * 1024,
+    });
+    const low = await createHlsSession(lowOptions);
+    try {
+      await low.getSegment(0);
+      const high = await createHlsSession(highOptions);
+      try {
+        await high.getSegment(1);
+        await high.getSegment(2);
+        assert.equal(high.stats().evictions, 0);
+      } finally {
+        await high.close();
+      }
+      // Only the smaller session remains: the next write enforces its limit.
+      rmSync(join(cacheRoot, keyOf(lowOptions), 'segments', '2.ts'));
+      assert.ok((await low.getSegment(2)).size > 0);
+      assert.ok(low.stats().evictions >= 1);
+    } finally {
+      await low.close();
+    }
+  });
+
   it('sanitizes failures, removes partials and allows a retry', async (t) => {
     if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
     const cacheRoot = newCacheRoot();
@@ -1166,7 +1226,7 @@ describe('HLS VOD controller (fase 8B)', () => {
     }
   });
 
-  it('waits on forward skips inside the window and restarts only on sustained rewind', async (t) => {
+  it('waits on near forward skips inside the window and restarts only on sustained rewind', async (t) => {
     if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
     origin.delayVideoRange(15);
     const options = longOptionsFor(newCacheRoot(), {
@@ -1180,12 +1240,12 @@ describe('HLS VOD controller (fase 8B)', () => {
       assert.ok(start.size > 0);
       const initial = session.stats();
       assert.equal(initial.backgroundStarts, 1);
-      // A skip ahead that stays inside the worker window waits for the same worker.
-      const skipped = await session.getSegment(4);
+      // A skip to the very next segment stays inside the current worker.
+      const skipped = await session.getSegment(3);
       assert.ok(skipped.size > 0);
       assert.equal(session.stats().backgroundRestarts, initial.backgroundRestarts);
       assert.equal(session.stats().backgroundStarts, 1);
-      assert.equal(session.stats().jobs[4], undefined, 'worker-owned, not cold');
+      assert.equal(session.stats().jobs[3], undefined, 'worker-owned, not cold');
       // One isolated read behind the window stays cold and leaves the worker alone.
       const lone = await session.getSegment(0);
       assert.ok(lone.size > 0);
@@ -1204,6 +1264,45 @@ describe('HLS VOD controller (fase 8B)', () => {
       assert.equal(stats.backgroundRestarts, initial.backgroundRestarts + 1);
       assert.equal(stats.jobs[2], 1, 'segment 2 came from the first worker only');
     } finally {
+      origin.delayVideoRange(0);
+      await session.close();
+    }
+  });
+
+  it('restarts the worker on a distant forward seek inside the window', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    origin.delayVideoRange(15);
+    const cacheRoot = newCacheRoot();
+    const options = longOptionsFor(cacheRoot, {
+      background: true,
+      backgroundSeconds: 40,
+      deferBackground: true,
+    });
+    const session = await createHlsSession(options);
+    try {
+      origin.holdVideoRanges();
+      const first = session.getSegment(2);
+      await waitFor(() => origin.heldVideoRanges() > 0);
+      const initial = session.stats();
+      assert.equal(initial.backgroundStarts, 1);
+      const far = session.getSegment(6);
+      await waitFor(
+        () => session.stats().backgroundRestarts === initial.backgroundRestarts + 1
+      );
+      await assert.rejects(first, /superseded/);
+      origin.releaseVideoRanges();
+      const target = await far;
+      assert.equal(target.index, 6);
+      const stats = session.stats();
+      assert.equal(stats.backgroundStarts, 2);
+      assert.equal(stats.backgroundRestarts, initial.backgroundRestarts + 1);
+      assert.equal(stats.jobs[6], 1, 'restart is one worker, not a cold job');
+      await waitFor(
+        () => readdirSync(join(cacheRoot, keyOf(options), 'jobs')).length === 0,
+        20_000
+      );
+    } finally {
+      origin.releaseVideoRanges();
       origin.delayVideoRange(0);
       await session.close();
     }

@@ -138,16 +138,18 @@ function customProfileWeights(hls: CapacityHlsLike): CapacityProfileWeights {
   const prefetchAhead = clamp(finiteOr(c.prefetchAhead, d.prefetchAhead), 1, 4);
   const background = c.background ?? d.background;
   const cacheMb = Math.max(0, finiteOr(c.cacheMb, d.cacheMb));
+  // Foreground prefetch only runs when the background worker is off.
+  const foregroundPrefetch = prefetch && !background;
 
   const cpu =
     0.78 +
     0.12 * rate +
-    (prefetch ? 0.1 : 0) +
-    0.015 * (prefetchAhead - 1) +
-    (background ? 0.03 : 0);
-  const memory = 0.9 + (prefetch ? 0.04 : 0) + (background ? 0.03 : 0);
+    (foregroundPrefetch ? 0.1 + 0.015 * (prefetchAhead - 1) : 0) +
+    // The worker adds its own load, calibrated like Eco (rate 1) and Fast (rate 4).
+    (background ? 0.03 + 0.27 * rate : 0);
+  const memory = 0.9 + (foregroundPrefetch ? 0.04 : 0) + (background ? 0.03 : 0);
   const cache = clamp(cacheMb / 256, 0.6, 2) * (0.9 + 0.1 * rate);
-  const bandwidth = 0.82 + 0.18 * rate + (prefetch ? 0.05 : 0);
+  const bandwidth = 0.82 + 0.18 * rate + (foregroundPrefetch ? 0.05 : 0);
   return { cpu, memory, cache, bandwidth };
 }
 

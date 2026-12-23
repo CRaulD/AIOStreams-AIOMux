@@ -1276,11 +1276,11 @@ export function StreamMergeCard() {
                     />
                     <NumberInput
                       label="Prefetch ahead"
-                      help="How many segments ahead of playback to prepare when prefetch is on."
+                      help="How many segments ahead of playback to prepare when prefetch is on and the background worker is off."
                       value={custom.prefetchAhead}
                       min={NUMERIC_LIMITS.prefetchAhead.min}
                       max={NUMERIC_LIMITS.prefetchAhead.max}
-                      disabled={!custom.prefetch}
+                      disabled={!custom.prefetch || custom.background}
                       onValueChange={(value) =>
                         setCustomNumber(preset.id, 'prefetchAhead', value)
                       }
@@ -1333,7 +1333,7 @@ export function StreamMergeCard() {
                   <div className="space-y-1 border-t border-[--border] pt-3">
                     <Switch
                       label="Prefetch segments"
-                      help="Prepare upcoming segments ahead of playback."
+                      help="Prepare upcoming segments on demand. Ignored while the background worker is on."
                       side="right"
                       value={custom.prefetch}
                       onValueChange={(value) =>

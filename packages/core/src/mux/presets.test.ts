@@ -147,28 +147,36 @@ describe('resolveStreamMergeHlsConfig', () => {
     assert.equal(balanced.prefetch, true);
     assert.equal(balanced.prefetchAhead, 2);
     assert.equal(balanced.background, true);
-    assert.equal(balanced.backgroundSeconds, 180);
+    assert.equal(balanced.backgroundSeconds, 120);
     assert.equal(balanced.backgroundReadRate, 2);
     assert.equal(balanced.idleCloseMs, 30_000);
-    assert.equal(balanced.cacheMaxBytes, 256 * MB);
+    // Server cap of 300 MB still wins over the profile's 512 MB request.
+    assert.equal(balanced.cacheMaxBytes, 300 * MB);
+    assert.equal(
+      resolveStreamMergeHlsConfig(
+        { profile: 'balanced', custom: STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
+        { ...server, cacheMaxBytes: 2 * GIB }
+      ).cacheMaxBytes,
+      512 * MB
+    );
 
     const fast = resolveStreamMergeHlsConfig(
       { profile: 'fast', custom: STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
       server
     );
     assert.equal(fast.syncWaitMs, 14_000);
-    assert.equal(fast.prefetchAhead, 3);
-    assert.equal(fast.backgroundSeconds, 300);
+    assert.equal(fast.prefetchAhead, 2);
+    assert.equal(fast.backgroundSeconds, 240);
     assert.equal(fast.backgroundReadRate, 4);
     assert.equal(fast.idleCloseMs, 60_000);
-    // Server cap of 300 MB still wins over the profile's 512 MB request.
+    // Server cap of 300 MB still wins over the profile's 1024 MB request.
     assert.equal(fast.cacheMaxBytes, 300 * MB);
     assert.equal(
       resolveStreamMergeHlsConfig(
         { profile: 'fast', custom: STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
         { ...server, cacheMaxBytes: 2 * GIB }
       ).cacheMaxBytes,
-      512 * MB
+      1024 * MB
     );
 
     const eco = resolveStreamMergeHlsConfig(
@@ -177,7 +185,7 @@ describe('resolveStreamMergeHlsConfig', () => {
     );
     assert.equal(eco.syncWaitMs, 6_000);
     assert.equal(eco.prefetch, false);
-    assert.equal(eco.prefetchAhead, 1);
+    assert.equal(eco.prefetchAhead, 2);
     assert.equal(eco.background, true);
     assert.equal(eco.backgroundSeconds, 60);
     assert.equal(eco.backgroundReadRate, 1);
