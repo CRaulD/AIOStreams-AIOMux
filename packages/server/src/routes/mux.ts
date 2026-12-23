@@ -934,6 +934,16 @@ async function getOrOpenFollowSeekSession(
           logger.info(
             {
               sessionId,
+              presetId: session.streamMerge?.presetId,
+              hlsProfile: session.streamMerge?.hls?.profile ?? 'env',
+              syncWaitMs: autoSyncWaitMs ?? null,
+              prefetch,
+              prefetchAhead,
+              backgroundSeconds,
+              backgroundReadRate,
+              idleCloseMs:
+                session.streamMerge?.hls?.idleCloseMs ?? hlsIdleCloseMs(),
+              cacheMaxBytes,
               readyMs: Date.now() - startedAt,
               segments: hls.segments.length,
               targetDuration: hls.targetDuration,
