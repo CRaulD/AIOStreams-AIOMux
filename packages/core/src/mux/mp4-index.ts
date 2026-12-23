@@ -35,6 +35,8 @@ export interface Mp4IndexOptions {
   fileSize?: number;
   /** Optional read-ahead window for non-MP4 callers (e.g. MKV header walks). */
   readAheadBytes?: number;
+  /** Optional caller abort signal cancelling in-flight HEAD/Range fetches. */
+  signal?: AbortSignal;
 }
 
 export interface Mp4IndexResult {
@@ -76,6 +78,7 @@ export class RangeReader {
   private mdatPayload: Mp4IndexRead | null = null;
   private readonly chunks: { start: number; data: Buffer }[] = [];
   private readonly readAheadBytes: number;
+  private readonly signal?: AbortSignal;
 
   constructor(
     private readonly url: string,
@@ -85,9 +88,11 @@ export class RangeReader {
       initialHead?: Buffer;
       fileSize?: number;
       readAheadBytes?: number;
+      signal?: AbortSignal;
     }
   ) {
     this.readAheadBytes = options?.readAheadBytes ?? 0;
+    this.signal = options?.signal;
     if (
       options?.initialHead &&
       options.fileSize !== undefined &&
@@ -100,6 +105,11 @@ export class RangeReader {
     }
   }
 
+  private requestSignal(): AbortSignal {
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    return this.signal ? AbortSignal.any([this.signal, timeout]) : timeout;
+  }
+
   get size(): number {
     return this.fileSize;
   }
@@ -109,7 +119,7 @@ export class RangeReader {
     this.stats.requests++;
     const response = await fetch(this.url, {
       method: 'HEAD',
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: this.requestSignal(),
     });
     if (response.status !== 200) {
       await response.body?.cancel().catch(() => undefined);
@@ -163,7 +173,7 @@ export class RangeReader {
     const response = await fetch(this.url, {
       method: 'GET',
       headers: { Range: `bytes=${start}-${fetchEnd}` },
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: this.requestSignal(),
     });
     if (response.status !== 206) {
       await response.body?.cancel().catch(() => undefined);
@@ -508,10 +518,11 @@ async function findMoov(
     if (box.type === 'moov') {
       if (moov) throw new Error('more than one moov box');
       moov = box;
-    } else if (box.type === 'mdat') {
-      if (mdat) throw new Error('more than one mdat box');
+    } else if (box.type === 'mdat' && !mdat) {
+      // Tolerate multi-mdat MP4s (e.g. fragmented/appended muxes); keep the first mdat.
       mdat = box;
     }
+    if (moov && mdat) break;
     cursor = box.end;
   }
   if (!moov) throw new Error('moov box is missing; sequential fallback is not allowed');
@@ -586,7 +597,12 @@ export async function extractMp4Index(
 ): Promise<Mp4IndexResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const stats = options.stats ?? newStats();
-  const reader = new RangeReader(url, timeoutMs, stats);
+  const reader = new RangeReader(url, timeoutMs, stats, {
+    initialHead: options.initialHead,
+    fileSize: options.fileSize,
+    readAheadBytes: options.readAheadBytes,
+    signal: options.signal,
+  });
   await reader.head();
 
   const { moov, mdat } = await findMoov(reader);
@@ -639,11 +655,10 @@ export async function extractMp4Index(
   const times: number[] = [];
   for (let i = 0; i < syncSamples.length; i++) {
     // stts+ctts is media time; the supported elst edit shifts it to the
-    // presentation timeline that ffprobe reports.
-    const pts = dts[i] + compositionOffsets[i] - editOffset;
-    if (pts < 0n) {
-      throw new Error(`negative PTS on sync sample ${syncSamples[i]}`);
-    }
+    // presentation timeline that ffprobe reports. Clamp pre-roll sync samples
+    // before the edit start to 0 (matching ffmpeg's 0-origin presentation timeline).
+    const rawPts = dts[i] + compositionOffsets[i] - editOffset;
+    const pts = rawPts < 0n ? 0n : rawPts;
     if (pts > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error('PTS exceeds the safe integer range');
     }

@@ -346,16 +346,19 @@ export async function detectAvOffsetSec(
     !Number.isFinite(videoDur) ||
     !Number.isFinite(audioDur) ||
     videoDur < 6 ||
-    audioDur < 6
+    audioDur < 6 ||
+    (options.video.type === 'hls' && options.video.segments.length === 0)
   ) {
     return null;
   }
 
   const expectedOffset = audioDur - videoDur;
+  let hadInconclusiveAbort = false;
 
   // Try up to two probe positions in case the first lands on a dark/blank scene.
   for (const fraction of [0.22, 0.42]) {
     if (Date.now() >= deadline - 500 || options.signal?.aborted) {
+      hadInconclusiveAbort = true;
       fail('deadline');
       break;
     }
@@ -370,9 +373,13 @@ export async function detectAvOffsetSec(
 
     let refResult: { refTimeSec: number; frames: NormalizedFrame[] } | null;
     let windowFrames: NormalizedFrame[][];
+    const passController = new AbortController();
+    const passSignal = options.signal
+      ? AbortSignal.any([options.signal, passController.signal])
+      : passController.signal;
     try {
       const [ref, ...candLists] = await Promise.all([
-        extractVideoRefFrames(options.video, targetSec, remainingMs(), options.signal),
+        extractVideoRefFrames(options.video, targetSec, remainingMs(), passSignal),
         ...windows.map((win) =>
           extractAudioCandidateFrames(
             options.audioUrl,
@@ -380,13 +387,16 @@ export async function detectAvOffsetSec(
             win.durationSec,
             COARSE_FPS,
             remainingMs(),
-            options.signal
+            passSignal
           )
         ),
       ]);
       refResult = ref;
       windowFrames = candLists;
     } catch (error) {
+      // Kill any still-running sibling ffmpeg processes immediately on early failure.
+      passController.abort();
+      hadInconclusiveAbort = true;
       // Audio-only donor or transient read error; abort cleanly without delaying playback.
       fail(`extract_error:${error instanceof Error ? error.message.slice(0, 80) : 'unknown'}`);
       break;
@@ -498,13 +508,17 @@ export async function detectAvOffsetSec(
         lateCenter >= 0 &&
         lateDur >= PAIR_GAP_SEC + 1
       ) {
+        const lateController = new AbortController();
+        const lateSignal = options.signal
+          ? AbortSignal.any([options.signal, lateController.signal])
+          : lateController.signal;
         try {
           const [lateRef, lateCands] = await Promise.all([
             extractVideoRefFrames(
               options.video,
               lateTargetSec,
               remainingMs(),
-              options.signal
+              lateSignal
             ),
             extractAudioCandidateFrames(
               options.audioUrl,
@@ -512,7 +526,7 @@ export async function detectAvOffsetSec(
               lateDur,
               FINE_FPS,
               remainingMs(),
-              options.signal
+              lateSignal
             ),
           ]);
           const richLateScene =
@@ -557,6 +571,7 @@ export async function detectAvOffsetSec(
             }
           }
         } catch {
+          lateController.abort();
           // Fail-open: keep the confirmed early offset if the late check times out.
         }
       }
@@ -579,7 +594,7 @@ export async function detectAvOffsetSec(
     return { offsetSec: applied, confidence: finalScore, elapsedMs };
   }
 
-  if (options.reportMismatch && positiveMismatch) {
+  if (options.reportMismatch && positiveMismatch && !hadInconclusiveAbort) {
     const elapsedMs = Date.now() - started;
     logger.warn(
       { failures, timeoutMs, elapsedMs },

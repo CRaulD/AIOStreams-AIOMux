@@ -542,6 +542,18 @@ describe('extractMp4Index', () => {
     });
   });
 
+  it('honours the caller abort signal before issuing HTTP requests', async () => {
+    await withServer(files.faststart, false, async (server) => {
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        extractMp4Index(server.url, { signal: controller.signal }),
+        /abort/i
+      );
+      assert.equal(server.stats.requests.length, 0);
+    });
+  });
+
   it('rejects invalid, missing and unsupported boxes without sequential fallback', async () => {
     const cases: [string, string, RegExp][] = [
       ['invalid top-level box', files.invalidBox, /smaller than its header/],

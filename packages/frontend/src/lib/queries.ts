@@ -42,7 +42,8 @@ export const aiomuxCapacityQuery = (enabled: boolean) =>
     queryFn: () => api<AiomuxCapacitySnapshot>('/aiomux/capacity'),
     enabled,
     staleTime: 1_000,
-    refetchInterval: enabled ? 3_000 : false,
+    refetchInterval: (query) =>
+      !enabled ? false : query.state.status === 'error' ? 15_000 : 3_000,
     refetchIntervalInBackground: false,
     retry: false,
   });

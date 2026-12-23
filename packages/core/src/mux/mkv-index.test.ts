@@ -282,6 +282,157 @@ function assertMetadataOnly(
   );
 }
 
+function encodeVintSize(value: number): Buffer {
+  for (let length = 1; length <= 8; length++) {
+    if (value < 2 ** (7 * length) - 1) {
+      const out = Buffer.alloc(length);
+      out.writeUIntBE(value, 0, length);
+      out[0] |= 0x80 >> (length - 1);
+      return out;
+    }
+  }
+  throw new Error('VINT too large');
+}
+
+function ebml(id: Buffer, payload: Buffer): Buffer {
+  return Buffer.concat([id, encodeVintSize(payload.length), payload]);
+}
+
+function uintBytes(value: number, width = 4): Buffer {
+  const out = Buffer.alloc(width);
+  out.writeUIntBE(value, 0, width);
+  return out;
+}
+
+function float64(value: number): Buffer {
+  const out = Buffer.alloc(8);
+  out.writeDoubleBE(value, 0);
+  return out;
+}
+
+const SYNTH = {
+  ebml: Buffer.from('1a45dfa3', 'hex'),
+  segment: Buffer.from('18538067', 'hex'),
+  seekHead: Buffer.from('114d9b74', 'hex'),
+  seek: Buffer.from('4dbb', 'hex'),
+  seekId: Buffer.from('53ab', 'hex'),
+  seekPosition: Buffer.from('53ac', 'hex'),
+  info: Buffer.from('1549a966', 'hex'),
+  timestampScale: Buffer.from('2ad7b1', 'hex'),
+  duration: Buffer.from('4489', 'hex'),
+  tracks: Buffer.from('1654ae6b', 'hex'),
+  trackEntry: Buffer.from('ae', 'hex'),
+  trackNumber: Buffer.from('d7', 'hex'),
+  trackType: Buffer.from('83', 'hex'),
+  cues: Buffer.from('1c53bb6b', 'hex'),
+  cuePoint: Buffer.from('bb', 'hex'),
+  cueTime: Buffer.from('b3', 'hex'),
+  cueTrackPositions: Buffer.from('b7', 'hex'),
+  cueTrack: Buffer.from('f7', 'hex'),
+  cueClusterPosition: Buffer.from('f1', 'hex'),
+};
+
+/**
+ * Minimal MKV whose primary SeekHead only points at a chained SeekHead (plus
+ * a self-cycle to exercise the cycle guard). The first CuePoint uses 0-octet
+ * CueTime/CueClusterPosition uints (RFC 8794) and the second cue sits past
+ * Info/Duration to exercise the 2s skew clamp.
+ */
+function syntheticMkv(options: {
+  durationTicks: number;
+  lastCueTicks: number;
+}): Buffer {
+  const seek = (target: Buffer, position: number) =>
+    ebml(
+      SYNTH.seek,
+      Buffer.concat([
+        ebml(SYNTH.seekId, target),
+        ebml(SYNTH.seekPosition, uintBytes(position)),
+      ])
+    );
+
+  const primary = (secondaryPosition: number) =>
+    ebml(
+      SYNTH.seekHead,
+      Buffer.concat([
+        seek(SYNTH.seekHead, secondaryPosition),
+        seek(SYNTH.seekHead, 0),
+      ])
+    );
+  const secondary = (
+    infoPosition: number,
+    tracksPosition: number,
+    cuesPosition: number
+  ) =>
+    ebml(
+      SYNTH.seekHead,
+      Buffer.concat([
+        seek(SYNTH.info, infoPosition),
+        seek(SYNTH.tracks, tracksPosition),
+        seek(SYNTH.cues, cuesPosition),
+        seek(SYNTH.seekHead, 0),
+      ])
+    );
+
+  const info = ebml(
+    SYNTH.info,
+    Buffer.concat([
+      ebml(SYNTH.timestampScale, uintBytes(1_000_000, 3)),
+      ebml(SYNTH.duration, float64(options.durationTicks)),
+    ])
+  );
+  const tracks = ebml(
+    SYNTH.tracks,
+    ebml(
+      SYNTH.trackEntry,
+      Buffer.concat([
+        ebml(SYNTH.trackNumber, uintBytes(1, 1)),
+        ebml(SYNTH.trackType, uintBytes(1, 1)),
+      ])
+    )
+  );
+  const cuePoint = (time: Buffer, clusterPosition: Buffer) =>
+    ebml(
+      SYNTH.cuePoint,
+      Buffer.concat([
+        ebml(SYNTH.cueTime, time),
+        ebml(
+          SYNTH.cueTrackPositions,
+          Buffer.concat([
+            ebml(SYNTH.cueTrack, uintBytes(1, 1)),
+            ebml(SYNTH.cueClusterPosition, clusterPosition),
+          ])
+        ),
+      ])
+    );
+  const cues = ebml(
+    SYNTH.cues,
+    Buffer.concat([
+      cuePoint(Buffer.alloc(0), Buffer.alloc(0)),
+      cuePoint(uintBytes(options.lastCueTicks, 2), uintBytes(4, 1)),
+    ])
+  );
+
+  // All Seek/SeekPosition payloads use fixed widths, so placeholder lengths
+  // match the final elements and positions are stable.
+  const primaryLength = primary(0).length;
+  const secondaryLength = secondary(0, 0, 0).length;
+  const infoPosition = primaryLength + secondaryLength;
+  const tracksPosition = infoPosition + info.length;
+  const cuesPosition = tracksPosition + tracks.length;
+  const segment = ebml(
+    SYNTH.segment,
+    Buffer.concat([
+      primary(primaryLength),
+      secondary(infoPosition, tracksPosition, cuesPosition),
+      info,
+      tracks,
+      cues,
+    ])
+  );
+  return Buffer.concat([ebml(SYNTH.ebml, Buffer.alloc(0)), segment]);
+}
+
 let dir: string | undefined;
 const files: Record<string, string> = {};
 let probe: ProbeData;
@@ -394,5 +545,47 @@ describe('extractMkvIndex', () => {
         );
       });
     }
+  });
+
+  it('resolves chained SeekHead with cycle guard, 0-octet uints and 2s duration skew', async () => {
+    const file = join(dir!, 'chained-seekhead.mkv');
+    writeFileSync(
+      file,
+      syntheticMkv({ durationTicks: 9000, lastCueTicks: 10000 })
+    );
+    await withServer(file, false, async (server) => {
+      const index = await extractMkvIndex(server.url);
+      assert.deepEqual(index.keyframes, [0, 10]);
+      assert.equal(index.duration, 10);
+      assert.equal(index.videoTrack, 1);
+      assert.equal(index.timestampScale, 1_000_000);
+      assert.equal(index.stats.size, server.size);
+    });
+  });
+
+  it('rejects a last keyframe more than 2s past Info/Duration', async () => {
+    const file = join(dir!, 'skew-too-large.mkv');
+    writeFileSync(
+      file,
+      syntheticMkv({ durationTicks: 7000, lastCueTicks: 10000 })
+    );
+    await withServer(file, false, async (server) => {
+      await assert.rejects(
+        extractMkvIndex(server.url),
+        /last keyframe is after Info\/Duration/
+      );
+    });
+  });
+
+  it('honours the caller abort signal before issuing HTTP requests', async () => {
+    await withServer(files.valid, false, async (server) => {
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        extractMkvIndex(server.url, { signal: controller.signal }),
+        /abort/i
+      );
+      assert.equal(server.stats.requests.length, 0);
+    });
   });
 });

@@ -174,8 +174,10 @@ function children(data: Buffer): EbmlElement[] {
 }
 
 function uint(data: Buffer, label: string): number {
-  if (data.length === 0 || data.length > 8) {
-    throw new Error(`${label} is not a 1-8 byte unsigned integer`);
+  // RFC 8794 §7.2: a 0-octet unsigned integer represents 0 (common for CueTime/SeekPosition = 0).
+  if (data.length === 0) return 0;
+  if (data.length > 8) {
+    throw new Error(`${label} is not a 0-8 byte unsigned integer`);
   }
   let value = 0n;
   for (const byte of data) value = value * 256n + BigInt(byte);
@@ -188,8 +190,12 @@ function float(data: Buffer, label: string): number {
   throw new Error(`${label} is not a 4 or 8 byte float`);
 }
 
-function parseSeekHead(data: Buffer): Map<number, number> {
+function parseSeekHead(data: Buffer): {
+  positions: Map<number, number>;
+  chainedSeekHeads: number[];
+} {
   const positions = new Map<number, number>();
+  const chainedSeekHeads: number[] = [];
   for (const seek of children(data)) {
     if (seek.id !== ID.SEEK) continue;
     let target: number | undefined;
@@ -202,10 +208,14 @@ function parseSeekHead(data: Buffer): Map<number, number> {
       }
     }
     if (target !== undefined && position !== undefined) {
-      positions.set(target, position);
+      if (target === ID.SEEK_HEAD) {
+        chainedSeekHeads.push(position);
+      } else if (!positions.has(target)) {
+        positions.set(target, position);
+      }
     }
   }
-  return positions;
+  return { positions, chainedSeekHeads };
 }
 
 function parseInfo(data: Buffer): { timestampScale: number; duration: number } {
@@ -308,6 +318,7 @@ export async function extractMkvIndex(
       initialHead: options.initialHead,
       fileSize: options.fileSize,
       readAheadBytes: options.readAheadBytes ?? 0,
+      signal: options.signal,
     }
   );
   await reader.head();
@@ -350,7 +361,39 @@ export async function extractMkvIndex(
   }
   if (!seekHead) throw new Error('SeekHead is missing; Cues fallback is not supported');
 
-  const positions = parseSeekHead(seekHead.data);
+  const parsedPrimary = parseSeekHead(seekHead.data);
+  const positions = parsedPrimary.positions;
+  const visitedSeekHeads = new Set<number>([cursor - segmentDataStart]);
+  const seekQueue = [...parsedPrimary.chainedSeekHeads];
+  let hops = 0;
+  while (
+    seekQueue.length > 0 &&
+    hops < 4 &&
+    (!positions.has(ID.INFO) || !positions.has(ID.TRACKS) || !positions.has(ID.CUES))
+  ) {
+    const relPos = seekQueue.shift()!;
+    if (visitedSeekHeads.has(relPos) || relPos < 0 || relPos >= segmentSize) {
+      continue;
+    }
+    visitedSeekHeads.add(relPos);
+    hops += 1;
+    try {
+      const secondary = await readElement(
+        reader,
+        segmentDataStart + relPos,
+        ID.SEEK_HEAD
+      );
+      const parsed = parseSeekHead(secondary.data);
+      for (const [id, pos] of parsed.positions) {
+        if (!positions.has(id)) positions.set(id, pos);
+      }
+      for (const nextPos of parsed.chainedSeekHeads) {
+        if (!visitedSeekHeads.has(nextPos)) seekQueue.push(nextPos);
+      }
+    } catch {
+      // Ignore corrupt secondary SeekHead; required target check below handles missing tables.
+    }
+  }
   const targets: [number, string][] = [
     [ID.INFO, 'Info'],
     [ID.TRACKS, 'Tracks'],
@@ -377,13 +420,17 @@ export async function extractMkvIndex(
     info.timestampScale,
     segmentSize
   );
-  if (keyframes[keyframes.length - 1] > info.duration + KEYFRAME_TOLERANCE) {
+  const lastKeyframe = keyframes[keyframes.length - 1]!;
+  // Allow modest float32 / muxer duration skew on long MKVs (up to 2s) and clamp duration.
+  const MAX_DURATION_SKEW_S = Math.max(KEYFRAME_TOLERANCE, 2.0);
+  if (lastKeyframe > info.duration + MAX_DURATION_SKEW_S) {
     throw new Error('last keyframe is after Info/Duration');
   }
+  const duration = Math.max(info.duration, lastKeyframe);
 
   return {
     size: reader.size,
-    duration: info.duration,
+    duration,
     timescale: 1e9 / info.timestampScale,
     timestampScale: info.timestampScale,
     keyframes,

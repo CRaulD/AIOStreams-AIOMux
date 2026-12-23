@@ -808,17 +808,35 @@ const streamMergeSelectionShape = {
   filters: StreamMergeFiltersSchema,
 };
 
-export const StreamMergePresetSchema = z.object({
-  id: z.string().min(1).max(64),
-  name: z.string().trim().min(1).max(60),
-  /** Whether this preset is shown as its own AIOMux card. */
-  enabled: z.boolean().default(true),
-  ...streamMergeSelectionShape,
-  hls: StreamMergeHlsConfigSchema.default(() => ({
-    profile: 'default' as const,
-    custom: { ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
-  })),
-});
+function parseResolutionHeight(res?: string): number | null {
+  if (!res) return null;
+  const match = /^(\d+)p$/i.exec(res.trim());
+  return match ? Number(match[1]) : null;
+}
+
+export const StreamMergePresetSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    name: z.string().trim().min(1).max(60),
+    /** Whether this preset is shown as its own AIOMux card. */
+    enabled: z.boolean().default(true),
+    ...streamMergeSelectionShape,
+    hls: StreamMergeHlsConfigSchema.default(() => ({
+      profile: 'default' as const,
+      custom: { ...STREAM_MERGE_HLS_CUSTOM_DEFAULTS },
+    })),
+  })
+  .superRefine((preset, ctx) => {
+    const minH = parseResolutionHeight(preset.minResolution);
+    const maxH = parseResolutionHeight(preset.maxResolution);
+    if (minH !== null && maxH !== null && minH > maxH) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['minResolution'],
+        message: 'Minimum resolution cannot exceed maximum resolution',
+      });
+    }
+  });
 
 export type StreamMergePreset = z.infer<typeof StreamMergePresetSchema>;
 export type StreamMergeHlsConfig = z.infer<typeof StreamMergeHlsConfigSchema>;

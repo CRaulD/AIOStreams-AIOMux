@@ -20,6 +20,7 @@ export interface HlsVideoSourceSegment {
   end: number;
   duration: number;
   url: string;
+  mediaSequence?: number;
   mapLine?: string;
   keyLine?: string;
   byteRange?: string;
@@ -121,9 +122,37 @@ async function fetchPlaylistText(
     err.status = response.status;
     throw err;
   }
-  const buf = Buffer.from(await response.arrayBuffer());
-  if (buf.length > MAX_PLAYLIST_BYTES) {
+  const contentLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > MAX_PLAYLIST_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error('HLS playlist exceeds 4 MiB');
+  }
+  let buf: Buffer;
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_PLAYLIST_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error('HLS playlist exceeds 4 MiB');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    buf = Buffer.concat(chunks, total);
+  } else {
+    buf = Buffer.from(await response.arrayBuffer());
+    if (buf.length > MAX_PLAYLIST_BYTES) {
+      throw new Error('HLS playlist exceeds 4 MiB');
+    }
   }
   return {
     text: buf.toString('utf8'),
@@ -179,15 +208,22 @@ export async function extractHlsVideoIndex(
   }
 
   const segments: HlsVideoSourceSegment[] = [];
+  let mediaSequence = 0;
   let activeMap: string | undefined;
   let activeKey: string | undefined;
   let pendingDuration: number | null = null;
   let pendingByteRange: string | undefined;
   let pendingDiscontinuity = false;
+  const byteRangeOffsets = new Map<string, number>();
   let cursor = 0;
   let maxDuration = 1;
 
   for (const line of lines) {
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      const seq = Number(line.slice('#EXT-X-MEDIA-SEQUENCE:'.length).trim());
+      if (Number.isInteger(seq) && seq >= 0) mediaSequence = seq;
+      continue;
+    }
     if (line.startsWith('#EXT-X-KEY:')) {
       if (DRM_KEY_RE.test(line)) {
         throw new Error('HLS video uses unsupported DRM encryption');
@@ -220,6 +256,21 @@ export async function extractHlsVideoIndex(
     if (pendingDuration === null) continue;
 
     const segUrl = resolveUri(line, finalUrl);
+    let resolvedByteRange = pendingByteRange;
+    if (pendingByteRange) {
+      const brMatch = /^#EXT-X-BYTERANGE:(\d+)(?:@(\d+))?$/i.exec(
+        pendingByteRange
+      );
+      if (brMatch) {
+        const len = Number(brMatch[1]);
+        const offset =
+          brMatch[2] !== undefined
+            ? Number(brMatch[2])
+            : (byteRangeOffsets.get(segUrl) ?? 0);
+        resolvedByteRange = `#EXT-X-BYTERANGE:${len}@${offset}`;
+        byteRangeOffsets.set(segUrl, offset + len);
+      }
+    }
     const start = cursor;
     const end = cursor + pendingDuration;
     cursor = end;
@@ -230,9 +281,10 @@ export async function extractHlsVideoIndex(
       end,
       duration: pendingDuration,
       url: segUrl,
+      ...(mediaSequence > 0 ? { mediaSequence: mediaSequence + segments.length } : {}),
       ...(activeMap ? { mapLine: activeMap } : {}),
       ...(activeKey ? { keyLine: activeKey } : {}),
-      ...(pendingByteRange ? { byteRange: pendingByteRange } : {}),
+      ...(resolvedByteRange ? { byteRange: resolvedByteRange } : {}),
       ...(pendingDiscontinuity ? { discontinuity: true } : {}),
     });
     pendingDuration = null;
@@ -285,11 +337,12 @@ export function buildHlsVideoWindowPlaylist(
     Math.ceil(Math.max(...slice.map((s) => s.duration)) - 1e-6)
   );
   const needsV7 = slice.some((s) => Boolean(s.mapLine || s.byteRange));
+  const firstMediaSequence = slice[0]?.mediaSequence ?? startIndex;
   const lines: string[] = [
     '#EXTM3U',
     `#EXT-X-VERSION:${needsV7 ? 7 : 3}`,
     `#EXT-X-TARGETDURATION:${maxDur}`,
-    `#EXT-X-MEDIA-SEQUENCE:${startIndex}`,
+    `#EXT-X-MEDIA-SEQUENCE:${firstMediaSequence}`,
     '#EXT-X-PLAYLIST-TYPE:VOD',
   ];
   let currentMap: string | undefined;
@@ -388,6 +441,10 @@ async function proxyUpstream(
     if (abort.signal.aborted) return;
   }
   if (!response) throw lastError ?? new Error('HLS proxy upstream failed');
+  if (abort.signal.aborted || res.destroyed) {
+    await response.body?.cancel().catch(() => undefined);
+    return;
+  }
 
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);

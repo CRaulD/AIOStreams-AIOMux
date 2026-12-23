@@ -500,24 +500,43 @@ function PresetCapacityRow({
 
 function BandwidthSettingField() {
   const qc = useQueryClient();
-  const { data } = useSettings();
+  const { data, isLoading, isError, refetch } = useSettings();
   const saveSettings = useSaveSettings();
   const entry = data?.keys.find((item) => item.key === 'aiomux.uplinkMbps');
   const locked = entry?.source === 'environment';
   const [value, setValue] = React.useState(0);
+  const [dirty, setDirty] = React.useState(false);
+  const dirtyRef = React.useRef(dirty);
+  dirtyRef.current = dirty;
 
   React.useEffect(() => {
-    if (!data) return;
+    if (!data || dirtyRef.current) return;
     setValue(Number(entry?.value ?? 0));
   }, [data, entry?.value]);
 
-  if (!data) return null;
+  if (!data) {
+    return isError ? (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm text-[--muted]">
+          Could not load uplink settings.
+        </p>
+        <Button size="sm" intent="primary" rounded onClick={() => refetch()}>
+          Retry
+        </Button>
+      </div>
+    ) : (
+      <p className="text-sm text-[--muted]">
+        {isLoading ? 'Loading uplink settings...' : 'Uplink settings unavailable.'}
+      </p>
+    );
+  }
 
   const save = () => {
     saveSettings.mutate(
       { 'aiomux.uplinkMbps': value },
       {
         onSuccess: () => {
+          setDirty(false);
           toast.success('Uplink bandwidth saved');
           qc.invalidateQueries({ queryKey: ['aiomux-capacity'] });
         },
@@ -547,7 +566,10 @@ function BandwidthSettingField() {
           max={100000}
           step={1}
           disabled={locked}
-          onValueChange={setValue}
+          onValueChange={(next) => {
+            setDirty(true);
+            setValue(next);
+          }}
         />
       </div>
       <Button
@@ -565,11 +587,14 @@ function BandwidthSettingField() {
 
 function GuardSettingsCard() {
   const qc = useQueryClient();
-  const { data } = useSettings();
+  const { data, isLoading, isError, refetch } = useSettings();
   const saveSettings = useSaveSettings();
   const [guardEnabled, setGuardEnabled] = React.useState(false);
   const [reservePercent, setReservePercent] = React.useState(25);
   const [maxPlaybacks, setMaxPlaybacks] = React.useState(0);
+  const [dirty, setDirty] = React.useState(false);
+  const dirtyRef = React.useRef(dirty);
+  dirtyRef.current = dirty;
 
   const byKey = React.useMemo(
     () =>
@@ -581,7 +606,7 @@ function GuardSettingsCard() {
   const maxKey = byKey.get('aiomux.maxPlaybacks');
 
   React.useEffect(() => {
-    if (!data) return;
+    if (!data || dirtyRef.current) return;
     setGuardEnabled(Boolean(byKey.get('aiomux.guardEnabled')?.value ?? false));
     setReservePercent(Number(byKey.get('aiomux.reservePercent')?.value ?? 25));
     setMaxPlaybacks(Number(byKey.get('aiomux.maxPlaybacks')?.value ?? 0));
@@ -596,6 +621,30 @@ function GuardSettingsCard() {
     maxLocked ? maxKey?.env : null,
   ].filter(Boolean) as string[];
 
+  if (!data) {
+    return (
+      <SettingsCard
+        title="Guard settings"
+        description="Admin only. Changes apply immediately to new playbacks; running plays are never interrupted."
+      >
+        {isError ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm text-[--muted]">
+              Could not load guard settings.
+            </p>
+            <Button size="sm" intent="primary" rounded onClick={() => refetch()}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <p className="text-sm text-[--muted]">
+            {isLoading ? 'Loading guard settings...' : 'Guard settings unavailable.'}
+          </p>
+        )}
+      </SettingsCard>
+    );
+  }
+
   const save = () => {
     const patch: Record<string, unknown> = {};
     if (!guardLocked) patch['aiomux.guardEnabled'] = guardEnabled;
@@ -604,6 +653,7 @@ function GuardSettingsCard() {
     if (Object.keys(patch).length === 0) return;
     saveSettings.mutate(patch, {
       onSuccess: () => {
+        setDirty(false);
         toast.success('Guard settings saved');
         qc.invalidateQueries({ queryKey: ['aiomux-capacity'] });
       },
@@ -629,7 +679,10 @@ function GuardSettingsCard() {
           side="right"
           value={guardEnabled}
           disabled={guardLocked}
-          onValueChange={setGuardEnabled}
+          onValueChange={(next) => {
+            setDirty(true);
+            setGuardEnabled(next);
+          }}
         />
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <NumberInput
@@ -640,7 +693,10 @@ function GuardSettingsCard() {
             max={60}
             step={1}
             disabled={reserveLocked}
-            onValueChange={setReservePercent}
+            onValueChange={(next) => {
+              setDirty(true);
+              setReservePercent(next);
+            }}
           />
           <NumberInput
             label="Max simultaneous playbacks"
@@ -650,7 +706,10 @@ function GuardSettingsCard() {
             max={64}
             step={1}
             disabled={maxLocked}
-            onValueChange={setMaxPlaybacks}
+            onValueChange={(next) => {
+              setDirty(true);
+              setMaxPlaybacks(next);
+            }}
           />
         </div>
         <div className="border-t border-white/5 pt-3">
@@ -931,14 +990,30 @@ export function StreamMergeCard() {
   };
 
   const [pendingRemove, setPendingRemove] = React.useState<string | null>(null);
+  const [nameDraft, setNameDraft] = React.useState<{
+    id: string;
+    value: string;
+  } | null>(null);
 
   // The status field is optional for older servers: only an explicit `false` disables the feature.
   const available = status?.settings?.streamMerge?.available !== false;
-  const capacityEnabled =
-    status?.settings?.streamMerge?.capacityEnabled === true;
-  const { data: capacity } = useQuery(aiomuxCapacityQuery(capacityEnabled));
   const merge = userData.streamMerge ?? baseMerge();
   const presets = presetsFor(merge);
+  const capacityEnabled =
+    status?.settings?.streamMerge?.capacityEnabled === true;
+  const parsedView = parseView(view);
+  const activeViewPreset = parsedView
+    ? presets.find((preset) => preset.id === parsedView.id)
+    : undefined;
+  const {
+    data: capacity,
+    isLoading: capacityLoading,
+    isError: capacityError,
+    refetch: refetchCapacity,
+  } = useQuery(aiomuxCapacityQuery(capacityEnabled && !activeViewPreset));
+  React.useEffect(() => {
+    setNameDraft(null);
+  }, [parsedView?.id]);
   const visibleCount = presets.filter((preset) => preset.enabled).length;
   const capacityImpact = estimatePresetConfig(presets, {
     bandwidthConfigured: capacity?.bandwidthConfigured === true,
@@ -1123,6 +1198,12 @@ export function StreamMergeCard() {
     });
   };
 
+  const resolutionHeight = (res?: string): number | null => {
+    if (!res) return null;
+    const match = /^(\d+)p$/i.exec(res.trim());
+    return match ? Number(match[1]) : null;
+  };
+
   const changeResolution = (
     id: string,
     field: 'minResolution' | 'maxResolution',
@@ -1131,6 +1212,16 @@ export function StreamMergeCard() {
     updatePreset(id, (preset) => {
       if (value) {
         (preset as unknown as Record<string, unknown>)[field] = value;
+        const minH = resolutionHeight(preset.minResolution);
+        const maxH = resolutionHeight(preset.maxResolution);
+        if (minH !== null && maxH !== null && minH > maxH) {
+          // Keep minResolution <= maxResolution so inverted bounds never zero out the pool.
+          if (field === 'minResolution') {
+            preset.maxResolution = value as StreamMergePreset['maxResolution'];
+          } else {
+            preset.minResolution = value as StreamMergePreset['minResolution'];
+          }
+        }
       } else {
         removeField(preset, field);
       }
@@ -1618,17 +1709,22 @@ export function StreamMergeCard() {
             <SettingsCard description="Name this preset and choose what it selects. Each shown preset becomes its own AIOMux card in Stremio, in the order set on the previous page.">
               <TextInput
                 label="Name"
-                help={`Card title in Stremio: "AIOMux · ${preset.name || '…'}"`}
-                value={preset.name}
+                help={`Card title in Stremio: "AIOMux · ${(nameDraft?.id === preset.id ? nameDraft.value : preset.name).trim() || preset.name}"`}
+                value={nameDraft?.id === preset.id ? nameDraft.value : preset.name}
                 maxLength={60}
                 onValueChange={(value) => {
-                  if (value.trim().length === 0) return;
-                  updatePreset(preset.id, (next) => {
-                    next.name = value.slice(0, 60);
-                  });
+                  const clipped = value.slice(0, 60);
+                  setNameDraft({ id: preset.id, value: clipped });
+                  const trimmed = clipped.trim();
+                  if (trimmed) {
+                    updatePreset(preset.id, (next) => {
+                      next.name = clipped;
+                    });
+                  }
                 }}
                 onBlur={(event) => {
                   const trimmed = event.currentTarget.value.trim();
+                  setNameDraft(null);
                   if (trimmed && trimmed !== preset.name) {
                     updatePreset(preset.id, (next) => {
                       next.name = trimmed.slice(0, 60);
@@ -1757,10 +1853,27 @@ export function StreamMergeCard() {
             </>
           ) : (
             <SettingsCard description="Estimated from the server's real container limits.">
-              <p className="text-sm text-[--muted]">
-                Server capacity is not available right now. The configuration
-                can still be edited and saved.
-              </p>
+              {capacityLoading ? (
+                <p className="text-sm text-[--muted]">
+                  Loading server capacity...
+                </p>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm text-[--muted]">
+                    {capacityError
+                      ? 'Could not load server capacity right now. Your configuration can still be edited and saved.'
+                      : 'Server capacity is not available right now. The configuration can still be edited and saved.'}
+                  </p>
+                  <Button
+                    size="sm"
+                    intent="primary"
+                    rounded
+                    onClick={() => refetchCapacity()}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              )}
             </SettingsCard>
           )}
         </Group>

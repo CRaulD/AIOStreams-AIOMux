@@ -2917,8 +2917,12 @@ async function prepareContent(
               initialHead: probe.headChunk,
               fileSize: probe.fileSize,
               readAheadBytes: 1024 * 1024,
+              signal: ctx.lifetime.signal,
             })
-          : extractMp4Index(videoLoopback, { timeoutMs: ctx.readTimeoutMs })
+          : extractMp4Index(videoLoopback, {
+              timeoutMs: ctx.readTimeoutMs,
+              signal: ctx.lifetime.signal,
+            })
       );
       const plan = makeSegments(
         index.keyframes,
@@ -3076,9 +3080,19 @@ async function prepareContent(
         };
       };
       const runDetection = async (signal: AbortSignal) => {
+        const dubController = new AbortController();
+        const dubSignal = combineAbortSignals(signal, dubController.signal);
+        const videoPromise = runVideoDetection(signal).then((video) => {
+          // combineDetection discards dub whenever video is null/incompatible;
+          // abort dub immediately so first-play startup does not wait for it.
+          if (!video || video.incompatibleCut || video.mismatch) {
+            dubController.abort();
+          }
+          return video;
+        });
         const [video, dub] = await Promise.all([
-          runVideoDetection(signal),
-          runDubDetection(signal),
+          videoPromise,
+          runDubDetection(dubSignal),
         ]);
         return combineDetection(video, dub);
       };
