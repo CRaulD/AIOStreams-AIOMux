@@ -351,6 +351,13 @@ interface BackgroundWaiter {
   reject(error: Error): void;
 }
 
+/** Keep 40% cache headroom so a background worker never self-evicts unread segments. */
+const BACKGROUND_CACHE_BUDGET_RATIO = 0.6;
+/** Max segments generated in one un-paced seeked burst (~40–55s on 4–5.5s segments). */
+const BACKGROUND_UNPACED_MAX_SEGMENTS = 10;
+/** Proactively warm the next short window when playback reaches this many segments before window end. */
+const BACKGROUND_PRE_ROLLOVER_LEAD_SEGMENTS = 3;
+
 /** One continuous ffmpeg owns [startIndex..lastIndex]; no cold jobs in there. */
 interface BackgroundState {
   /** Incremented on every spawn so obsolete workers cannot commit later. */
@@ -365,6 +372,8 @@ interface BackgroundState {
   stderr: string;
   videoMarkers: string[];
   waiters: Map<number, BackgroundWaiter[]>;
+  bytesProduced: number;
+  capped?: boolean;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -453,6 +462,42 @@ export function backgroundInputPacingArgs(
     '-threads',
     '1',
   ];
+}
+
+export function capBackgroundWindowLastIndex(params: {
+  startIndex: number;
+  requestedLastIndex: number;
+  maxIndex: number;
+  cacheMaxBytes: number;
+  avgSegmentBytes?: number;
+  unpaced: boolean;
+}): number {
+  const {
+    startIndex,
+    requestedLastIndex,
+    maxIndex,
+    cacheMaxBytes,
+    avgSegmentBytes,
+    unpaced,
+  } = params;
+  let last = Math.min(requestedLastIndex, maxIndex);
+  if (unpaced) {
+    last = Math.min(last, startIndex + BACKGROUND_UNPACED_MAX_SEGMENTS - 1);
+  }
+  if (
+    typeof avgSegmentBytes === 'number' &&
+    Number.isFinite(avgSegmentBytes) &&
+    avgSegmentBytes > 0 &&
+    Number.isFinite(cacheMaxBytes) &&
+    cacheMaxBytes > 0
+  ) {
+    const maxByBudget = Math.max(
+      1,
+      Math.floor((cacheMaxBytes * BACKGROUND_CACHE_BUDGET_RATIO) / avgSegmentBytes)
+    );
+    last = Math.min(last, startIndex + maxByBudget - 1);
+  }
+  return Math.max(startIndex, last);
 }
 
 export function buildAudioCodecArgs(
@@ -1937,7 +1982,29 @@ class HlsSessionImpl implements HlsSession {
         // of competing with the cold worker startup.
         this.ctx.releaseFirstSegment();
         const ms = Date.now() - startedAt;
-        if (!this.closed) this.scheduleNext(index);
+        if (!this.closed) {
+          this.scheduleNext(index);
+          const bg = this.background;
+          if (
+            this.ctx.background &&
+            bg &&
+            !bg.error &&
+            bg.nextIndex > bg.lastIndex &&
+            index <= bg.lastIndex &&
+            bg.lastIndex + 1 < this.segments.length
+          ) {
+            const windowLen = bg.lastIndex - bg.startIndex + 1;
+            const cappedWindow =
+              bg.capped === true || windowLen >= BACKGROUND_UNPACED_MAX_SEGMENTS;
+            const lead = Math.min(
+              BACKGROUND_PRE_ROLLOVER_LEAD_SEGMENTS,
+              Math.max(1, Math.floor(windowLen / 3))
+            );
+            if (cappedWindow && index >= bg.lastIndex - lead) {
+              void this.restartBackground(bg.lastIndex + 1, false).catch(() => undefined);
+            }
+          }
+        }
         // Passive latency probe: slow waits and periodic samples go to info;
         // the rest stays out of the steady-state log volume.
         if (ms >= 1500 || (index > 0 && index % 60 === 0)) {
@@ -2248,6 +2315,30 @@ class HlsSessionImpl implements HlsSession {
     return run;
   }
 
+  /** Mean size of already-cached segments for this session, used to bound worker windows. */
+  private averageCachedSegmentBytes(): number | undefined {
+    const meta = this.ctx.root.metaByKey.get(this.ctx.key);
+    let total = 0;
+    let count = 0;
+    if (meta) {
+      for (const seg of meta.segments) {
+        if (seg && seg.bytes > 0) {
+          total += seg.bytes;
+          count++;
+        }
+      }
+    }
+    if (count === 0) {
+      for (const seg of this.done.values()) {
+        if (seg.size > 0) {
+          total += seg.size;
+          count++;
+        }
+      }
+    }
+    return count > 0 ? total / count : undefined;
+  }
+
   /** Spawns one ffmpeg at the first gap; the monitor itself runs detached. */
   async startBackground(): Promise<void> {
     if (!this.ctx.background || this.closed) return;
@@ -2257,12 +2348,12 @@ class HlsSessionImpl implements HlsSession {
         const firstAfter = this.segments.findIndex(
           (segment) => segment.end > this.ctx.backgroundSeconds
         );
-        const lastIndex = firstAfter === -1 ? this.segments.length - 1 : firstAfter - 1;
-        if (lastIndex < 0) return;
+        const rawLastIndex = firstAfter === -1 ? this.segments.length - 1 : firstAfter - 1;
+        if (rawLastIndex < 0) return;
         const meta = this.ctx.root.metaByKey.get(this.ctx.key);
         if (!meta) return;
         let startIndex = -1;
-        for (let index = 0; index <= lastIndex; index++) {
+        for (let index = 0; index <= rawLastIndex; index++) {
           const size = await sizeOf(segmentFile(this.ctx.dir, index));
           if (
             size === 0 ||
@@ -2274,6 +2365,18 @@ class HlsSessionImpl implements HlsSession {
           }
         }
         if (startIndex < 0) return; // the whole window is already cached
+        const unpaced = !backgroundInputPacingArgs(
+          this.segments[startIndex].start,
+          this.ctx.backgroundReadRate
+        ).includes('-readrate');
+        const lastIndex = capBackgroundWindowLastIndex({
+          startIndex,
+          requestedLastIndex: rawLastIndex,
+          maxIndex: this.segments.length - 1,
+          cacheMaxBytes: this.ctx.root.maxBytes,
+          avgSegmentBytes: this.averageCachedSegmentBytes(),
+          unpaced,
+        });
         await this.spawnBackground(startIndex, lastIndex, false);
       } catch (error) {
         logger.debug(
@@ -2304,6 +2407,20 @@ class HlsSessionImpl implements HlsSession {
         startIndex = i;
         break;
       }
+    }
+    if (startIndex <= lastIndex) {
+      const unpaced = !backgroundInputPacingArgs(
+        this.segments[startIndex].start,
+        this.ctx.backgroundReadRate
+      ).includes('-readrate');
+      lastIndex = capBackgroundWindowLastIndex({
+        startIndex,
+        requestedLastIndex: lastIndex,
+        maxIndex: this.segments.length - 1,
+        cacheMaxBytes: this.ctx.root.maxBytes,
+        avgSegmentBytes: this.averageCachedSegmentBytes(),
+        unpaced,
+      });
     }
     return { startIndex, lastIndex };
   }
@@ -2494,6 +2611,7 @@ class HlsSessionImpl implements HlsSession {
         generation: ++this.backgroundGeneration,
         startIndex, lastIndex, nextIndex: startIndex, dir, spawnedAt, child,
         error: null, stderr: '', videoMarkers, waiters: new Map(),
+        bytesProduced: 0,
       };
       this.background = state;
       this.counters.backgroundStarts++;
@@ -2649,6 +2767,7 @@ class HlsSessionImpl implements HlsSession {
       this.counters.bytesGenerated += size;
       this.done.set(index, this.makeResult(index, target, size));
       state.nextIndex = index + 1;
+      state.bytesProduced += size;
       if (index === state.startIndex) {
         const readyAt = Date.now();
         logger.info(
@@ -2666,6 +2785,29 @@ class HlsSessionImpl implements HlsSession {
       const waiters = state.waiters.get(index);
       state.waiters.delete(index);
       for (const waiter of waiters ?? []) waiter.resolve();
+      const budgetBytes = Math.floor(
+        this.ctx.root.maxBytes * BACKGROUND_CACHE_BUDGET_RATIO
+      );
+      if (
+        budgetBytes > 0 &&
+        state.bytesProduced >= budgetBytes &&
+        state.nextIndex <= state.lastIndex
+      ) {
+        state.capped = true;
+        state.lastIndex = state.nextIndex - 1;
+        for (const [waiterIndex, list] of [...state.waiters.entries()]) {
+          if (waiterIndex > state.lastIndex) {
+            state.waiters.delete(waiterIndex);
+            for (const waiter of list) waiter.resolve();
+          }
+        }
+        try {
+          state.child?.kill('SIGKILL');
+        } catch {
+          // Process may have already exited.
+        }
+        break;
+      }
     }
   }
 
@@ -2701,12 +2843,13 @@ class HlsSessionImpl implements HlsSession {
       this.activeJobs.delete(state.child as ChildProcess);
     }
     if (!this.isBackgroundCurrent(state)) return;
-    if (code === 0 && state.nextIndex > state.lastIndex) {
+    if ((code === 0 || state.capped) && state.nextIndex > state.lastIndex) {
       logger.info(
         {
           startIndex: state.startIndex,
           lastIndex: state.lastIndex,
           nextIndex: state.nextIndex,
+          ...(state.capped ? { capped: true, bytesProduced: state.bytesProduced } : {}),
         },
         'background HLS worker completed window'
       );

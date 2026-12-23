@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   backgroundInputPacingArgs,
+  capBackgroundWindowLastIndex,
   cacheKey,
   createHlsSession,
   hlsMetadataWriteCount,
@@ -370,6 +371,70 @@ describe('HLS VOD controller (fase 8B)', () => {
       assert.deepEqual(seeked.filter((arg) => arg === '-threads'), ['-threads']);
     }
     assert.deepEqual(backgroundInputPacingArgs(0, 0), ['-threads', '1']);
+  });
+
+  it('caps un-paced seeked background windows and respects 60% cache budget', () => {
+    const GIB = 1024 * 1024 * 1024;
+    const MB = 1024 * 1024;
+    // Un-paced seeked worker: 44-segment horizon clamped to 10 segments (107..116).
+    assert.equal(
+      capBackgroundWindowLastIndex({
+        startIndex: 107,
+        requestedLastIndex: 150,
+        maxIndex: 1623,
+        cacheMaxBytes: GIB,
+        unpaced: true,
+      }),
+      116
+    );
+    // Budget cap: 1 GiB * 0.6 / 60 MB = 10 segments.
+    assert.equal(
+      capBackgroundWindowLastIndex({
+        startIndex: 0,
+        requestedLastIndex: 44,
+        maxIndex: 1623,
+        cacheMaxBytes: GIB,
+        avgSegmentBytes: 60 * MB,
+        unpaced: false,
+      }),
+      9
+    );
+    // Tight cache: 256 MB * 0.6 / 60 MB = 2 segments.
+    assert.equal(
+      capBackgroundWindowLastIndex({
+        startIndex: 107,
+        requestedLastIndex: 150,
+        maxIndex: 1623,
+        cacheMaxBytes: 256 * MB,
+        avgSegmentBytes: 60 * MB,
+        unpaced: true,
+      }),
+      108
+    );
+    // Always emits at least 1 segment even if a single segment exceeds budget.
+    assert.equal(
+      capBackgroundWindowLastIndex({
+        startIndex: 5,
+        requestedLastIndex: 20,
+        maxIndex: 30,
+        cacheMaxBytes: 10 * MB,
+        avgSegmentBytes: 60 * MB,
+        unpaced: true,
+      }),
+      5
+    );
+    // Paced head worker with small segments keeps full requested horizon.
+    assert.equal(
+      capBackgroundWindowLastIndex({
+        startIndex: 0,
+        requestedLastIndex: 44,
+        maxIndex: 1623,
+        cacheMaxBytes: GIB,
+        avgSegmentBytes: 10 * MB,
+        unpaced: false,
+      }),
+      44
+    );
   });
 
   it('delivers a complete VOD playlist and decodable arbitrary seeks', async (t) => {
