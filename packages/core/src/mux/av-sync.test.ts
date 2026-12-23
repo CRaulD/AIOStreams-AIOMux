@@ -81,6 +81,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
   let videoLongMp4: Buffer;
   let videoMidCutMp4: Buffer;
   let audioDonorMp4: Buffer;
+  let audioMismatchMp4: Buffer;
   let audioRecapMp4: Buffer;
   let audioOnlyMp4: Buffer;
 
@@ -95,6 +96,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     videoLongMp4 = Buffer.alloc(0);
     videoMidCutMp4 = Buffer.alloc(0);
     audioDonorMp4 = Buffer.alloc(0);
+    audioMismatchMp4 = Buffer.alloc(0);
     audioRecapMp4 = Buffer.alloc(0);
     audioOnlyMp4 = Buffer.alloc(0);
 
@@ -116,6 +118,24 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
         { stdio: ['ignore', 'pipe', 'pipe'] }
       );
       audioDonorMp4 = padForMinFile(readFileSync(donorPath));
+
+      // Unrelated 20s video (different colour bars) used to prove a positive
+      // frame mismatch is distinguished from an inconclusive timeout.
+      const mismatchPath = join(rootDir, 'donor-mismatch.mp4');
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'smptehdbars=size=320x180:rate=24:duration=20',
+          '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=20',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '48', '-keyint_min', '48',
+          '-c:a', 'aac', '-b:a', '64k',
+          '-movflags', '+faststart',
+          mismatchPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      audioMismatchMp4 = padForMinFile(readFileSync(mismatchPath));
 
       // TV-recap donor MP4 (45s): 25s extra intro recap + exact same 20s testsrc2 body.
       // Compared against 20s video (donor.mp4), audioTime = videoTime + 25.0s (offsetSec = +25.0).
@@ -234,6 +254,10 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       }
       if (pathname === '/donor.mp4' && HAVE_FFMPEG) {
         serveRangedFile(req, res, audioDonorMp4, 'video/mp4');
+        return;
+      }
+      if (pathname === '/donor-mismatch.mp4' && HAVE_FFMPEG) {
+        serveRangedFile(req, res, audioMismatchMp4, 'video/mp4');
         return;
       }
       if (pathname === '/donor-recap.mp4' && HAVE_FFMPEG) {
@@ -416,6 +440,91 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       timeoutMs: 4_000,
     });
     assert.equal(result, null);
+  });
+
+  it('reports a positive frame mismatch only when requested', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const base = {
+      video: { type: 'url' as const, url: `${baseUrl}/video-long.mp4`, durationSec: 24 },
+      audioUrl: `${baseUrl}/donor-mismatch.mp4`,
+      audioDurationSec: 20,
+      timeoutMs: 8_000,
+    };
+    const inconclusive = await detectAvOffsetSec(base);
+    assert.equal(inconclusive, null);
+
+    const mismatch = await detectAvOffsetSec({ ...base, reportMismatch: true });
+    assert.ok(mismatch);
+    assert.equal(mismatch.mismatch, true);
+    assert.equal(mismatch.offsetSec, 0);
+  });
+
+  it('rejects a suspicious pair on a positive mismatch and caches it incompatible', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-suspicious-mismatch');
+    mkdirSync(cacheRoot, { recursive: true });
+    await assert.rejects(
+      createHlsSession({
+        videoUrl: `${baseUrl}/video-long.mp4`,
+        audioUrl: `${baseUrl}/donor-mismatch.mp4`,
+        audioDurationSec: 20,
+        requireSyncConfirm: true,
+        syncCacheKey: 'release-suspicious-mismatch',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: false,
+        deferBackground: true,
+        autoSyncWaitMs: 10_000,
+        autoSyncTimeoutMs: 10_000,
+      }),
+      (error: unknown) =>
+        isSyncIncompatibleError(error) &&
+        error.code === MUX_SYNC_INCOMPATIBLE_CODE &&
+        (error as { role?: string }).role === 'audio'
+    );
+    const cached = readSyncCacheRows(cacheRoot).find(
+      ([key]) => key === 'release-suspicious-mismatch'
+    )?.[1];
+    assert.ok(cached, 'expected the mismatch result to be persisted');
+    assert.equal(cached.state, 'incompatible');
+    assert.equal(cached.offsetSec, 0);
+  });
+
+  it('does not reject a suspicious pair when auto-sync is inconclusive', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-suspicious-timeout');
+    mkdirSync(cacheRoot, { recursive: true });
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/video-long.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      requireSyncConfirm: true,
+      syncCacheKey: 'release-suspicious-timeout',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: false,
+      deferBackground: true,
+      autoSyncWaitMs: 5_000,
+      autoSyncTimeoutMs: 1,
+    });
+    try {
+      const cached = readSyncCacheRows(cacheRoot).find(
+        ([key]) => key === 'release-suspicious-timeout'
+      )?.[1];
+      assert.ok(cached, 'expected the inconclusive result to be cached');
+      assert.equal(cached.state, 'timeout');
+    } finally {
+      await session.close();
+    }
   });
 
   it('detects a mid-stream cut between early and late checkpoints and skips applying a constant offset', async (t) => {

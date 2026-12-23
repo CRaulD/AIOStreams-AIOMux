@@ -482,6 +482,23 @@ export async function processStreams(
       Array.isArray(streamMerge.presets) &&
       streamMerge.presets.length > 0;
     try {
+      const metadata =
+        typeof context.getMetadata === 'function'
+          ? await context.getMetadata().catch(() => undefined)
+          : undefined;
+      const mergeTitles = metadata
+        ? [
+            ...new Set(
+              [
+                metadata.title,
+                ...(metadata.titles?.map((title) => title.title) ?? []),
+                ...(metadata.sceneTitles ?? []),
+              ]
+                .map((title) => title?.trim())
+                .filter((title): title is string => Boolean(title))
+            ),
+          ]
+        : undefined;
       // The Sorter decides the donor order; selection must not re-score it.
       const preSorted = await ctx.sorter.sort(processedStreams, context);
       if (useMultiPreset) {
@@ -499,6 +516,7 @@ export async function processStreams(
             waitBudgetMs: streamMergeWaitBudgetMs,
             preserveVideoOrder: true,
             hiddenDonors,
+            titles: mergeTitles,
             preferredLanguages: [
               ...new Set([...preferredLanguages, 'Portuguese' as const]),
             ],
@@ -532,6 +550,7 @@ export async function processStreams(
             streamTypes: streamMerge.streamTypes,
             filters: streamMerge.filters,
             hiddenDonors: bestOfBoth ? hiddenDonors : undefined,
+            titles: mergeTitles,
           }
         );
       }

@@ -322,6 +322,8 @@ export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   preserveVideoOrder?: boolean;
   /** Structural donors hidden from the visible list (AIOMux independent pool). */
   hiddenDonors?: ParsedStream[];
+  /** Requested metadata titles (original + aliases) used by the title guard. */
+  titles?: string[];
   /** Override the background selection deadline (tests only). */
   selectionTimeoutMs?: number;
 }
@@ -794,6 +796,7 @@ export async function injectStreamMergeStreams(
     languages: preferred.length > 0 ? preferred : undefined,
     trustedAudioAddons,
     preserveVideoOrder: options.preserveVideoOrder,
+    ...(options.titles ? { titles: options.titles } : {}),
     ...poolOptions,
   };
   const combineDonors = (...lists: ParsedStream[][]): ParsedStream[] => {
@@ -1178,6 +1181,8 @@ export interface StreamMergePresetInjectionOptions {
   waitBudgetMs?: number;
   preserveVideoOrder?: boolean;
   hiddenDonors?: ParsedStream[];
+  /** Requested metadata titles (original + aliases) used by the title guard. */
+  titles?: string[];
   /** Language fallback used by presets that leave language empty. */
   preferredLanguages?: string[];
   refreshStreams?: () => Promise<ParsedStream[]>;
@@ -1283,6 +1288,7 @@ export async function injectStreamMergePresetStreams(
       languages: preferred.length > 0 ? preferred : undefined,
       trustedAudioAddons: preset.trustedAudioAddons,
       preserveVideoOrder: options.preserveVideoOrder,
+      ...(options.titles ? { titles: options.titles } : {}),
       ...poolOptions,
     };
     const card: StreamMergeCardSnapshot = {

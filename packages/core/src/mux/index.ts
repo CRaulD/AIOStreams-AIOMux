@@ -7,8 +7,10 @@ import type { StreamMergeSessionSnapshot } from './presets.js';
 import {
   pairingConflictReason,
   pendingDownloadReason,
+  streamTitleConflictsWithMetadata,
   unplayableVideoReason,
 } from './pair-guards.js';
+import { SUSPICIOUS_SYNC_GAP_S, maxSyncGapSec } from './sync-limits.js';
 import {
   createLogger,
   makeUrlLogSafe,
@@ -83,10 +85,10 @@ function clampTimeoutToDeadline(
   return Math.max(250, Math.min(baseMs, remaining - DEADLINE_RESERVE_MS));
 }
 const AUDIO_QUALITY_GRACE_MS = 1_000;
-const MAX_AUDIO_DURATION_DIFF_S = 90;
 const MAX_UNLABELLED_AUDIO_DURATION_DIFF_S = 15;
 const SAME_RES_VIDEO_FALLBACK_LIMIT = 2;
-const MAX_FALLBACK_AUDIO_DURATION_DIFF_S = 300;
+/** Pair attempts across videos when the chosen video has no compatible audio. */
+const MAX_VIDEO_PAIR_ATTEMPTS = 4;
 /** Best-of-both only: bounded wait for a better audio track already in flight. */
 const AUDIO_BEST_OF_BOTH_GRACE_MS = envPositiveMs(
   'MUX_AUDIO_BEST_OF_BOTH_GRACE_MS',
@@ -685,13 +687,9 @@ function exceedsAudioDurationLimit(
   assumedUnlabelled: boolean
 ): number | null {
   if (videoSec === undefined || audioSec === undefined) return null;
-  const labelledLimit = Math.min(
-    150,
-    Math.max(MAX_AUDIO_DURATION_DIFF_S, Math.round(videoSec * 0.015))
-  );
   const limit = assumedUnlabelled
     ? MAX_UNLABELLED_AUDIO_DURATION_DIFF_S
-    : labelledLimit;
+    : maxSyncGapSec(videoSec);
   const diff = Math.abs(audioSec - videoSec);
   return diff > limit ? diff : null;
 }
@@ -2947,6 +2945,8 @@ export interface MuxPair {
   backupAudios?: MuxAudioSource[];
   /** Original addon video URL when video.url was replaced by a redirected resolvedUrl. */
   backupVideos?: MuxVideoSource[];
+  /** Suspicious duration gap: playback must confirm sync before serving at offset 0. */
+  requireSyncConfirm?: boolean;
 }
 
 export interface StreamMergeOptions extends StreamMergePoolOptions {
@@ -2962,31 +2962,116 @@ export interface StreamMergeOptions extends StreamMergePoolOptions {
   parallelAudioPrewarm?: boolean;
   /** List-wait budget (ms) so selection can settle early instead of missing the first response. */
   waitBudgetMs?: number;
+  /** Requested metadata titles (original + aliases) used by the title guard. */
+  titles?: string[];
+}
+
+interface InternalStreamMergeOptions extends StreamMergeOptions {
+  /** Video URLs already tried by a previous pair attempt in the same selection. */
+  excludeVideoUrls?: ReadonlySet<string>;
+  /** Duration cluster from rejected audio probes, used to prioritize the next video. */
+  preferredAudioDurationSec?: number;
+}
+
+interface SelectionAttemptInfo {
+  videoUrl?: string;
+  retryVideo?: boolean;
+  retryReason?: string;
+  preferredAudioDurationSec?: number;
 }
 
 export async function selectMuxPairAsync(
   streams: ParsedStream[],
   options: StreamMergeOptions = {}
 ): Promise<MuxPair | null> {
-  if (options.timeoutMs === undefined) {
-    return selectMuxPairWithProbe(streams, options);
-  }
-
+  const startedAt = Date.now();
+  const overallDeadline =
+    options.timeoutMs !== undefined ? startedAt + options.timeoutMs : undefined;
   const controller = new AbortController();
-  const signal = options.signal
-    ? AbortSignal.any([controller.signal, options.signal])
-    : controller.signal;
+  const signal =
+    options.timeoutMs === undefined
+      ? options.signal
+      : options.signal
+        ? AbortSignal.any([controller.signal, options.signal])
+        : controller.signal;
   let deadline: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    deadline = setTimeout(() => {
-      const error = new Error('deadline_exceeded');
-      controller.abort(error);
-      reject(error);
-    }, options.timeoutMs);
-    deadline.unref();
-  });
-  const selection = selectMuxPairWithProbe(streams, { ...options, signal });
+  const timeout =
+    options.timeoutMs === undefined
+      ? undefined
+      : new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => {
+            const error = new Error('deadline_exceeded');
+            controller.abort(error);
+            reject(error);
+          }, options.timeoutMs);
+          deadline.unref();
+        });
+
+  const run = async (): Promise<MuxPair | null> => {
+    const excludedVideoUrls = new Set<string>();
+    let preferredAudioDurationSec: number | undefined;
+    for (let attemptIndex = 0; attemptIndex < MAX_VIDEO_PAIR_ATTEMPTS; attemptIndex++) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason ?? new Error('aborted');
+      }
+      const remainingTimeoutMs =
+        overallDeadline !== undefined
+          ? overallDeadline - Date.now()
+          : undefined;
+      if (remainingTimeoutMs !== undefined && remainingTimeoutMs <= 0) {
+        throw new Error('deadline_exceeded');
+      }
+      const elapsedMs = Date.now() - startedAt;
+      const remainingWaitBudgetMs =
+        options.waitBudgetMs !== undefined && options.waitBudgetMs > 0
+          ? Math.max(0, options.waitBudgetMs - elapsedMs)
+          : options.waitBudgetMs;
+      const attemptInfo: SelectionAttemptInfo = {};
+      const attemptOptions: InternalStreamMergeOptions = {
+        ...options,
+        ...(signal ? { signal } : {}),
+        ...(remainingTimeoutMs !== undefined
+          ? { timeoutMs: remainingTimeoutMs }
+          : {}),
+        ...(remainingWaitBudgetMs !== undefined
+          ? { waitBudgetMs: remainingWaitBudgetMs }
+          : {}),
+        ...(excludedVideoUrls.size > 0
+          ? { excludeVideoUrls: new Set(excludedVideoUrls) }
+          : {}),
+        ...(preferredAudioDurationSec !== undefined
+          ? { preferredAudioDurationSec }
+          : {}),
+      };
+      const pair = await selectMuxPairWithProbe(
+        streams,
+        attemptOptions,
+        attemptInfo
+      );
+      if (pair) return pair;
+      if (!attemptInfo.videoUrl || !attemptInfo.retryVideo) return null;
+      excludedVideoUrls.add(attemptInfo.videoUrl);
+      if (attemptInfo.preferredAudioDurationSec !== undefined) {
+        preferredAudioDurationSec = attemptInfo.preferredAudioDurationSec;
+      }
+      logger.info(
+        {
+          attempt: attemptIndex + 1,
+          excludedVideoUrl: makeUrlLogSafe(attemptInfo.videoUrl),
+          reason: attemptInfo.retryReason,
+          preferredAudioDurationSec: preferredAudioDurationSec
+            ? Math.round(preferredAudioDurationSec * 100) / 100
+            : undefined,
+        },
+        'selectMuxPairAsync: retrying with next video candidate'
+      );
+    }
+    return null;
+  };
+
+  const selection = run();
   selection.catch(() => {});
+  if (!timeout) return selection;
   try {
     return await Promise.race([selection, timeout]);
   } finally {
@@ -3048,8 +3133,10 @@ function collectBackupAudios(
 
 async function selectMuxPairWithProbe(
   streams: ParsedStream[],
-  options: StreamMergeOptions
-): Promise<MuxPair | null> {  const preferred = preferredLanguagesOf(options.languages, options.language);
+  options: InternalStreamMergeOptions,
+  attemptInfo?: SelectionAttemptInfo
+): Promise<MuxPair | null> {
+  const preferred = preferredLanguagesOf(options.languages, options.language);
   const withUrl = streams.filter((s) => !!s.url);
   const ptStreams = withUrl.filter(isPortuguese);
   logger.debug(
@@ -3075,14 +3162,47 @@ async function selectMuxPairWithProbe(
       : undefined;
   throwIfSelectionAborted(options.signal, diag);
   const bestOfBoth = streamMergeBestOfBothEnabled();
-  const strictVideoPool = streams.filter(
-    (s) => (s.url || s.torrent?.infoHash) && isMergeVideoCandidate(s, options)
+  const videoBasePool = streams.filter(
+    (s) =>
+      (s.url || s.torrent?.infoHash) &&
+      !(s.url && options.excludeVideoUrls?.has(s.url))
   );
-  const safeVideoPool = bestOfBoth
-    ? streams.filter(
-        (s) => (s.url || s.torrent?.infoHash) && isMergeVideoSafeCandidate(s)
-      )
-    : strictVideoPool;
+  const strictVideoUnfiltered = videoBasePool.filter((s) =>
+    isMergeVideoCandidate(s, options)
+  );
+  const safeVideoUnfiltered = bestOfBoth
+    ? videoBasePool.filter((s) => isMergeVideoSafeCandidate(s))
+    : strictVideoUnfiltered;
+  const titleAliases = options.titles ?? [];
+  let titleRejectedVideos = 0;
+  let titleRejectedVideoFilenames: string[] = [];
+  let strictVideoPool = strictVideoUnfiltered;
+  let safeVideoPool = safeVideoUnfiltered;
+  if (titleAliases.length > 0) {
+    const conflicts = new Set<ParsedStream>();
+    for (const stream of new Set([
+      ...strictVideoUnfiltered,
+      ...safeVideoUnfiltered,
+    ])) {
+      if (streamTitleConflictsWithMetadata(stream, titleAliases)) {
+        conflicts.add(stream);
+      }
+    }
+    const strictKept = strictVideoUnfiltered.filter(
+      (s) => !conflicts.has(s)
+    );
+    const safeKept = safeVideoUnfiltered.filter((s) => !conflicts.has(s));
+    // Fail-open when metadata aliases would reject every video (incomplete
+    // aliases must not wipe the pool); otherwise drop positive title conflicts.
+    if (strictKept.length > 0 || safeKept.length > 0) {
+      strictVideoPool = strictKept;
+      safeVideoPool = safeKept;
+      titleRejectedVideos = conflicts.size;
+      titleRejectedVideoFilenames = [...conflicts]
+        .map((stream) => stream.filename ?? 'unknown')
+        .slice(0, 10);
+    }
+  }
   const strictVideoSet = new Set(strictVideoPool);
   if (withUrl.length === 0) {
     logger.warn(
@@ -3112,6 +3232,33 @@ async function selectMuxPairWithProbe(
         options.filters,
         options.preserveVideoOrder
       );
+  if (options.preferredAudioDurationSec !== undefined) {
+    // Retry after an audio-duration mismatch: try videos whose known duration
+    // matches the consensus audio cluster first, unknown durations next.
+    const targetSec = options.preferredAudioDurationSec;
+    const buckets = ranked.map((stream, index) => {
+      const durationSec = streamDurationSeconds(stream);
+      const bucket =
+        durationSec === undefined
+          ? 1
+          : Math.abs(durationSec - targetSec) <= DURATION_MATCH_TOLERANCE_S
+            ? 0
+            : 2;
+      return {
+        stream,
+        index,
+        bucket,
+        diff:
+          durationSec === undefined
+            ? Number.POSITIVE_INFINITY
+            : Math.abs(durationSec - targetSec),
+      };
+    });
+    buckets.sort(
+      (a, b) => a.bucket - b.bucket || a.diff - b.diff || a.index - b.index
+    );
+    ranked = buckets.map(({ stream }) => stream);
+  }
   const audioStrictPool = streams.filter(
     (s) => (s.url || s.torrent?.infoHash) && isMergeAudioCandidate(s, options)
   );
@@ -3126,6 +3273,18 @@ async function selectMuxPairWithProbe(
   const audioRanked = bestOfBoth
     ? rankAudioBestOfBoth(audioSafePool, strictAudioSet, options.filters)
     : rankMuxCandidates(audioStrictPool);
+  logger.info(
+    {
+      strictVideos: strictVideoPool.length,
+      safeVideos: safeVideoPool.length,
+      titleRejectedVideos,
+      titleRejectedVideoFilenames,
+      excludedVideos: options.excludeVideoUrls?.size ?? 0,
+      strictAudios: audioStrictPool.length,
+      safeAudios: audioSafePool.length,
+    },
+    'selectMuxPairAsync: merge pool summary'
+  );
   // One origin open per URL per selection; a later role reuses its probe cache.
   const opened = new Set<string>();
   const videoGraceMs =
@@ -3358,6 +3517,7 @@ async function selectMuxPairWithProbe(
     return null;
   }
 
+  if (attemptInfo) attemptInfo.videoUrl = video.url;
   // Video uses the global score; audio uses language relevance, then the
   // audio preferred tier, then that score.
   diag.video(video);
@@ -3503,14 +3663,34 @@ async function selectMuxPairWithProbe(
         normaliseLanguage(target)?.toLowerCase() === tokenLanguage
     );
   };
+  const pairingRejectReasons: Record<string, number> = {};
+  const pairingRejectedSamples: Array<{ filename: string; reason: string }> = [];
+  let pairingRejectedAudios = 0;
   const scoredAudio = audioRanked
     .filter(
       (s) =>
         s !== video &&
         !!s.url &&
-        !pairingConflictReason(video, s) &&
         !isForeignSingleLanguageAudio(s, preferred)
     )
+    .filter((s) => {
+      const reason = pairingConflictReason(video, s, {
+        titles: options.titles,
+      });
+      if (reason) {
+        pairingRejectedAudios += 1;
+        pairingRejectReasons[reason] =
+          (pairingRejectReasons[reason] ?? 0) + 1;
+        if (pairingRejectedSamples.length < 10) {
+          pairingRejectedSamples.push({
+            filename: s.filename ?? 'unknown',
+            reason,
+          });
+        }
+        return false;
+      }
+      return true;
+    })
     .map((stream) => ({
       stream,
       priority: preferred.some((language) =>
@@ -3521,6 +3701,18 @@ async function selectMuxPairWithProbe(
           ? 1
           : 0,
     }));
+  if (pairingRejectedAudios > 0) {
+    logger.info(
+      {
+        videoFilename: video.filename,
+        audioCandidates: audioRanked.length,
+        pairingRejectedAudios,
+        pairingRejectReasons,
+        pairingRejectedSamples,
+      },
+      'selectMuxPairAsync: audio candidates rejected by pairing guards'
+    );
+  }
   const hasAnySignal =
     (options.trustedAudioAddons?.length ?? 0) > 0 ||
     scoredAudio.some(
@@ -3558,11 +3750,22 @@ async function selectMuxPairWithProbe(
         videoDurationSec,
         knownDur
       );
+      const preferredTarget = options.preferredAudioDurationSec;
+      const preferredBucket =
+        preferredTarget === undefined
+          ? 0
+          : knownDur === undefined
+            ? 1
+            : Math.abs(knownDur - preferredTarget) <=
+                DURATION_MATCH_TOLERANCE_S
+              ? 0
+              : 2;
       return {
         stream,
         prewarmReady: prewarmHit && !hardMismatch,
         hardMismatch,
         fpsIncompatible,
+        preferredBucket,
         closeness: durationCloseness(knownDur, videoDurationSec),
         score: audioScore(
           stream,
@@ -3575,6 +3778,9 @@ async function selectMuxPairWithProbe(
     .sort((a, b) => {
       if (a.fpsIncompatible !== b.fpsIncompatible) {
         return Number(a.fpsIncompatible) - Number(b.fpsIncompatible);
+      }
+      if (a.preferredBucket !== b.preferredBucket) {
+        return a.preferredBucket - b.preferredBucket;
       }
       if (a.hardMismatch !== b.hardMismatch) {
         return Number(a.hardMismatch) - Number(b.hardMismatch);
@@ -3611,7 +3817,8 @@ async function selectMuxPairWithProbe(
     audioCircuit.record(audio, reason);
   };
   const confirmedAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe }> = [];
-  const consensusCandidates: Array<{ audio: ParsedStream; probe: AudioTrackProbe; diff: number }> = [];
+  /** Target-language donors rejected only by duration for the current video. */
+  const durationMismatchAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe; diff: number }> = [];
 
   const audioChannelQuality = (s: ParsedStream): number => audioChannelsRank(s);
 
@@ -3828,13 +4035,10 @@ async function selectMuxPairWithProbe(
               confirmed.push(audio);
               confirmedAudios.push({ audio, probe: value });
               maybeResolveOnQualityGrace();
-            } else if (
-              Math.abs((audioDur ?? 0) - (videoDurationSec ?? 0)) <=
-                MAX_FALLBACK_AUDIO_DURATION_DIFF_S &&
-              !incompatible
-            ) {
-              // Keep as consensus candidate (<=300s) for fallback.
-              consensusCandidates.push({ audio, probe: value, diff: limitDiff });
+            } else if (audioDur !== undefined && !incompatible) {
+              // Keep duration-mismatched donors to detect an audio consensus
+              // cluster and retry with a video that matches it.
+              durationMismatchAudios.push({ audio, probe: value, diff: limitDiff });
             }
           }
         }
@@ -3935,9 +4139,9 @@ async function selectMuxPairWithProbe(
   // second probe round. Exhaustion leaves the normal chunk-42 pending path.
   const maybeSwapVideoForAudioDuration = () => {
     if (!winner) {
-      // A >90s mismatch is held for the consensus path, so there is no normal
-      // winner. It is still the fixed audio donor this fallback must test.
-      const mismatch = [...consensusCandidates]
+      // A duration-mismatched donor never becomes a winner; use the closest
+      // mismatch only so this pass records its rejection and can try a swap.
+      const mismatch = [...durationMismatchAudios]
         .filter((candidate) => candidate.probe.index !== null && candidate.probe.language !== null)
         .sort((a, b) => a.diff - b.diff)[0];
       if (!mismatch) return;
@@ -4117,7 +4321,6 @@ async function selectMuxPairWithProbe(
     }
     const durationDiff = exceedsAudioDurationLimit(audioDurationSec, videoDurationSec, Boolean(audioTrack.assumed));
     if (durationDiff !== null) {
-      // Allow <=300s only via consensus path handled below.
       recordAudioCircuitOnce(audio, null);
       audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_mismatch' });
       diag.audio(audio, audioTrack, 'duration_mismatch');
@@ -4214,6 +4417,10 @@ async function selectMuxPairWithProbe(
             }]
           : [];
       const videoHeight = resolvedVideoHeight(selectedVideo);
+      const requireSyncConfirm =
+        videoDurationSec !== undefined &&
+        audioDurationSec !== undefined &&
+        Math.abs(videoDurationSec - audioDurationSec) > SUSPICIOUS_SYNC_GAP_S;
       return {
         video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
         audio: audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url ? { ...winner, url: audioTrack.resolvedUrl } : winner,
@@ -4224,110 +4431,91 @@ async function selectMuxPairWithProbe(
         ...(outcome.filterFallback ? { filterFallback: outcome.filterFallback } : {}),
         ...(videoDurationSec !== undefined ? { videoDurationSec } : {}),
         ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
+        ...(requireSyncConfirm ? { requireSyncConfirm: true } : {}),
         ...(backupAudios.length > 0 ? { backupAudios } : {}),
         ...(originalVideoBackup.length > 0 ? { backupVideos: originalVideoBackup } : {}),
       };
     }
   } else {
-    // No normal winner: evaluate all for diag/failures, then try consensus fallback.
+    // No normal winner: evaluate all for diag/failures.
     for (const audio of [...results.keys()]) {
       handleCandidate(audio);
     }
   }
 
-  // Consensus fallback: <=300s diff and >=2 distinct confirmed donor URLs agreeing within 2s.
-  if (consensusCandidates.length > 0) {
-    const byUrl = new Map<string, { audio: ParsedStream; probe: AudioTrackProbe; dur: number }>();
-    for (const c of consensusCandidates) {
-      if (c.probe.index === null || c.probe.language === null) continue;
-      const dur = c.probe.duration ?? streamDurationSeconds(c.audio);
+  // A conflicting audio duration no longer emits a pair. When target-language
+  // donors agree on a duration cluster that the chosen video cannot match,
+  // retry the next video with that cluster as priority.
+  const alternateVideos = bestOfBoth ? safeVideoPool : strictVideoPool;
+  // Audio files also appear in the video pool (best-of-both pools every URL
+  // by safety guard only). Do not burn a retry on a stream that was just
+  // probed as an audio-only donor.
+  const audioOnlyLike = new Set<ParsedStream>([
+    ...audioPool,
+    ...confirmedAudios.map((entry) => entry.audio),
+    ...durationMismatchAudios.map((entry) => entry.audio),
+  ]);
+  const hasAlternateVideo = alternateVideos.some(
+    (stream) =>
+      stream !== selectedVideo &&
+      !!stream.url &&
+      stream.url !== selectedVideo.url &&
+      !audioOnlyLike.has(stream)
+  );
+  const durationFailure = audioFailures.some(
+    (failure) =>
+      failure.reason === 'duration_mismatch' ||
+      failure.reason === 'fps_mismatch'
+  );
+  let preferredConsensusSec: number | undefined;
+  let consensusDonors = 0;
+  if (durationMismatchAudios.length >= 2) {
+    const byUrl = new Map<string, number>();
+    for (const entry of durationMismatchAudios) {
+      if (entry.probe.index === null || entry.probe.language === null) continue;
+      if (bestOfBoth && entry.probe.quality?.copyCompatible === false) continue;
+      const dur = entry.probe.duration ?? streamDurationSeconds(entry.audio);
       if (dur === undefined) continue;
-      const u = c.probe.resolvedUrl ?? c.audio.url!;
-      if (!byUrl.has(u)) byUrl.set(u, { audio: c.audio, probe: c.probe, dur });
+      const u = entry.probe.resolvedUrl ?? entry.audio.url!;
+      if (!byUrl.has(u)) byUrl.set(u, dur);
     }
-    const uniq = [...byUrl.values()].filter(
-      (entry) =>
-        !bestOfBoth ||
-        entry.probe.quality?.copyCompatible !== false
-    );
-    // find a cluster of >=2 agreeing within 2s
-    let consensusPick: { audio: ParsedStream; probe: AudioTrackProbe; dur: number } | null = null;
-    for (let i = 0; i < uniq.length && !consensusPick; i++) {
-      for (let j = i + 1; j < uniq.length; j++) {
-        if (Math.abs(uniq[i].dur - uniq[j].dur) <= DURATION_MATCH_TOLERANCE_S) {
-          // pick the one closer to video
-          const vd = videoDurationSec ?? uniq[i].dur;
-          consensusPick = Math.abs(uniq[i].dur - vd) <= Math.abs(uniq[j].dur - vd) ? uniq[i] : uniq[j];
-          break;
-        }
+    const unique = [...byUrl.values()].sort((a, b) => a - b);
+    let bestCount = 0;
+    for (let i = 0; i < unique.length; i++) {
+      let j = i;
+      while (
+        j + 1 < unique.length &&
+        unique[j + 1]! - unique[i]! <= DURATION_MATCH_TOLERANCE_S
+      ) {
+        j++;
+      }
+      const count = j - i + 1;
+      if (count >= 2 && count > bestCount) {
+        bestCount = count;
+        preferredConsensusSec = (unique[i]! + unique[j]!) / 2;
       }
     }
-    if (consensusPick && consensusPick.probe.index !== null && consensusPick.probe.language !== null) {
-      const { audio, probe } = consensusPick;
-      const idx = probe.index as number;
-      const lang = probe.language as string;
-      recordAudioCircuitOnce(audio, null);
-      diag.audio(audio, probe);
-      diag.selected(selectedVideo, audio, idx, lang);
-      diag.emit('pair');
-      const backupAudios = collectBackupAudios(audio.url!, confirmedAudios, videoDurationSec);
-      const originalConsensusBackup: MuxAudioSource[] =
-        probe.resolvedUrl && probe.resolvedUrl !== audio.url && audio.url
-          ? [{
-              url: audio.url,
-              headers: audio.requestHeaders ?? audio.responseHeaders,
-              trackIndex: idx,
-              durationSec: consensusPick.dur,
-            }]
-          : [];
-      const allBackupAudios = [...originalConsensusBackup, ...backupAudios];
-      const originalConsensusVideoBackup: MuxVideoSource[] =
-        selectedVideoUrl && selectedVideoUrl !== selectedVideo.url && selectedVideo.url
-          ? [{
-              url: selectedVideo.url,
-              headers: selectedVideo.requestHeaders ?? selectedVideo.responseHeaders,
-            }]
-          : [];
-      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_consensus_fallback', diffSec: Math.round(Math.abs(consensusPick.dur - (videoDurationSec ?? consensusPick.dur)) * 100) / 100, donors: uniq.length }, 'selectMuxPairAsync: using <=300s confirmed consensus audio');
-      const consensusDetails = audioTrackDetails(probe.quality);
-      const consensusAudioFallback =
-        bestOfBoth &&
-        !passesAudioTrackFilters(audio, probe.quality, options.filters);
-      const consensusFilterFallback =
-        bestOfBoth && (videoFilterFallback || consensusAudioFallback)
-          ? {
-              ...(videoFilterFallback ? { video: true } : {}),
-              ...(consensusAudioFallback ? { audio: true } : {}),
-            }
-          : undefined;
-      if (consensusAudioFallback) {
+    consensusDonors = bestCount;
+  }
+  if (attemptInfo) {
+    attemptInfo.retryVideo = Boolean(hasAlternateVideo && durationFailure);
+    if (attemptInfo.retryVideo) {
+      attemptInfo.retryReason =
+        preferredConsensusSec !== undefined
+          ? 'audio_duration_consensus'
+          : 'audio_duration_mismatch';
+      if (preferredConsensusSec !== undefined) {
+        attemptInfo.preferredAudioDurationSec = preferredConsensusSec;
         logger.info(
           {
-            reason: 'filter_fallback',
-            role: 'audio',
-            strictPool: strictAudioSet.size,
-            safePool: audioSafePool.length,
-            filename: audio.filename,
+            videoFilename: selectedVideo.filename,
+            audioClusterDurationSec:
+              Math.round(preferredConsensusSec * 100) / 100,
+            donors: consensusDonors,
           },
-          'selectMuxPairAsync: using best available audio after filters'
+          'selectMuxPairAsync: audio duration consensus conflicts with selected video; retrying video'
         );
       }
-      const videoHeight = resolvedVideoHeight(selectedVideo);
-      return {
-        video: selectedVideoUrl && selectedVideoUrl !== selectedVideo.url ? { ...selectedVideo, url: selectedVideoUrl } : selectedVideo,
-        audio: probe.resolvedUrl && probe.resolvedUrl !== audio.url ? { ...audio, url: probe.resolvedUrl } : audio,
-        audioTrackIndex: idx,
-        audioLanguage: lang,
-        ...(videoHeight !== undefined ? { videoHeight } : {}),
-        ...(consensusDetails ? { audioTrack: consensusDetails } : {}),
-        ...(consensusFilterFallback
-          ? { filterFallback: consensusFilterFallback }
-          : {}),
-        ...(videoDurationSec !== undefined ? { videoDurationSec } : {}),
-        audioDurationSec: consensusPick.dur,
-        ...(allBackupAudios.length > 0 ? { backupAudios: allBackupAudios } : {}),
-        ...(originalConsensusVideoBackup.length > 0 ? { backupVideos: originalConsensusVideoBackup } : {}),
-      };
     }
   }
 
@@ -4382,6 +4570,8 @@ interface MuxSession {
   backupAudios?: MuxAudioSource[];
   /** Fallback video URLs (e.g. original addon redirect URL if resolvedUrl expires). */
   backupVideos?: MuxVideoSource[];
+  /** Suspicious duration gap: playback must confirm sync before serving at offset 0. */
+  requireSyncConfirm?: boolean;
   createdAt: number;
   /** When the lazy selection factory last started probing (route wait budget). */
   selectionStartedAt?: number;
@@ -4534,6 +4724,7 @@ export class MuxRegistry {
       audioDurationSec,
       backupAudios,
       backupVideos,
+      requireSyncConfirm,
     } = result.selection;
     session.videoUrl = video.url!;
     session.audioUrl = audio.url!;
@@ -4546,6 +4737,7 @@ export class MuxRegistry {
     session.audioFilename = audio.filename;
     session.backupAudios = backupAudios;
     session.backupVideos = backupVideos;
+    session.requireSyncConfirm = requireSyncConfirm;
     if (session.streamMerge) {
       const height = videoHeight ?? namedResolution(video);
       if (height > 0) {

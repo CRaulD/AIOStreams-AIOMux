@@ -901,6 +901,7 @@ async function getOrOpenFollowSeekSession(
             audioHeaders: session.audioHeaders,
             audioTrackIndex: session.audioTrackIndex,
             audioDurationSec: session.audioDurationSec,
+            requireSyncConfirm: session.requireSyncConfirm,
             syncCacheKey: buildSyncCacheKey(session),
             cacheDirKey: buildFollowHlsCacheKey(session),
             cacheRoot: hlsFollowCacheDir,

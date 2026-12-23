@@ -4,6 +4,7 @@ import type { ParsedStream } from '../db/schemas.js';
 import {
   pairingConflictReason,
   pendingDownloadReason,
+  streamTitleConflictsWithMetadata,
   unplayableVideoReason,
 } from './pair-guards.js';
 import { isMergeAudioCandidate, isMergeVideoCandidate } from './index.js';
@@ -81,5 +82,94 @@ describe('pairingConflictReason', () => {
     const v = s({ parsedFile: pf({ seasons: [1], episodes: [6], year: '2025' }), filename: 'A.Extended.mkv' });
     assert.equal(pairingConflictReason(v, s({})), null);
     assert.equal(pairingConflictReason(v, s({ parsedFile: pf({ seasons: [1], episodes: [6], year: '2026' }), filename: 'A.Extended.mkv' })), null);
+  });
+
+  it('rejects an audio donor whose title belongs to another show', () => {
+    const titles = ['Silo'];
+    const video = s({
+      filename: 'Silo.S03E02.1080p.WEB-DL.x264.mkv',
+      parsedFile: pf({ title: 'Silo', seasons: [3], episodes: [2] }),
+    });
+    const wrongAudio = s({
+      filename: 'Continuum.S03E02.PT.mkv',
+      parsedFile: pf({ title: 'Continuum', seasons: [3], episodes: [2] }),
+    });
+    const rightAudio = s({
+      filename: 'Silo.S03E02.PT.mkv',
+      parsedFile: pf({ title: 'Silo', seasons: [3], episodes: [2] }),
+    });
+    assert.equal(
+      pairingConflictReason(video, wrongAudio, { titles }),
+      'title_mismatch'
+    );
+    assert.equal(pairingConflictReason(video, rightAudio, { titles }), null);
+    // Different known aliases of the same requested title are compatible.
+    assert.equal(
+      pairingConflictReason(
+        s({ filename: 'Breaking.Bad.S01E01.mkv', parsedFile: pf({ title: 'Breaking Bad' }) }),
+        s({ filename: 'A.Quimica.do.Mal.S01E01.mkv', parsedFile: pf({ title: 'A Química do Mal' }) }),
+        { titles: ['Breaking Bad', 'A Química do Mal'] }
+      ),
+      null
+    );
+  });
+
+  it('lets unlabelled donors pass the title guard', () => {
+    const video = s({
+      filename: 'Silo.S03E02.1080p.mkv',
+      parsedFile: pf({ title: 'Silo' }),
+    });
+    const unlabelled = s({ filename: 'Silo.S03E02.PT.mkv' });
+    assert.equal(
+      pairingConflictReason(video, unlabelled, { titles: ['Silo'] }),
+      null
+    );
+  });
+});
+
+describe('streamTitleConflictsWithMetadata', () => {
+  const titles = ['Breaking Bad', 'A Química do Mal'];
+
+  it('matches canonical and Portuguese alias titles', () => {
+    assert.equal(
+      streamTitleConflictsWithMetadata(
+        s({ filename: 'Breaking.Bad.S01E01.mkv', parsedFile: pf({ title: 'Breaking Bad' }) }),
+        titles
+      ),
+      false
+    );
+    assert.equal(
+      streamTitleConflictsWithMetadata(
+        s({ filename: 'A.Quimica.do.Mal.S01E01.mkv', parsedFile: pf({ title: 'A Quimica do Mal' }) }),
+        titles
+      ),
+      false
+    );
+  });
+
+  it('flags a different title and ignores generic or missing titles', () => {
+    assert.equal(
+      streamTitleConflictsWithMetadata(
+        s({ filename: 'Continuum.S03E02.mkv', parsedFile: pf({ title: 'Continuum' }) }),
+        titles
+      ),
+      true
+    );
+    for (const title of [undefined, 'Dublado', 'PT-BR', '']) {
+      assert.equal(
+        streamTitleConflictsWithMetadata(
+          s({ filename: 'Unknown.S01E01.mkv', parsedFile: pf({ title }) }),
+          titles
+        ),
+        false
+      );
+    }
+    assert.equal(
+      streamTitleConflictsWithMetadata(
+        s({ filename: 'Continuum.S03E02.mkv', parsedFile: pf({ title: 'Continuum' }) }),
+        []
+      ),
+      false
+    );
   });
 });

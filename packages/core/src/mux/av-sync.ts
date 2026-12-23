@@ -39,6 +39,12 @@ export interface DetectAvOffsetOptions {
   audioDurationSec: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /**
+   * Report a positive frame mismatch (valid frames compared, correlation below
+   * threshold) as `{ mismatch: true }` instead of `null`. Timeouts, extraction
+   * errors and blank frames remain `null` (inconclusive).
+   */
+  reportMismatch?: boolean;
 }
 
 export interface AvOffsetResult {
@@ -48,6 +54,8 @@ export interface AvOffsetResult {
   elapsedMs: number;
   /** True when early and late checkpoints disagree (mid-stream cut or progressive drift). */
   incompatibleCut?: boolean;
+  /** True when valid frames were compared and clearly did not match. */
+  mismatch?: boolean;
 }
 
 function runFfmpegRaw(
@@ -326,6 +334,7 @@ export async function detectAvOffsetSec(
   const deadline = started + timeoutMs;
   const remainingMs = () => Math.max(250, deadline - Date.now());
   const failures: string[] = [];
+  let positiveMismatch = false;
   const fail = (reason: string) => {
     failures.push(`${reason}@${Date.now() - started}ms`);
     return null;
@@ -404,6 +413,9 @@ export async function detectAvOffsetSec(
       }
     }
     if (bestCoarseScore < MIN_COARSE_NCC) {
+      // A score above the -1 sentinel means valid non-blank frames were
+      // actually compared; the best match still failed the threshold.
+      if (bestCoarseScore > -1) positiveMismatch = true;
       fail(`weak_coarse:${Math.round(bestCoarseScore * 1000) / 1000}`);
       continue;
     }
@@ -417,6 +429,7 @@ export async function detectAvOffsetSec(
     const fineDur = finePad * 2 + PAIR_GAP_SEC + 0.5;
     let finalOffset = coarseOffset;
     let finalScore = bestCoarseScore;
+    let fineScoreApplied = false;
 
     if (Date.now() < deadline - 300 && !options.signal?.aborted) {
       try {
@@ -436,6 +449,10 @@ export async function detectAvOffsetSec(
         if (fine.index >= 0 && fine.score >= MIN_FINE_NCC) {
           finalOffset = fineStart + fine.index / FINE_FPS - refResult.refTimeSec;
           finalScore = fine.score;
+        } else if (fine.index >= 0) {
+          // Frames were compared but did not match at fine resolution.
+          finalScore = fine.score;
+          fineScoreApplied = true;
         }
       } catch {
         // Keep coarse match if refinement times out.
@@ -443,6 +460,10 @@ export async function detectAvOffsetSec(
     }
 
     if (finalScore < MIN_FINE_NCC) {
+      // Coarse already passed; only treat this as positive mismatch if fine
+      // frames were actually compared (a timeout keeps coarse and is not proof
+      // of a wrong donor).
+      if (fineScoreApplied) positiveMismatch = true;
       fail(`weak_fine:${Math.round(finalScore * 1000) / 1000}`);
       continue;
     }
@@ -558,6 +579,14 @@ export async function detectAvOffsetSec(
     return { offsetSec: applied, confidence: finalScore, elapsedMs };
   }
 
+  if (options.reportMismatch && positiveMismatch) {
+    const elapsedMs = Date.now() - started;
+    logger.warn(
+      { failures, timeoutMs, elapsedMs },
+      'A/V auto-sync found a positive frame mismatch'
+    );
+    return { offsetSec: 0, confidence: 0, elapsedMs, mismatch: true };
+  }
   logger.warn({ failures, timeoutMs }, 'A/V auto-sync could not confirm an offset');
   return null;
 }

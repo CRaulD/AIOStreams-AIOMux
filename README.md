@@ -58,7 +58,12 @@ startup and full seeking support.
   filters (preferred quality, resolution, bitrate, codec, channels) and pairs it with a
   confirmed audio track in the selected language. Language is a hard filter: no audio in that
   language means no pair and no card. Within the language, `preferred` filters act as
-  priority and the best available match is used as fallback. Only confirmed pairs become cards.
+  priority and the best available match is used as fallback. Parsed stream titles are checked
+  against the requested metadata titles and aliases, so a wrong show is rejected
+  (`title_mismatch`) instead of forming a false pair; unlabelled streams fail open. When every
+  target-language audio donor is rejected only by duration, selection retries the next video
+  candidate (including the safe pool, up to 4 videos) and prioritizes the duration agreed by
+  the rejected audio cluster. Only confirmed pairs become cards.
 - **Formatter-aware card.** The AIOMux card goes through your configured Formatter; the real
   video/audio origins are included without duplication (also exposed to custom templates as
   `merge.*` fields) and the audio details reflect the chosen track without changing sorting.
@@ -71,10 +76,15 @@ startup and full seeking support.
   re-encode) inside a bounded sliding disk cache. Signed origin URLs and headers never reach
   the player.
 - **Persistent A/V auto-sync.** For releases with different cuts or durations, AIOMux detects
-  the sync offset and stores it per pair/release in `sync-offsets.json`. A new pair without a
-  cached offset waits for detection on first open so playback starts aligned; later opens use
-  the cache and are fast. If detection cannot confirm an offset, the session falls back to
-  offset 0.
+  the sync offset and stores it per pair/release in `sync-offsets.json`. Selection and playback
+  share one duration-gap limit (`min(150, max(90, round(videoSeconds × 0.015)))`; 15s for
+  audio assumed without a language label), so a card is never emitted for a gap that auto-sync
+  would refuse to repair; the old 300s consensus fallback was removed. Pairs with a confirmed
+  gap above 15s are marked suspicious: on playback a positive frame mismatch (or an
+  incompatible cut) rejects the donor with a typed error and caches it as incompatible, while
+  a timeout or extraction failure stays inconclusive and falls back to offset 0. A new pair
+  without a cached offset waits for detection on first open so playback starts aligned; later
+  opens use the cache and are fast.
 - **Optional server capacity meter and adaptive guard.** With `AIOMUX_CAPACITY_ENABLED=1`,
   the Server capacity panel and `GET /api/v1/aiomux/capacity` show a one-line ceiling estimate
   per active preset (based on its maximum selectable resolution), live CPU/RAM and projected

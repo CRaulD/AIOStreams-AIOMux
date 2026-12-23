@@ -46,6 +46,7 @@ import {
 } from './hls-video-index.js';
 import { detectAvOffsetSec } from './av-sync.js';
 import { detectDubOffsetSec } from './audio-sync.js';
+import { maxSyncGapSec } from './sync-limits.js';
 
 const CACHE_VERSION = 2;
 /** Bumped when a cached sync result must be re-evaluated (dub-track alignment). */
@@ -152,6 +153,12 @@ export interface HlsSessionOptions {
   autoSyncWaitMs?: number;
   /** Wall-clock cap for auto-sync detection (including the background run). Defaults to 14s. */
   autoSyncTimeoutMs?: number;
+  /**
+   * Suspicious duration-gap pair: a positive frame mismatch from auto-sync
+   * rejects the donor as incompatible during playback. Timeouts/extraction
+   * errors stay inconclusive (never treated as a positive mismatch).
+   */
+  requireSyncConfirm?: boolean;
 }
 
 let activeHlsCriticalOps = 0;
@@ -291,6 +298,7 @@ interface SessionContext {
   audioOffsetSec: number;
   autoSyncWaitMs: number;
   autoSyncTimeoutMs: number;
+  requireSyncConfirm: boolean;
   /** Background auto-sync still running after the first open; awaited on close. */
   deferredSync?: Promise<void>;
   /** Resolves when the first segment is served; gates the deferred auto-sync. */
@@ -439,6 +447,7 @@ interface CombinedSyncDetection {
   offsetSec: number;
   confidence?: number;
   incompatibleCut?: boolean;
+  mismatch?: boolean;
   videoOffsetSec?: number;
   dubOffsetSec?: number;
   dubVerified?: boolean;
@@ -2681,9 +2690,10 @@ function nextSyncOffsetCacheEntry(
     // later opens reject the donor immediately.
     return { offsetSec: 0, state: 'timeout', updatedAt: Date.now() };
   }
+  const incompatible = Boolean(detected.incompatibleCut || detected.mismatch);
   return {
     offsetSec: detected.offsetSec,
-    ...(detected.incompatibleCut ? { incompatibleCut: true } : {}),
+    ...(incompatible ? { incompatibleCut: true } : {}),
     ...(detected.videoOffsetSec !== undefined
       ? { videoOffsetSec: detected.videoOffsetSec }
       : {}),
@@ -2697,7 +2707,7 @@ function nextSyncOffsetCacheEntry(
       ? { dubConfidence: detected.dubConfidence }
       : {}),
     syncVersion: SYNC_OFFSET_CACHE_VERSION,
-    state: detected.incompatibleCut ? 'incompatible' : 'ok',
+    state: incompatible ? 'incompatible' : 'ok',
     updatedAt: Date.now(),
   };
 }
@@ -2951,7 +2961,7 @@ async function prepareContent(
       ctx.audioDurationSec !== undefined &&
       Math.abs(meta.duration - ctx.audioDurationSec) > 1.0 &&
       Math.abs(meta.duration - ctx.audioDurationSec) <=
-        Math.min(150, Math.max(90, Math.round(meta.duration * 0.015)))
+        maxSyncGapSec(meta.duration)
     ) {
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
@@ -2975,6 +2985,7 @@ async function prepareContent(
           audioDurationSec,
           timeoutMs: detectionLimitMs,
           signal,
+          reportMismatch: ctx.requireSyncConfirm,
         }).catch(() => null);
       // Audio-only alignment runs in parallel with the video probes: if the
       // donor has an original-language track, its shared music/effects bed tells
@@ -2992,11 +3003,12 @@ async function prepareContent(
         dub: Awaited<ReturnType<typeof detectDubOffsetSec>>
       ): CombinedSyncDetection | null => {
         if (!video) return null;
-        if (video.incompatibleCut) {
+        if (video.incompatibleCut || video.mismatch) {
           return {
             offsetSec: 0,
             confidence: video.confidence,
-            incompatibleCut: true,
+            ...(video.incompatibleCut ? { incompatibleCut: true } : {}),
+            ...(video.mismatch ? { mismatch: true } : {}),
             videoOffsetSec: video.offsetSec,
           };
         }
@@ -3058,6 +3070,8 @@ async function prepareContent(
             offsetSec: detected?.offsetSec ?? 0,
             confidence: detected?.confidence,
             incompatibleCut: detected?.incompatibleCut,
+            mismatch: detected?.mismatch,
+            requireSyncConfirm: ctx.requireSyncConfirm,
             videoOffsetSec: detected?.videoOffsetSec,
             dubOffsetSec: detected?.dubOffsetSec,
             dubVerified: detected?.dubVerified,
@@ -3072,7 +3086,7 @@ async function prepareContent(
         const detected = outcome.detected;
         const offsetSec = detected?.offsetSec ?? 0;
         logOutcome(detected, false);
-        if (detected?.incompatibleCut) {
+        if (detected?.incompatibleCut || detected?.mismatch) {
           // Persist the rejection before failing this open so later opens skip
           // this donor immediately and can promote a confirmed backup.
           try {
@@ -3084,6 +3098,18 @@ async function prepareContent(
             );
           }
           throw new MuxSyncIncompatibleError();
+        }
+        if (detected === null && ctx.requireSyncConfirm) {
+          // Inconclusive is NOT treated as a positive mismatch: slow CDNs and
+          // extraction errors must not reject a valid suspicious pair. Keep
+          // the short negative cache so the background/later open retries.
+          logger.warn(
+            {
+              videoDurationSec: Math.round(videoDurationSec * 100) / 100,
+              audioDurationSec: Math.round(audioDurationSec * 100) / 100,
+            },
+            'HLS auto-sync inconclusive for suspicious pair; serving unconfirmed offset'
+          );
         }
         ctx.audioOffsetSec = offsetSec;
         try {
@@ -3129,6 +3155,7 @@ async function prepareContent(
                 detected: detected !== null,
                 offsetSec: detected?.offsetSec ?? 0,
                 incompatibleCut: detected?.incompatibleCut,
+                mismatch: detected?.mismatch,
                 videoOffsetSec: detected?.videoOffsetSec,
                 dubOffsetSec: detected?.dubOffsetSec,
                 dubVerified: detected?.dubVerified,
@@ -3153,10 +3180,7 @@ async function prepareContent(
             ctx.audioDurationSec !== undefined
               ? Math.round(ctx.audioDurationSec * 100) / 100
               : undefined,
-          maxGapSec: Math.min(
-            150,
-            Math.max(90, Math.round(meta.duration * 0.015))
-          ),
+          maxGapSec: maxSyncGapSec(meta.duration),
         },
         'HLS auto-sync skipped (duration gap outside sync range)'
       );
@@ -3271,6 +3295,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
         : 0,
     autoSyncWaitMs,
     autoSyncTimeoutMs,
+    requireSyncConfirm: options.requireSyncConfirm === true,
     prefetch: options.prefetch ?? false,
     prefetchAhead: clampPrefetchAhead(options.prefetchAhead),
     readTimeoutMs,

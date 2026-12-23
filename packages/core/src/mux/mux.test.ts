@@ -4804,6 +4804,241 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     assert.ok(Date.now() - started < 5_000);
   });
 
+  it('drops a wrong-title strict video and pairs the safe matching-title video', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/continuum.mkv': {
+        duration: 1000,
+        tracks: [videoTrack(1080, 1920)],
+      },
+      '/silo-720.mkv': {
+        duration: 1000,
+        tracks: [videoTrack(720, 1280)],
+      },
+      '/silo-pt.mkv': {
+        duration: 1000,
+        tracks: [{ type: 'audio', index: 0, language: 'por', codec: 'aac', channels: 2 }],
+      },
+    });
+    const wrongVideo = boStream('/continuum.mkv', {
+      filename: 'Continuum.S03E02.1080p.WEB-DL.x264.mkv',
+      addonName: 'VideoAddon',
+      parsed: {
+        title: 'Continuum',
+        seasons: [3],
+        episodes: [2],
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        encode: 'AVC',
+        languages: ['English'],
+      },
+    });
+    const rightVideo = boStream('/silo-720.mkv', {
+      filename: 'Silo.S03E02.720p.WEB-DL.x264.mkv',
+      addonName: 'VideoAddon',
+      parsed: {
+        title: 'Silo',
+        seasons: [3],
+        episodes: [2],
+        resolution: '720p',
+        quality: 'WEB-DL',
+        encode: 'AVC',
+        languages: ['English'],
+      },
+    });
+    const audio = boStream('/silo-pt.mkv', {
+      filename: 'Silo.S03E02.PT-BR.mkv',
+      addonName: 'AudioAddon',
+      parsed: {
+        title: 'Silo',
+        seasons: [3],
+        episodes: [2],
+        languages: ['Portuguese'],
+        audioChannels: ['2.0'],
+        audioTags: ['AAC'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([wrongVideo, rightVideo, audio], {
+      language: 'Portuguese',
+      titles: ['Silo'],
+      minResolution: '1080p',
+      videoAddons: ['VideoAddon'],
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.video, rightVideo, 'wrong-title strict video must be filtered');
+    assert.equal(pair.audio, audio);
+  });
+
+  it('retries the next safe video when every audio donor rejects the video duration', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/alpha-1080.mkv': {
+        duration: 1000,
+        tracks: [videoTrack(1080, 1920)],
+      },
+      '/beta-720.mkv': {
+        duration: 1300,
+        tracks: [videoTrack(720, 1280)],
+      },
+      '/audio-pt-1.mkv': {
+        duration: 1300,
+        tracks: [{ type: 'audio', index: 0, language: 'por', codec: 'aac', channels: 2 }],
+      },
+      '/audio-pt-2.mkv': {
+        duration: 1301,
+        tracks: [{ type: 'audio', index: 0, language: 'por', codec: 'aac', channels: 2 }],
+      },
+    });
+    const wrongDurationVideo = boStream('/alpha-1080.mkv', {
+      filename: 'Silo.S03E02.1080p.WEB-DL.x264.mkv',
+      addonName: 'VideoAddon',
+      parsed: {
+        title: 'Silo',
+        seasons: [3],
+        episodes: [2],
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        encode: 'AVC',
+        languages: ['English'],
+      },
+    });
+    const safeVideo = boStream('/beta-720.mkv', {
+      filename: 'Silo.S03E02.720p.WEB-DL.x264.mkv',
+      addonName: 'VideoAddon',
+      parsed: {
+        title: 'Silo',
+        seasons: [3],
+        episodes: [2],
+        resolution: '720p',
+        quality: 'WEB-DL',
+        encode: 'AVC',
+        languages: ['English'],
+      },
+    });
+    const audioOne = boStream('/audio-pt-1.mkv', {
+      filename: 'Silo.S03E02.PT-BR-1.mkv',
+      addonName: 'AudioAddon',
+      parsed: {
+        title: 'Silo',
+        seasons: [3],
+        episodes: [2],
+        languages: ['Portuguese'],
+        audioChannels: ['2.0'],
+        audioTags: ['AAC'],
+      },
+    });
+    const audioTwo = boStream('/audio-pt-2.mkv', {
+      filename: 'Silo.S03E02.PT-BR-2.mkv',
+      addonName: 'AudioAddon',
+      parsed: {
+        title: 'Silo',
+        seasons: [3],
+        episodes: [2],
+        languages: ['Portuguese'],
+        audioChannels: ['2.0'],
+        audioTags: ['AAC'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync(
+      [wrongDurationVideo, safeVideo, audioOne, audioTwo],
+      {
+        language: 'Portuguese',
+        titles: ['Silo'],
+        minResolution: '1080p',
+        videoAddons: ['VideoAddon'],
+      }
+    );
+
+    assert.ok(pair, 'retry should find a compatible safe video');
+    assert.equal(pair.video, safeVideo);
+    assert.equal(pair.audio, audioOne);
+  });
+
+  it('marks pairs with a confirmed duration gap above 15s for playback confirmation', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v.mkv': { duration: 1000, tracks: [videoTrack(1080, 1920)] },
+      '/close.mkv': {
+        duration: 1010,
+        tracks: [{ type: 'audio', index: 0, language: 'por', codec: 'aac', channels: 2 }],
+      },
+      '/suspicious.mkv': {
+        duration: 1020,
+        tracks: [{ type: 'audio', index: 0, language: 'por', codec: 'aac', channels: 2 }],
+      },
+    });
+    const video = boStream('/v.mkv', {
+      filename: 'Movie.1080p.mkv',
+      parsed: { resolution: '1080p' },
+    });
+    const audio = (path: string) =>
+      boStream(path, {
+        filename: 'Movie.PT.mkv',
+        addonName: 'AudioAddon',
+        parsed: { languages: ['Portuguese'], audioChannels: ['2.0'] },
+      });
+
+    const close = await selectMuxPairAsync([video, audio('/close.mkv')], {
+      language: 'Portuguese',
+    });
+    assert.ok(close);
+    assert.equal(close.requireSyncConfirm, undefined);
+
+    resetMuxProbeState();
+    const suspicious = await selectMuxPairAsync([video, audio('/suspicious.mkv')], {
+      language: 'Portuguese',
+    });
+    assert.ok(suspicious);
+    assert.equal(suspicious.requireSyncConfirm, true);
+  });
+
+  it('no longer falls back to agreeing audio donors 290s off the video duration', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    const table: Record<string, { duration: number; tracks: MediaInfoRecord['tracks'] }> = {
+      '/v.mkv': { duration: 1000, tracks: [videoTrack(1080, 1920)] },
+    };
+    const streams: ParsedStream[] = [
+      boStream('/v.mkv', {
+        filename: 'Movie.1080p.mkv',
+        addonName: 'VideoAddon',
+        parsed: { resolution: '1080p' },
+      }),
+    ];
+    for (let i = 0; i < 4; i++) {
+      const path = `/a-${i}.mkv`;
+      table[path] = {
+        duration: 1290 + i * 0.2,
+        tracks: [{ type: 'audio', index: 0, language: 'por', codec: 'aac', channels: 2 }],
+      };
+      streams.push(
+        boStream(path, {
+          filename: `Movie.PT-${i}.mkv`,
+          addonName: 'AudioAddon',
+          parsed: {
+            title: 'Movie',
+            languages: ['Portuguese'],
+            audioChannels: ['2.0'],
+            audioTags: ['AAC'],
+          },
+        })
+      );
+    }
+    mockMedia(t, table);
+
+    const pair = await selectMuxPairAsync(streams, {
+      language: 'Portuguese',
+      videoAddons: ['VideoAddon'],
+    });
+    assert.equal(pair, null);
+  });
+
   it('shows the confirmed audio details on the card only when the flag is on', () => {
     const video = makeStream({
       id: 'card-video',
