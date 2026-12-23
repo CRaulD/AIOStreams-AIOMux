@@ -22,7 +22,7 @@
 The fork publishes a Docker image with `ffmpeg` and `ffprobe` already included:
 
 ```bash
-docker pull ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.4
+docker pull ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.5
 ```
 
 Images are built for `linux/amd64` and `linux/arm64`. See the [README Docker Quick Start](../README.md#-docker-quick-start) for the full copy-paste setup and the [latest release](https://github.com/CRaulD/AIOStreams-AIOMux/releases) for pinned version tags.
@@ -53,16 +53,17 @@ When AIOMux is enabled, it always builds its own donor pool independently from A
 
 ### HLS playback profiles
 
-| Profile | Sync wait | Prefetch (ahead) | Background worker | Background window | Background read rate | Idle close | Cache per session |
+| Profile | Sync wait | Prefetch (ahead) | Background worker | Background window | Background read rate | Idle close | Cache cap |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Server default | server default (13s with best-of-both) | server default | on | server default (180s) | server default (4× best-of-both / 1.5× legacy) | server default (20s) | server global ceiling |
-| Balanced | 12s | on (2) | on | 180s | 2× | 30s | 256 MB |
-| Fast | 14s | on (3) | on | 300s | 4× | 60s | 512 MB |
-| Eco | 6s | off (1) | on | 60s | 1× | 15s | 256 MB |
+| Balanced | 12s | on (2) | on | 120s | 2× | 30s | 512 MB |
+| Fast | 14s | on (2) | on | 240s | 4× | 60s | 1024 MB |
+| Eco | 6s | off (2) | on | 60s | 1× | 15s | 256 MB |
 | Custom | 0–14s | on/off (1–4) | on/off | 30–600s | 1–4× | 10–120s | 256–5120 MB |
 
-- **Custom** starts from the Balanced values and exposes each field. Sync wait is capped at 14s so index + detection stay under the player's ~20s startup limit.
-- The server cap always wins: a per-session cache request is clamped to the server's global HLS cache ceiling.
+- **Prefetch controls only act with the background worker off.** With the worker on, it owns read-ahead through its background window and read rate; `Prefetch`/`Prefetch ahead` are ignored (and disabled in the UI).
+- **Custom** starts from its own defaults (12s sync wait, prefetch on with 2 segments ahead, background on with a 180s window at 2×, idle close 30s, cache 256 MB) and exposes each field. Sync wait is capped at 14s so index + detection stay under the player's ~20s startup limit.
+- **Cache:** each session requests its cache cap (clamped to the server's global HLS cache ceiling). The cache root is shared, so while sessions are open it evicts against the **largest cap among open sessions**; when that session closes, the cap falls back to the next active session.
 - Server-wide settings stay server-only: `MUX_HLS_ENABLED`, the cache directory, the global cache ceiling, `MUX_HLS_MIN_FREE_BYTES`, the idle sweeper and internal read/job timeouts are configured through environment variables, not presets.
 
 ### Card display (global)

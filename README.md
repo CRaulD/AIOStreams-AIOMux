@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.38.1--aiomux--beta.4-blue?style=for-the-badge&logo=github" alt="Version 2.38.1-aiomux-beta.4"></a>
+  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.38.1--aiomux--beta.5-blue?style=for-the-badge&logo=github" alt="Version 2.38.1-aiomux-beta.5"></a>
   <a href="https://github.com/CRaulD/AIOStreams-AIOMux/pkgs/container/aiostreams-aiomux"><img src="https://img.shields.io/badge/registry-ghcr.io-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker image on GHCR"></a>
   <a href="https://github.com/Viren070/AIOStreams"><img src="https://img.shields.io/badge/fork%20of-AIOStreams-181717?style=for-the-badge&logo=github" alt="Fork of AIOStreams"></a>
 </p>
@@ -52,8 +52,8 @@ startup and full seeking support.
   addons, pool filters and HLS playback profile — and show up to 3 of them as separate cards
   (`AIOMux · <name>`). Drag presets to choose the card order. Playback profiles are
   **Server default**, **Balanced**, **Fast**, **Eco** and **Custom** (sync wait up to 14s,
-  prefetch, background worker, idle close and per-session cache, always clamped to the
-  server's cache ceiling).
+  prefetch, background worker, idle close and cache cap — shared across open sessions and
+  always clamped to the server's cache ceiling).
 - **Best-of-both selection with strict language filters.** Picks the best video by your
   filters (preferred quality, resolution, bitrate, codec, channels) and pairs it with a
   confirmed audio track in the selected language. Language is a hard filter: no audio in that
@@ -84,7 +84,7 @@ See [docs/AIOMux.md](docs/AIOMux.md) for screenshots, behavior details and tunin
 The published image already contains everything AIOMux needs (`ffmpeg` and `ffprobe`
 included) and is built for `linux/amd64` and `linux/arm64`.
 
-The sample `compose.yaml` is pinned to the latest tagged release (`v2.38.1-aiomux-beta.4`).
+The sample `compose.yaml` is pinned to the latest tagged release (`v2.38.1-aiomux-beta.5`).
 Changes on the `aiomux` branch that have not been tagged yet are not part of the quick start.
 
 **Requirements**
@@ -138,8 +138,8 @@ The first run pulls the image. The container includes a healthcheck and exposes 
 3. Open the **AIOMux** tab, enable AIOMux and configure the audio language, video/audio
    addons and pool filters. AIOMux always uses its own donor pool when enabled, regardless of
    AIOStreams' global filters; the native stream list keeps respecting those global filters.
-   The presets/HLS playback profile layout described in [docs/AIOMux.md](docs/AIOMux.md) is on
-   the `aiomux` branch and is not in the pinned `v2.38.1-aiomux-beta.4` image yet.
+   Presets, their HLS playback profiles and the optional server capacity panel are described
+   in [docs/AIOMux.md](docs/AIOMux.md).
 4. Save, then install the addon in Stremio (or another Stremio-compatible app) from the
    Save & Install step.
 
@@ -160,7 +160,7 @@ docker compose up -d
 
 | Tag | Meaning |
 | --- | --- |
-| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.4` | Latest tagged release (pinned in the sample `compose.yaml`). |
+| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.5` | Latest tagged release (pinned in the sample `compose.yaml`). |
 | `ghcr.io/crauld/aiostreams-aiomux:latest` | Latest stable release (published when a stable tag is created). |
 | `ghcr.io/crauld/aiostreams-aiomux:edge` | Manual development build, not a release; not recommended for regular use. |
 | `ghcr.io/crauld/aiostreams-aiomux:sha-<short>` | Build for a specific commit (release or development). |
