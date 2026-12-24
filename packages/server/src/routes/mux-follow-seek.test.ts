@@ -361,7 +361,7 @@ it(
       rangedOrigin.url('/audio.m4a')
     );
     const session = muxRegistry.get(id)!;
-    session.videoFilename = '/private/library/Spider-Man.Brand.New.Day.2026.mkv';
+    session.videoFilename = '/private/library/Example.Film.2026.mkv';
     const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
     assert.equal(playlist.status, 200);
     await playlist.text();
@@ -373,7 +373,7 @@ it(
       (entry) => entry.sessionId === id
     );
     assert.ok(row, 'active follow-seek session missing from diagnostics');
-    assert.equal(row.videoFilename, 'Spider-Man.Brand.New.Day.2026.mkv');
+    assert.equal(row.videoFilename, 'Example.Film.2026.mkv');
     assert.ok(!row.videoFilename?.includes('/'));
     assert.equal(typeof row.audioOffsetSec, 'number');
     assert.ok(row.backgroundWindow, 'background worker window missing');
