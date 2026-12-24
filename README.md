@@ -180,12 +180,9 @@ docker compose up -d
 
 | Tag | Meaning |
 | --- | --- |
-| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.6` | Latest tagged release (pinned in the sample `compose.yaml`). |
-| `ghcr.io/crauld/aiostreams-aiomux:latest` | Latest stable release (published when a stable tag is created). |
-| `ghcr.io/crauld/aiostreams-aiomux:edge` | Manual development build, not a release; not recommended for regular use. |
-| `ghcr.io/crauld/aiostreams-aiomux:sha-<short>` | Build for a specific commit (release or development). |
+| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.6` | Current beta release (pinned in the sample `compose.yaml`). |
 
-The old rolling `:aiomux` tag is deprecated and no longer updated — use a version tag.
+Use the versioned tag above for installation. For rollback or debugging, a specific commit build is available as `ghcr.io/crauld/aiostreams-aiomux:sha-<short>`.
 
 <details>
 <summary><strong>Build from source instead</strong></summary>
