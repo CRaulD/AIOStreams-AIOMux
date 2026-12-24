@@ -5,8 +5,16 @@ export interface AiomuxActiveSession {
   sessionId: string;
   createdAt: number;
   lastActivityAt: number;
+  videoFilename?: string;
   audioDurationSec?: number;
   videoDurationSec?: number;
+  audioOffsetSec?: number;
+  backgroundWindow?: {
+    startIndex: number;
+    lastIndex: number;
+    nextIndex: number;
+    capped: boolean;
+  };
   requireSyncConfirm: boolean;
   audioTranscode: boolean;
   hasSecondaryAudio: boolean;

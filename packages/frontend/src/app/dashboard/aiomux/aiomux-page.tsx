@@ -95,6 +95,9 @@ export function AiomuxDashboardPage() {
               <thead className="border-b border-white/10 text-[--muted]">
                 <tr>
                   <th className="py-1.5 pr-3">Session</th>
+                  <th className="py-1.5 pr-3">File</th>
+                  <th className="py-1.5 pr-3">Sync</th>
+                  <th className="py-1.5 pr-3">Worker</th>
                   <th className="py-1.5 pr-3">Hits / Misses</th>
                   <th className="py-1.5 pr-3">Served / Generated</th>
                   <th className="py-1.5 pr-3">Restarts</th>
@@ -106,6 +109,22 @@ export function AiomuxDashboardPage() {
                   <tr key={s.sessionId}>
                     <td className="py-1.5 pr-3 font-mono">
                       {s.sessionId.slice(0, 8)}
+                    </td>
+                    <td
+                      className="max-w-[14rem] truncate py-1.5 pr-3 text-[11px]"
+                      title={s.videoFilename}
+                    >
+                      {s.videoFilename ?? '—'}
+                    </td>
+                    <td className="py-1.5 pr-3 tabular-nums">
+                      {s.audioOffsetSec !== undefined
+                        ? formatSec(s.audioOffsetSec)
+                        : '—'}
+                    </td>
+                    <td className="py-1.5 pr-3 tabular-nums text-[11px]">
+                      {s.backgroundWindow
+                        ? `${s.backgroundWindow.startIndex}..${s.backgroundWindow.lastIndex} (next ${s.backgroundWindow.nextIndex}${s.backgroundWindow.capped ? ', capped' : ''})`
+                        : '—'}
                     </td>
                     <td className="py-1.5 pr-3 tabular-nums">
                       {s.stats.cacheHits} / {s.stats.cacheMisses}

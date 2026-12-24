@@ -230,6 +230,15 @@ export interface HlsStats {
   audioTranscode?: boolean;
   /** True when a secondary original-language audio PID is muxed in the same TS segment. */
   hasSecondaryAudio?: boolean;
+  /** Active A/V timeline offset (`audioTime = videoTime + audioOffsetSec`). */
+  audioOffsetSec?: number;
+  /** Active or last completed background worker window. */
+  backgroundWindow?: {
+    startIndex: number;
+    lastIndex: number;
+    nextIndex: number;
+    capped: boolean;
+  };
 }
 
 export interface HlsSession {
@@ -237,6 +246,8 @@ export interface HlsSession {
   targetDuration: number;
   segments: readonly Mp4Segment[];
   getSegment(index: number): Promise<HlsSegment>;
+  /** Pin a segment against LRU eviction until the caller finishes opening its fd. */
+  pinSegment?(index: number): () => void;
   /** Starts the deferred background worker once; no-op when not deferred/already started/closed. */
   ensureBackground(): Promise<void>;
   stats(): HlsStats;
@@ -555,7 +566,13 @@ export function buildDualAudioMappingArgs(
   args.push('-map_chapters', '-1', '-map_metadata', '-1', '-c:v', 'copy');
   args.push(...buildAudioCodecArgs(audioTranscode, 0, options));
   if (secondaryAudio) {
-    args.push('-c:a:1', 'copy', '-disposition:a:0', 'default', '-disposition:a:1', '0');
+    args.push(
+      ...buildAudioCodecArgs(secondaryAudio.transcode, 1, options),
+      '-disposition:a:0',
+      'default',
+      '-disposition:a:1',
+      '0'
+    );
     const pLang = sanitizeIsoLang(primaryAudioLanguage);
     const sLang = sanitizeIsoLang(secondaryAudio.language);
     if (pLang) args.push('-metadata:s:a:0', `language=${pLang}`);
@@ -798,6 +815,13 @@ export function cacheKey(
       ? [
           options.secondaryAudio.trackIndex,
           options.secondaryAudio.language ?? null,
+          options.secondaryAudio.transcode
+            ? [
+                options.secondaryAudio.transcode.codec,
+                options.secondaryAudio.transcode.bitrate,
+                options.secondaryAudio.transcode.channels ?? null,
+              ]
+            : null,
         ]
       : null,
     options.audioTranscode
@@ -2025,12 +2049,36 @@ class HlsSessionImpl implements HlsSession {
     return promise;
   }
 
+  pinSegment(index: number): () => void {
+    const pin = `${this.ctx.key}:${index}`;
+    pinSegment(this.ctx.root, pin);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      unpinSegment(this.ctx.root, pin);
+    };
+  }
+
   stats(): HlsStats {
+    const bg = this.background;
+    const hasTx = Boolean(this.ctx.audioTranscode || this.ctx.secondaryAudio?.transcode);
     return {
       jobs: Object.fromEntries(this.jobCounts),
       ...this.counters,
-      ...(this.ctx.audioTranscode ? { audioTranscode: true } : {}),
+      audioOffsetSec: this.ctx.audioOffsetSec,
+      ...(hasTx ? { audioTranscode: true } : {}),
       ...(this.ctx.secondaryAudio ? { hasSecondaryAudio: true } : {}),
+      ...(bg
+        ? {
+            backgroundWindow: {
+              startIndex: bg.startIndex,
+              lastIndex: bg.lastIndex,
+              nextIndex: bg.nextIndex,
+              capped: bg.capped === true,
+            },
+          }
+        : {}),
     };
   }
 

@@ -2711,6 +2711,8 @@ const TS_TRANSCODABLE_AUDIO_CODECS = new Set([
 export interface MuxSecondaryAudio {
   trackIndex: number;
   language?: string;
+  /** Audio-only transcode plan when no copy-compatible original track exists. */
+  transcode?: MuxAudioTranscode;
 }
 
 export interface MuxAudioTranscode {
@@ -5150,7 +5152,11 @@ function pickSecondaryOriginalAudio(
       quality: buildAudioTrackQuality(track),
     }))
     .filter(({ relativeIndex, track, quality }) => {
-      if (!quality.copyCompatible || quality.commentary || quality.forced) {
+      if (
+        (!quality.copyCompatible && !isTranscodableAudioCodec(quality.codec)) ||
+        quality.commentary ||
+        quality.forced
+      ) {
         return false;
       }
       if (isSelfAudio && relativeIndex === primaryAudioTrackIndex) {
@@ -5163,11 +5169,14 @@ function pickSecondaryOriginalAudio(
     });
   if (candidates.length === 0) return undefined;
   candidates.sort((a, b) => {
+    const copyA = a.quality.copyCompatible ? 1 : 0;
+    const copyB = b.quality.copyCompatible ? 1 : 0;
     const langA = (a.track.language ?? '').toLowerCase();
     const langB = (b.track.language ?? '').toLowerCase();
     const origA = /^eng|^en\b|english/.test(langA) ? 1 : 0;
     const origB = /^eng|^en\b|english/.test(langB) ? 1 : 0;
     return (
+      copyB - copyA ||
       origB - origA ||
       (b.quality.default ? 1 : 0) - (a.quality.default ? 1 : 0) ||
       audioCodecTier(b.quality) - audioCodecTier(a.quality) ||
@@ -5175,9 +5184,11 @@ function pickSecondaryOriginalAudio(
     );
   });
   const chosen = candidates[0]!;
+  const transcode = resolveAudioTranscode(chosen.quality);
   return {
     trackIndex: chosen.relativeIndex,
     ...(chosen.track.language ? { language: chosen.track.language } : {}),
+    ...(transcode ? { transcode } : {}),
   };
 }
 
@@ -5394,7 +5405,7 @@ export class MuxRegistry {
         ...(height > 0
           ? { playbackQualityTier: capacityQualityTierForHeight(height) }
           : {}),
-        audioTranscode: Boolean(audioTranscode),
+        audioTranscode: Boolean(audioTranscode || secondaryAudio?.transcode),
       };
     }
     delete session.pending;

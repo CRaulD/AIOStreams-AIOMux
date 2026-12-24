@@ -45,6 +45,8 @@ let hlsFirstPlaySyncWaitMs: typeof import('./mux.js').hlsFirstPlaySyncWaitMs;
 let followSeekTuningForSession: typeof import('./mux.js').followSeekTuningForSession;
 let buildFollowHlsCacheKey: typeof import('./mux.js').buildFollowHlsCacheKey;
 let followContentKey: typeof import('./mux.js').followContentKey;
+let sessionUsesAudioTranscode: typeof import('./mux.js').sessionUsesAudioTranscode;
+let listActiveHlsFollowSessions: typeof import('./mux.js').listActiveHlsFollowSessions;
 let StreamMergeSchema: typeof import('@aiostreams/core').StreamMergeSchema;
 let resolveStreamMergeHlsConfig: typeof import('@aiostreams/core').resolveStreamMergeHlsConfig;
 let rangedOrigin: Origin;
@@ -225,6 +227,8 @@ before(async () => {
     followSeekTuningForSession,
     buildFollowHlsCacheKey,
     followContentKey,
+    sessionUsesAudioTranscode,
+    listActiveHlsFollowSessions,
   } = await import('./mux.js'));
 
   const videoFile = join(root, 'video.mp4');
@@ -345,6 +349,38 @@ it(
     assert.match(text, /#EXT-X-PLAYLIST-TYPE:VOD/);
     assert.match(text, /#EXT-X-ENDLIST/);
     assert.match(text, /^segment\/0\.ts$/m);
+  }
+);
+
+it(
+  'exposes sanitized active-session diagnostics with sync offset and worker window',
+  { timeout: 120_000 },
+  async () => {
+    const id = createSession(
+      rangedOrigin.url('/video.mp4'),
+      rangedOrigin.url('/audio.m4a')
+    );
+    const session = muxRegistry.get(id)!;
+    session.videoFilename = '/private/library/Spider-Man.Brand.New.Day.2026.mkv';
+    const playlist = await fetch(`${baseUrl}/${id}/index.m3u8`);
+    assert.equal(playlist.status, 200);
+    await playlist.text();
+    const segment = await fetch(`${baseUrl}/${id}/segment/0.ts`);
+    assert.equal(segment.status, 200);
+    await segment.arrayBuffer();
+
+    const row = listActiveHlsFollowSessions().find(
+      (entry) => entry.sessionId === id
+    );
+    assert.ok(row, 'active follow-seek session missing from diagnostics');
+    assert.equal(row.videoFilename, 'Spider-Man.Brand.New.Day.2026.mkv');
+    assert.ok(!row.videoFilename?.includes('/'));
+    assert.equal(typeof row.audioOffsetSec, 'number');
+    assert.ok(row.backgroundWindow, 'background worker window missing');
+    assert.equal(row.backgroundWindow.startIndex, 0);
+    assert.ok(row.backgroundWindow.lastIndex >= 0);
+    assert.ok(row.backgroundWindow.nextIndex >= 0);
+    assert.equal(typeof row.backgroundWindow.capped, 'boolean');
   }
 );
 
@@ -861,6 +897,118 @@ it('clears secondary audio when the winning video is promoted', () => {
   );
   assert.equal(session.videoUrl, 'https://cdn.example/video-backup.mkv');
   assert.equal(session.secondaryAudio, undefined);
+});
+
+it('accounts for secondary audio transcode across backup promotions', () => {
+  // Backup primary donor is copy-compatible, but the original-language
+  // secondary track still needs transcode: the guard must stay charged.
+  const audioId = createSession(
+    'https://cdn.example/video.mkv',
+    'https://cdn.example/audio-old.flac'
+  );
+  const audioSession = muxRegistry.get(audioId)!;
+  audioSession.audioTrackIndex = 0;
+  audioSession.streamMerge = { ...presetSnapshot({}), audioTranscode: true };
+  audioSession.secondaryAudio = {
+    trackIndex: 1,
+    language: 'eng',
+    transcode: { codec: 'eac3', bitrate: '448k', channels: 6 },
+  };
+  audioSession.backupAudios = [
+    {
+      url: 'https://cdn.example/audio-copy.m4a',
+      trackIndex: 0,
+      quality: { codec: 'aac', channels: 2, copyCompatible: true },
+    },
+  ];
+  assert.equal(
+    tryPromoteBackup(
+      audioSession,
+      Object.assign(new Error('audio 404'), { role: 'audio' }),
+      audioId,
+      1
+    ),
+    true
+  );
+  assert.equal(audioSession.audioTranscode, undefined);
+  assert.ok(audioSession.secondaryAudio?.transcode);
+  assert.equal(audioSession.streamMerge?.audioTranscode, true);
+  assert.equal(sessionUsesAudioTranscode(audioSession), true);
+
+  // Promoting a video drops the old video's secondary track; with no primary
+  // transcode left, the guard charge must clear too.
+  const videoId = createSession(
+    'https://cdn.example/video-old.mkv',
+    'https://cdn.example/audio.m4a'
+  );
+  const videoSession = muxRegistry.get(videoId)!;
+  videoSession.streamMerge = { ...presetSnapshot({}), audioTranscode: true };
+  videoSession.secondaryAudio = {
+    trackIndex: 1,
+    language: 'eng',
+    transcode: { codec: 'aac', bitrate: '192k', channels: 2 },
+  };
+  videoSession.backupVideos = [
+    { url: 'https://cdn.example/video-backup.mkv' },
+  ];
+  assert.equal(
+    tryPromoteBackup(
+      videoSession,
+      Object.assign(new Error('video 404'), { role: 'video' }),
+      videoId,
+      1
+    ),
+    true
+  );
+  assert.equal(videoSession.secondaryAudio, undefined);
+  assert.equal(videoSession.streamMerge?.audioTranscode, false);
+  assert.equal(sessionUsesAudioTranscode(videoSession), false);
+
+  // If the primary audio donor still needs transcode after video promotion,
+  // the charge remains.
+  const bothId = createSession(
+    'https://cdn.example/video-old2.mkv',
+    'https://cdn.example/audio-old2.flac'
+  );
+  const bothSession = muxRegistry.get(bothId)!;
+  bothSession.audioTranscode = {
+    codec: 'eac3',
+    bitrate: '448k',
+    channels: 6,
+  };
+  bothSession.streamMerge = { ...presetSnapshot({}), audioTranscode: true };
+  bothSession.secondaryAudio = {
+    trackIndex: 1,
+    language: 'eng',
+    transcode: { codec: 'aac', bitrate: '192k', channels: 2 },
+  };
+  bothSession.backupVideos = [{ url: 'https://cdn.example/video-backup2.mkv' }];
+  assert.equal(
+    tryPromoteBackup(
+      bothSession,
+      Object.assign(new Error('video 404'), { role: 'video' }),
+      bothId,
+      1
+    ),
+    true
+  );
+  assert.equal(bothSession.secondaryAudio, undefined);
+  assert.equal(bothSession.streamMerge?.audioTranscode, true);
+  assert.equal(sessionUsesAudioTranscode(bothSession), true);
+
+  // The lease helper sees a secondary-only transcode even without a primary
+  // transcode plan or preset snapshot.
+  assert.equal(
+    sessionUsesAudioTranscode({
+      audioTranscode: undefined,
+      secondaryAudio: {
+        trackIndex: 1,
+        transcode: { codec: 'eac3', bitrate: '448k', channels: 6 },
+      },
+    }),
+    true
+  );
+  assert.equal(sessionUsesAudioTranscode({ audioTranscode: undefined }), false);
 });
 
 it('walks the whole audio backup queue on sync-incompatible donors only', async () => {

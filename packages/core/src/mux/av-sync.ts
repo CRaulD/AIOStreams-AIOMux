@@ -9,7 +9,7 @@ const FRAME_H = 14;
 const FRAME_BYTES = FRAME_W * FRAME_H;
 // Center-crop both inputs to a common 2.40:1 band before scaling so 2.39:1 cropped
 // 4K releases (e.g. 3840x1606) match 16:9 letterboxed PT-BR donors (1920x1080 + bars).
-const ASPECT_CROP_SCALE = `crop=iw:min(ih\\,iw/2.40):0:(ih-min(ih\\,iw/2.40))/2,scale=${FRAME_W}:${FRAME_H},format=gray`;
+const ASPECT_CROP_SCALE = `crop=iw:min(ih\\,iw/2.40):0:(ih-min(ih\\,iw/2.40))/2,scale=${FRAME_W}:${FRAME_H}:flags=fast_bilinear,format=gray`;
 const PAIR_GAP_SEC = 1.0;
 const COARSE_FPS = 4;
 const FINE_FPS = 24;
@@ -19,6 +19,13 @@ const MIN_FINE_NCC = 0.82;
 const MIN_APPLY_OFFSET_SEC = 0.15;
 const DEFAULT_SYNC_TIMEOUT_MS = 8_000;
 const FAST_DECODE_ARGS = ['-flags2', 'fast', '-skip_loop_filter', 'all'];
+
+/** Skip B-frames only on Pass 1 coarse search; reference & Pass 2 fine keep full accuracy. */
+export function avSyncDecodeArgs(fps?: number): string[] {
+  return typeof fps === 'number' && fps <= COARSE_FPS
+    ? [...FAST_DECODE_ARGS, '-skip_frame', 'bidir']
+    : [...FAST_DECODE_ARGS];
+}
 
 export type AvSyncVideoSource =
   | {
@@ -266,7 +273,7 @@ async function extractAudioCandidateFrames(
   const buf = await runFfmpegRaw(
     [
       '-hide_banner', '-nostdin', '-loglevel', 'error',
-      ...FAST_DECODE_ARGS,
+      ...avSyncDecodeArgs(fps),
       '-ss', Math.max(0, startSec).toFixed(3),
       '-t', Math.max(0.5, durationSec).toFixed(3),
       '-i', audioUrl,

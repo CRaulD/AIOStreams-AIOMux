@@ -697,6 +697,33 @@ describe('HLS VOD controller (fase 8B)', () => {
     assert.ok(existsSync(cacheRoot));
   });
 
+  it('pins a cached segment against eviction until released idempotently', async (t) => {
+    if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
+    const cacheRoot = newCacheRoot();
+    const options = optionsFor(cacheRoot);
+    const activeDir = join(cacheRoot, keyOf(options), 'segments');
+    const sizes: number[] = [];
+    await withSession(options, async (session) => {
+      for (const index of [0, 1, 2]) sizes.push((await session.getSegment(index)).size);
+    });
+    const limited = sizes[0]! + sizes[1]! + sizes[2]! - 1;
+    rmSync(join(activeDir, '2.ts'));
+    await withSession(optionsFor(cacheRoot, { cacheMaxBytes: limited }), async (session) => {
+      assert.equal(typeof session.pinSegment, 'function');
+      const release = session.pinSegment!(0);
+      await session.getSegment(2);
+      assert.ok(existsSync(join(activeDir, '0.ts')), 'pinned segment must survive eviction');
+      assert.equal(existsSync(join(activeDir, '1.ts')), false, 'oldest unpinned segment should be evicted');
+      assert.ok(existsSync(join(activeDir, '2.ts')));
+      release();
+      release();
+      // Regenerating the evicted segment must now be free to evict the released pin.
+      await session.getSegment(1);
+      assert.equal(existsSync(join(activeDir, '0.ts')), false, 'released pin must no longer block eviction');
+      assert.ok(existsSync(join(activeDir, '1.ts')));
+    });
+  });
+
   it('raises the shared cache limit when a larger session opens after a smaller one', async (t) => {
     if (!HAVE_FFMPEG) { t.skip('ffmpeg/ffprobe not available'); return; }
     const sizes: number[] = [];

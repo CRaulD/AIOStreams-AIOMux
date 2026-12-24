@@ -37,7 +37,7 @@ import {
 } from '@aiostreams/core';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 const router: Router = Router();
 
@@ -83,6 +83,13 @@ async function openMuxInput(
 
 type MuxSession = NonNullable<ReturnType<typeof muxRegistry.get>>;
 type InputRole = 'video' | 'audio';
+
+/** True when either the primary donor or the original-language secondary track needs audio transcode. */
+export function sessionUsesAudioTranscode(
+  session: Pick<MuxSession, 'audioTranscode' | 'secondaryAudio'>
+): boolean {
+  return Boolean(session.audioTranscode || session.secondaryAudio?.transcode);
+}
 
 /** At most one backup promotion per role per session (never ping-pong donors). */
 const promotedRoles = new WeakMap<object, Set<InputRole>>();
@@ -137,13 +144,13 @@ function promoteBackupAudio(
     : undefined;
   if (audioTranscode) session.audioTranscode = audioTranscode;
   else delete session.audioTranscode;
+  validatePromotedSecondaryAudio(session);
   if (session.streamMerge) {
     session.streamMerge = {
       ...session.streamMerge,
-      audioTranscode: Boolean(audioTranscode),
+      audioTranscode: sessionUsesAudioTranscode(session),
     };
   }
-  validatePromotedSecondaryAudio(session);
   markPromotion(session, 'audio');
   logger.warn(
     { sessionId, reason, filename: String(filename), role: 'audio' },
@@ -164,6 +171,12 @@ function promoteBackupVideo(
   session.videoHeaders = next.headers;
   // Secondary audio was chosen from the previous video's track list.
   delete session.secondaryAudio;
+  if (session.streamMerge) {
+    session.streamMerge = {
+      ...session.streamMerge,
+      audioTranscode: sessionUsesAudioTranscode(session),
+    };
+  }
   markPromotion(session, 'video');
   logger.warn(
     { sessionId, reason, filename: String(filename), role: 'video' },
@@ -743,8 +756,7 @@ async function ensureHlsPlaybackLease(
     sessionId,
     presetId: session.streamMerge?.presetId,
     qualityTier: session.streamMerge?.playbackQualityTier,
-    audioTranscode:
-      session.streamMerge?.audioTranscode ?? Boolean(session.audioTranscode),
+    audioTranscode: sessionUsesAudioTranscode(session),
   });
   if (!admission.ok) {
     logger.warn(
@@ -820,12 +832,24 @@ function buildSyncCacheKey(session: MuxSession): string | undefined {
  * rotated signed URL (FenixFlix audio token, Comet playback token) reuses the
  * previous index and warm segments instead of rebuilding everything cold.
  */
+const HLS_SEGMENT_READ_HIGH_WATER_MARK = 256 * 1024;
+
 function followAudioVariant(session: MuxSession): unknown[] {
   const secondary = session.secondaryAudio;
   const transcode = session.audioTranscode;
   return [
     secondary
-      ? [secondary.trackIndex, secondary.language ?? null]
+      ? [
+          secondary.trackIndex,
+          secondary.language ?? null,
+          secondary.transcode
+            ? [
+                secondary.transcode.codec,
+                secondary.transcode.bitrate,
+                secondary.transcode.channels ?? null,
+              ]
+            : null,
+        ]
       : null,
     transcode
       ? [transcode.codec, transcode.bitrate, transcode.channels ?? null]
@@ -1156,8 +1180,16 @@ export interface ActiveHlsFollowSessionSummary {
   sessionId: string;
   createdAt: number;
   lastActivityAt: number;
+  videoFilename?: string;
   audioDurationSec?: number;
   videoDurationSec?: number;
+  audioOffsetSec?: number;
+  backgroundWindow?: {
+    startIndex: number;
+    lastIndex: number;
+    nextIndex: number;
+    capped: boolean;
+  };
   requireSyncConfirm: boolean;
   audioTranscode: boolean;
   hasSecondaryAudio: boolean;
@@ -1170,18 +1202,30 @@ export function listActiveHlsFollowSessions(): ActiveHlsFollowSessionSummary[] {
   for (const [sessionId, hls] of hlsFollowSessions.entries()) {
     const session = muxRegistry.peek(sessionId);
     const stats = hls.stats();
+    const safeFilename = session?.videoFilename
+      ? basename(session.videoFilename).slice(0, 120)
+      : undefined;
     rows.push({
       sessionId,
       createdAt: session?.createdAt ?? 0,
       lastActivityAt: hlsFollowActivity.get(sessionId)?.lastActivity ?? 0,
+      ...(safeFilename ? { videoFilename: safeFilename } : {}),
       ...(session?.audioDurationSec !== undefined
         ? { audioDurationSec: session.audioDurationSec }
         : {}),
       ...(session?.videoDurationSec !== undefined
         ? { videoDurationSec: session.videoDurationSec }
         : {}),
+      ...(stats.audioOffsetSec !== undefined
+        ? { audioOffsetSec: stats.audioOffsetSec }
+        : {}),
+      ...(stats.backgroundWindow
+        ? { backgroundWindow: stats.backgroundWindow }
+        : {}),
       requireSyncConfirm: session?.requireSyncConfirm === true,
-      audioTranscode: stats.audioTranscode === true,
+      audioTranscode:
+        stats.audioTranscode === true ||
+        Boolean(session?.secondaryAudio?.transcode),
       hasSecondaryAudio: stats.hasSecondaryAudio === true,
       stats,
     });
@@ -1551,102 +1595,116 @@ router.get('/:sessionId/segment/:n.ts', async (req: Request, res: Response) => {
         // segment 1 alone (e.g. Nuvio HlsParameterSetInit on resume) or any seek
         // lets getSegment() open directly at the requested segment without wasting seg 0.
         const statsBefore = follow.stats();
-        if (segmentIndex === 0) {
-          await follow.ensureBackground();
-        }
-        const segment = await follow.getSegment(segmentIndex);
-        const segmentReadyAt = Date.now();
-        const waitMs = segmentReadyAt - requestStartedAt;
-        const statsAfter = follow.stats();
-        const cacheHit = statsAfter.cacheHits > statsBefore.cacheHits;
-        const workerRestarts =
-          statsAfter.backgroundRestarts - statsBefore.backgroundRestarts;
-        if (res.destroyed) return;
-        if (segmentIndex === 0) {
-          logger.info(
-            { sessionId, bytes: segment.size },
-            'HLS segment 0 served to player'
+        const releasePin = follow.pinSegment?.(segmentIndex) ?? (() => undefined);
+        let pinTransferred = false;
+        let segmentReadyAt = requestStartedAt;
+        try {
+          if (segmentIndex === 0) {
+            await follow.ensureBackground();
+          }
+          const segment = await follow.getSegment(segmentIndex);
+          segmentReadyAt = Date.now();
+          const waitMs = segmentReadyAt - requestStartedAt;
+          const statsAfter = follow.stats();
+          const cacheHit = statsAfter.cacheHits > statsBefore.cacheHits;
+          const workerRestarts =
+            statsAfter.backgroundRestarts - statsBefore.backgroundRestarts;
+          if (res.destroyed) return;
+          if (segmentIndex === 0) {
+            logger.info(
+              { sessionId, bytes: segment.size },
+              'HLS segment 0 served to player'
+            );
+          }
+          // HLS players fetch segments with Range: bytes=0- (full 200). A resume
+          // after an interrupted download arrives as Range: bytes=N-; ignoring
+          // it made libmpv retry the whole segment forever, so serve real 206
+          // slices for partial ranges.
+          const byteRange = parseSegmentByteRange(
+            req.headers.range,
+            segment.size
           );
-        }
-        // HLS players fetch segments with Range: bytes=0- (full 200). A resume
-        // after an interrupted download arrives as Range: bytes=N-; ignoring
-        // it made libmpv retry the whole segment forever, so serve real 206
-        // slices for partial ranges.
-        const byteRange = parseSegmentByteRange(
-          req.headers.range,
-          segment.size
-        );
-        if (byteRange === 'unsatisfiable') {
-          res
-            .status(416)
-            .set('accept-ranges', 'bytes')
-            .set('content-range', `bytes */${segment.size}`);
-          res.end();
+          if (byteRange === 'unsatisfiable') {
+            res
+              .status(416)
+              .set('accept-ranges', 'bytes')
+              .set('content-range', `bytes */${segment.size}`);
+            res.end();
+            return;
+          }
+          const partial =
+            byteRange &&
+            (byteRange.start !== 0 || byteRange.end !== segment.size - 1)
+              ? byteRange
+              : null;
+          if (partial) {
+            res
+              .status(206)
+              .set('accept-ranges', 'bytes')
+              .set(
+                'content-range',
+                `bytes ${partial.start}-${partial.end}/${segment.size}`
+              )
+              .set('content-length', String(partial.end - partial.start + 1))
+              .set('cache-control', 'public, max-age=31536000, immutable')
+              .type('video/mp2t');
+          } else {
+            res
+              .status(200)
+              .set('accept-ranges', 'bytes')
+              .set('content-length', String(segment.size))
+              .set('cache-control', 'public, max-age=31536000, immutable')
+              .type('video/mp2t');
+          }
+          const body = partial
+            ? createReadStream(segment.file, {
+                start: partial.start,
+                end: partial.end,
+                highWaterMark: HLS_SEGMENT_READ_HIGH_WATER_MARK,
+              })
+            : createReadStream(segment.file, {
+                highWaterMark: HLS_SEGMENT_READ_HIGH_WATER_MARK,
+              });
+          pinTransferred = true;
+          body.once('open', releasePin);
+          body.once('error', releasePin);
+          res.once('close', releasePin);
+          let firstByteAt: number | null = null;
+          res.on('close', () => body.destroy());
+          body.on('error', (error) =>
+            failSegment(res, sessionId, rawIndex, error)
+          );
+          // Passive per-segment timing instrumentation; never changes delivery.
+          res.once('finish', () => {
+            const totalMs = Date.now() - requestStartedAt;
+            logger.info(
+              {
+                sessionId,
+                segment: segmentIndex,
+                path: 'follow',
+                waitMs,
+                firstByteMs:
+                  firstByteAt !== null ? firstByteAt - requestStartedAt : waitMs,
+                totalMs,
+                bytes: segment.size,
+                hit: cacheHit,
+                cacheHits: statsAfter.cacheHits - statsBefore.cacheHits,
+                cacheMisses: statsAfter.cacheMisses - statsBefore.cacheMisses,
+                workerRestarts,
+                videoHost: hostOf(session.videoUrl) ?? null,
+                audioHost: hostOf(session.audioUrl) ?? null,
+              },
+              'HLS segment timing'
+            );
+          });
+          body.pipe(res);
+          body.once('data', () => {
+            if (firstByteAt === null) firstByteAt = Date.now();
+          });
           return;
+        } finally {
+          if (!pinTransferred) releasePin();
         }
-        const partial =
-          byteRange &&
-          (byteRange.start !== 0 || byteRange.end !== segment.size - 1)
-            ? byteRange
-            : null;
-        if (partial) {
-          res
-            .status(206)
-            .set('accept-ranges', 'bytes')
-            .set(
-              'content-range',
-              `bytes ${partial.start}-${partial.end}/${segment.size}`
-            )
-            .set('content-length', String(partial.end - partial.start + 1))
-            .set('cache-control', 'public, max-age=31536000, immutable')
-            .type('video/mp2t');
-        } else {
-          res
-            .status(200)
-            .set('accept-ranges', 'bytes')
-            .set('content-length', String(segment.size))
-            .set('cache-control', 'public, max-age=31536000, immutable')
-            .type('video/mp2t');
-        }
-        const body = partial
-          ? createReadStream(segment.file, {
-              start: partial.start,
-              end: partial.end,
-            })
-          : createReadStream(segment.file);
-        let firstByteAt: number | null = null;
-        res.on('close', () => body.destroy());
-        body.on('error', (error) =>
-          failSegment(res, sessionId, rawIndex, error)
-        );
-        // Passive per-segment timing instrumentation; never changes delivery.
-        res.once('finish', () => {
-          const totalMs = Date.now() - requestStartedAt;
-          logger.info(
-            {
-              sessionId,
-              segment: segmentIndex,
-              path: 'follow',
-              waitMs,
-              firstByteMs:
-                firstByteAt !== null ? firstByteAt - requestStartedAt : waitMs,
-              totalMs,
-              bytes: segment.size,
-              hit: cacheHit,
-              cacheHits: statsAfter.cacheHits - statsBefore.cacheHits,
-              cacheMisses: statsAfter.cacheMisses - statsBefore.cacheMisses,
-              workerRestarts,
-              videoHost: hostOf(session.videoUrl) ?? null,
-              audioHost: hostOf(session.audioUrl) ?? null,
-            },
-            'HLS segment timing'
-          );
-        });
-        body.pipe(res);
-        body.once('data', () => {
-          if (firstByteAt === null) firstByteAt = Date.now();
-        });
-        return;
       } catch (error) {
         if (res.destroyed) return;
         if (/wait timed out/i.test(safeError(error)) && session.videoUrl) {

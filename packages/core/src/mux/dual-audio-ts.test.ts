@@ -10,6 +10,7 @@ import path from 'node:path';
 import {
   buildAudioCodecArgs,
   buildDualAudioMappingArgs,
+  cacheKey,
   createHlsSession,
 } from './hls-session.js';
 import { settingsStore } from '../config/index.js';
@@ -18,6 +19,50 @@ import { SettingsRepository } from '../db/repositories/settings.js';
 const execFileAsync = promisify(execFile);
 
 describe('dual-audio ffmpeg mapping args', () => {
+  it('supports fallback transcode on secondary original audio and separates cache keys', () => {
+    const args = buildDualAudioMappingArgs(
+      '1:a:0',
+      undefined,
+      {
+        trackIndex: 1,
+        language: 'eng',
+        transcode: { codec: 'eac3', bitrate: '448k', channels: 6 },
+      },
+      'por'
+    );
+    assert.ok(args.includes('-c:a:0') && args.includes('copy'));
+    assert.ok(args.includes('-c:a:1') && args.includes('eac3'));
+    assert.ok(args.includes('-b:a:1') && args.includes('448k'));
+    assert.ok(args.includes('-ac:a:1') && args.includes('6'));
+    assert.ok(args.includes('-filter:a:1') && args.includes('aresample=async=1'));
+
+    const baseOpts = {
+      videoUrl: 'https://cdn.example/video.mkv',
+      audioUrl: 'https://cdn.example/audio.mkv',
+      audioTrackIndex: 0,
+      cacheRoot: '/tmp',
+      cacheMaxBytes: 1024,
+    };
+    const keyCopy = cacheKey(
+      { ...baseOpts, secondaryAudio: { trackIndex: 1, language: 'eng' } },
+      {},
+      {}
+    );
+    const keyTx = cacheKey(
+      {
+        ...baseOpts,
+        secondaryAudio: {
+          trackIndex: 1,
+          language: 'eng',
+          transcode: { codec: 'eac3', bitrate: '448k', channels: 6 },
+        },
+      },
+      {},
+      {}
+    );
+    assert.notEqual(keyCopy, keyTx);
+  });
+
   it('builds copy/transcode args and dual-audio mappings with language metadata', () => {
     assert.deepEqual(buildAudioCodecArgs(), ['-c:a', 'copy']);
     assert.deepEqual(buildAudioCodecArgs(undefined, 0), ['-c:a:0', 'copy']);

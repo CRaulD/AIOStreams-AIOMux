@@ -18,7 +18,7 @@ import {
   isSyncIncompatibleError,
   MUX_SYNC_INCOMPATIBLE_CODE,
 } from './hls-session.js';
-import { detectAvOffsetSec } from './av-sync.js';
+import { avSyncDecodeArgs, detectAvOffsetSec } from './av-sync.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
 
@@ -32,6 +32,20 @@ function hasBinary(name: string): boolean {
 }
 
 const HAVE_FFMPEG = hasBinary('ffmpeg') && hasBinary('ffprobe');
+
+describe('avSyncDecodeArgs', () => {
+  it('skips bidir frames only on coarse pass and keeps full decode for reference/fine pass', () => {
+    assert.deepEqual(avSyncDecodeArgs(4), [
+      '-flags2', 'fast', '-skip_loop_filter', 'all', '-skip_frame', 'bidir',
+    ]);
+    assert.deepEqual(avSyncDecodeArgs(24), [
+      '-flags2', 'fast', '-skip_loop_filter', 'all',
+    ]);
+    assert.deepEqual(avSyncDecodeArgs(), [
+      '-flags2', 'fast', '-skip_loop_filter', 'all',
+    ]);
+  });
+});
 
 function padForMinFile(buf: Buffer): Buffer {
   // httpReader rejects ranged files under 16 MiB as non-releases; trailing zeros after faststart moov are ignored.
