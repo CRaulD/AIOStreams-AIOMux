@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.38.1--aiomux--beta.5-blue?style=for-the-badge&logo=github" alt="Version 2.38.1-aiomux-beta.5"></a>
+  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.38.1--aiomux--beta.6-blue?style=for-the-badge&logo=github" alt="Version 2.38.1-aiomux-beta.6"></a>
   <a href="https://github.com/CRaulD/AIOStreams-AIOMux/pkgs/container/aiostreams-aiomux"><img src="https://img.shields.io/badge/registry-ghcr.io-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker image on GHCR"></a>
   <a href="https://github.com/Viren070/AIOStreams"><img src="https://img.shields.io/badge/fork%20of-AIOStreams-181717?style=for-the-badge&logo=github" alt="Fork of AIOStreams"></a>
 </p>
@@ -104,7 +104,7 @@ See [docs/AIOMux.md](docs/AIOMux.md) for screenshots, behavior details and tunin
 The published image already contains everything AIOMux needs (`ffmpeg` and `ffprobe`
 included) and is built for `linux/amd64` and `linux/arm64`.
 
-The sample `compose.yaml` is pinned to the latest tagged release (`v2.38.1-aiomux-beta.5`).
+The sample `compose.yaml` is pinned to the latest tagged release (`v2.38.1-aiomux-beta.6`).
 Changes on the `aiomux` branch that have not been tagged yet are not part of the quick start.
 
 **Requirements**
@@ -180,7 +180,7 @@ docker compose up -d
 
 | Tag | Meaning |
 | --- | --- |
-| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.5` | Latest tagged release (pinned in the sample `compose.yaml`). |
+| `ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.6` | Latest tagged release (pinned in the sample `compose.yaml`). |
 | `ghcr.io/crauld/aiostreams-aiomux:latest` | Latest stable release (published when a stable tag is created). |
 | `ghcr.io/crauld/aiostreams-aiomux:edge` | Manual development build, not a release; not recommended for regular use. |
 | `ghcr.io/crauld/aiostreams-aiomux:sha-<short>` | Build for a specific commit (release or development). |
