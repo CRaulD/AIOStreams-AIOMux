@@ -332,6 +332,7 @@ const bucketSummary = (bucket: MergeBucket | undefined) => {
 };
 
 function hlsSummary(preset: StreamMergePreset): string {
+  if (preset.mode === 'client') return 'Client (audioUrl · PoC)';
   const hls = preset.hls ?? defaultHls();
   if (hls.profile === 'default') return 'Server HLS defaults';
   if (hls.profile === 'custom') {
@@ -444,8 +445,12 @@ export function StreamMergeCard() {
         next.presets = [legacyPresetFrom(next)];
       }
       mutate(next);
-      // Playback is always server-side HLS; older presets are upgraded on edit.
-      for (const preset of next.presets) preset.mode = 'hls';
+      // Upgrade only legacy server mode; keep explicit client (audioUrl) mode.
+      for (const preset of next.presets) {
+        if (preset.mode !== 'hls' && preset.mode !== 'client') {
+          preset.mode = 'hls';
+        }
+      }
       syncLegacyMirror(next);
       return { ...prev, streamMerge: next };
     });
@@ -732,6 +737,64 @@ export function StreamMergeCard() {
           {parsed.sub === 'hls' && (
             <>
               <SettingsCard
+                title="Playback mode"
+                description="Choose server-side HLS or direct client-side audioUrl pairing (requires a compatible player such as the NuvioTV PoC fork)."
+              >
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        key: 'hls' as const,
+                        label: 'HLS (server)',
+                        description:
+                          'Server-side follow-seek HLS VOD muxing. Works on any player.',
+                      },
+                      {
+                        key: 'client' as const,
+                        label: 'Client (audioUrl · PoC)',
+                        description:
+                          'Sends direct video URL + behaviorHints.audioUrl to the player with zero server video bandwidth.',
+                      },
+                    ] as const
+                  ).map((option) => {
+                    const active = (preset.mode ?? 'hls') === option.key;
+                    return (
+                      <button
+                        key={option.key}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() =>
+                          updatePreset(preset.id, (draft) => {
+                            draft.mode = option.key;
+                          })
+                        }
+                        className={cn(
+                          'flex flex-col gap-1 rounded-[--radius-md] border p-3 text-left transition-colors',
+                          active
+                            ? 'border-[--brand] bg-brand-500/10'
+                            : 'border-[--border] bg-gray-950/30 hover:border-[--muted]'
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'text-sm font-medium',
+                            active ? 'text-[--brand]' : 'text-white'
+                          )}
+                        >
+                          {option.label}
+                        </span>
+                        <span className="text-xs text-[--muted]">
+                          {option.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </SettingsCard>
+
+              {preset.mode !== 'client' && (
+              <>
+              <SettingsCard
                 title="Playback profile"
                 description="Choose how this preset serves HLS playback. Server-wide cache limits, cache location and cleanup remain controlled by the server."
               >
@@ -889,6 +952,8 @@ export function StreamMergeCard() {
                     />
                   </div>
                 </SettingsCard>
+              )}
+              </>
               )}
             </>
           )}

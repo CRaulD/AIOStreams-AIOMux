@@ -129,12 +129,17 @@ export function migrateStreamMergePresets(config: any): boolean {
     changed = true;
   }
   for (const preset of streamMerge.presets) {
-    if (preset && typeof preset === 'object' && preset.mode !== 'hls') {
+    if (
+      preset &&
+      typeof preset === 'object' &&
+      preset.mode !== 'hls' &&
+      preset.mode !== 'client'
+    ) {
       preset.mode = 'hls';
       changed = true;
     }
   }
-  if (streamMerge.mode !== 'hls') {
+  if (streamMerge.mode !== 'hls' && streamMerge.mode !== 'client') {
     streamMerge.mode = 'hls';
     changed = true;
   }

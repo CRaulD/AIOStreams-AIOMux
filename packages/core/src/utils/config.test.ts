@@ -79,14 +79,14 @@ describe('applyMigrations AIOMux presets', () => {
     assert.deepEqual(config.streamMerge.videoAddons, ['27a']);
   });
 
-  it('fills an empty presets list and upgrades legacy modes to HLS', () => {
+  it('fills an empty presets list and upgrades legacy server mode while preserving client mode', () => {
     const empty: any = {
       streamMerge: { enabled: true, mode: 'client', presets: [] },
     };
     applyMigrations(empty);
     assert.equal(empty.streamMerge.presets.length, 1);
     assert.equal(empty.streamMerge.presets[0].mode, 'hls');
-    assert.equal(empty.streamMerge.mode, 'hls');
+    assert.equal(empty.streamMerge.mode, 'client');
 
     const existing: any = {
       streamMerge: {
@@ -94,12 +94,12 @@ describe('applyMigrations AIOMux presets', () => {
         mode: 'server',
         presets: [
           { id: 'a', name: 'A', enabled: true, mode: 'client' },
-          { id: 'b', name: 'B', enabled: false, mode: 'hls' },
+          { id: 'b', name: 'B', enabled: false, mode: 'server' },
         ],
       },
     };
     applyMigrations(existing);
-    assert.equal(existing.streamMerge.presets[0].mode, 'hls');
+    assert.equal(existing.streamMerge.presets[0].mode, 'client');
     assert.equal(existing.streamMerge.presets[1].mode, 'hls');
     assert.equal(existing.streamMerge.mode, 'hls');
   });
