@@ -588,4 +588,19 @@ describe('extractMkvIndex', () => {
       assert.equal(server.stats.requests.length, 0);
     });
   });
+
+  it('rejects a Segment with more than 512 top-level Void elements before SeekHead', async () => {
+    const ebmlHeader = ebml(Buffer.from('1a45dfa3', 'hex'), Buffer.alloc(0));
+    const voidEl = Buffer.from([0xec, 0x80]); // Void (0xEC), size 0
+    const segmentPayload = Buffer.concat(Array.from({ length: 515 }, () => voidEl));
+    const segment = ebml(Buffer.from('18538067', 'hex'), segmentPayload);
+    const file = join(dir!, 'many-voids.mkv');
+    writeFileSync(file, Buffer.concat([ebmlHeader, segment]));
+    await withServer(file, false, async (server) => {
+      await assert.rejects(
+        extractMkvIndex(server.url),
+        /exceeds 512 top-level elements/i
+      );
+    });
+  });
 });

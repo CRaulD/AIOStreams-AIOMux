@@ -512,7 +512,12 @@ async function findMoov(
   let moov: Mp4Box | null = null;
   let mdat: Mp4Box | null = null;
   let cursor = 0;
+  const MAX_TOP_LEVEL_BOXES = 512;
+  let boxCount = 0;
   while (cursor < reader.size) {
+    if (++boxCount > MAX_TOP_LEVEL_BOXES) {
+      throw new Error(`MP4 exceeds ${MAX_TOP_LEVEL_BOXES} top-level boxes before moov`);
+    }
     const box = await reader.header(cursor);
     if (box.end <= cursor) throw new Error('top-level box made no progress');
     if (box.type === 'moov') {

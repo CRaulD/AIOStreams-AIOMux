@@ -1655,3 +1655,95 @@ it(
     await closeAllHlsSessions();
   }
 );
+
+it('returns 404 JSON for missing or expired mux sessions', async () => {
+  const res = await fetch(`${baseUrl}/does-not-exist/index.m3u8`);
+  assert.equal(res.status, 404);
+  assert.deepEqual(await res.json(), {
+    error: 'Mux session not found or expired',
+  });
+});
+
+it(
+  'does not double-count ?warm=1 request lease when playback promotes during waitForWarmOpen',
+  { timeout: 60_000 },
+  async (t) => {
+    const { capacityGuard, resetCapacityGuardForTesting } = await import(
+      '@aiostreams/core'
+    );
+    const prevGuard = process.env.AIOMUX_GUARD_ENABLED;
+    t.after(async () => {
+      if (prevGuard === undefined) delete process.env.AIOMUX_GUARD_ENABLED;
+      else process.env.AIOMUX_GUARD_ENABLED = prevGuard;
+      resetCapacityGuardForTesting();
+      await closeAllHlsSessions();
+    });
+    process.env.AIOMUX_GUARD_ENABLED = '1';
+    capacityGuard.setNowForTesting(5_000_000);
+    // Tight CPU budget: fits 1 balanced lease (1.2 + 0.22 = 1.42 <= 1.6), rejects 2 (1.64 > 1.6).
+    capacityGuard.setProbeForTesting({
+      ts: 1_000_000,
+      source: 'cgroup-v1',
+      cpuCores: 2,
+      cpuUsageCores: 1.2,
+      memoryTotalBytes: 12 * 1024 ** 3,
+      memoryUsedBytes: 1 * 1024 ** 3,
+      memoryCacheBytes: 512 * 1024 ** 2,
+      memoryAvailableBytes: 11 * 1024 ** 3,
+      memoryBaselineBytes: 300 * 1024 ** 2,
+      diskTotalBytes: 97 * 1024 ** 3,
+      diskFreeBytes: 56 * 1024 ** 3,
+      bandwidthMbps: null,
+      ffmpegAvailable: true,
+      oomKillCount: 0,
+      recentOom: false,
+      oomCounterStatus: 'available',
+      oomDetectedAt: null,
+      oomCooldownMs: 10 * 60 * 1000,
+    });
+    const id = muxRegistry.createPending(
+      Promise.resolve(pairForOrigin()),
+      true,
+      presetSnapshot({
+        id: 'balanced-warm',
+        name: 'Balanced',
+        hls: { profile: 'balanced' },
+      })
+    );
+    const [warmRes, playerRes] = await Promise.all([
+      fetch(`${baseUrl}/${id}/index.m3u8?warm=1`),
+      sleep(5).then(() => fetch(`${baseUrl}/${id}/index.m3u8`)),
+    ]);
+    assert.equal(warmRes.status, 204);
+    assert.equal(playerRes.status, 200);
+    assert.match(await playerRes.text(), /#EXTM3U/);
+    assert.equal(capacityGuard.snapshot().live.playbackSessions, 1);
+  }
+);
+
+it('rate-limits /mux requests with 429 when enabled', async (t) => {
+  const { resetMuxRateLimitForTesting } = await import('./mux.js');
+  const prevTest = process.env.MUX_RATE_LIMIT_TEST;
+  const prevMax = process.env.MUX_RATE_LIMIT_MAX;
+  t.after(() => {
+    if (prevTest === undefined) delete process.env.MUX_RATE_LIMIT_TEST;
+    else process.env.MUX_RATE_LIMIT_TEST = prevTest;
+    if (prevMax === undefined) delete process.env.MUX_RATE_LIMIT_MAX;
+    else process.env.MUX_RATE_LIMIT_MAX = prevMax;
+    resetMuxRateLimitForTesting();
+  });
+  process.env.MUX_RATE_LIMIT_TEST = '1';
+  process.env.MUX_RATE_LIMIT_MAX = '2';
+  resetMuxRateLimitForTesting();
+
+  const r1 = await fetch(`${baseUrl}/does-not-exist-1/index.m3u8`);
+  const r2 = await fetch(`${baseUrl}/does-not-exist-2/index.m3u8`);
+  const r3 = await fetch(`${baseUrl}/does-not-exist-3/index.m3u8`);
+  assert.equal(r1.status, 404);
+  assert.equal(r2.status, 404);
+  assert.equal(r3.status, 429);
+  assert.ok(Number(r3.headers.get('retry-after')) >= 1);
+  const body = (await r3.json()) as { code?: string; retryable?: boolean };
+  assert.equal(body.code, 'RATE_LIMITED');
+  assert.equal(body.retryable, true);
+});

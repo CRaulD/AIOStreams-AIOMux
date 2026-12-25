@@ -4,7 +4,7 @@ import {
   deferSlowVideoOrigin,
   extractHlsVideoIndex,
   isHttpMuxUrl,
-  makeUrlLogSafe,
+  muxSafeLogUrl,
   muxRegistry,
   openProbedInput,
   resolveAudioTranscode,
@@ -43,15 +43,67 @@ const router: Router = Router();
 
 const logger = createLogger('mux');
 
+const MUX_RATE_WINDOW_MS = 60_000;
+const MUX_RATE_DEFAULT_MAX = 600;
+const MUX_RATE_MAX_KEYS = 4_096;
+const muxRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function muxRateLimitMax(): number {
+  const raw = Number(process.env.MUX_RATE_LIMIT_MAX);
+  return Number.isFinite(raw) && raw > 0
+    ? Math.floor(raw)
+    : MUX_RATE_DEFAULT_MAX;
+}
+
+/** Test hook: clear per-IP /mux rate-limit buckets. */
+export function resetMuxRateLimitForTesting(): void {
+  muxRateBuckets.clear();
+}
+
+router.use((req: Request, res: Response, next) => {
+  if (
+    process.env.NODE_ENV === 'test' &&
+    process.env.MUX_RATE_LIMIT_TEST !== '1'
+  ) {
+    next();
+    return;
+  }
+  const now = Date.now();
+  const key = req.requestIp || req.userIp || req.ip || 'unknown';
+  let bucket = muxRateBuckets.get(key);
+  if (!bucket || now >= bucket.resetAt) {
+    if (muxRateBuckets.size >= MUX_RATE_MAX_KEYS) {
+      for (const [k, b] of muxRateBuckets) {
+        if (now >= b.resetAt) muxRateBuckets.delete(k);
+      }
+      if (muxRateBuckets.size >= MUX_RATE_MAX_KEYS) {
+        const oldest = muxRateBuckets.keys().next().value;
+        if (oldest !== undefined) muxRateBuckets.delete(oldest);
+      }
+    }
+    bucket = { count: 0, resetAt: now + MUX_RATE_WINDOW_MS };
+    muxRateBuckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  if (bucket.count > muxRateLimitMax()) {
+    const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    res
+      .status(429)
+      .set('retry-after', String(retryAfterSec))
+      .json({
+        error: 'Too many requests',
+        code: 'RATE_LIMITED',
+        retryable: true,
+      });
+    return;
+  }
+  next();
+});
+
 /** Addon URLs carry signatures, tokens, or Basic Auth; never log them raw. */
 function masked(url: string): string {
   try {
-    const u = new URL(url);
-    u.username = '';
-    u.password = '';
-    u.search = '';
-    u.hash = '';
-    return makeUrlLogSafe(u.toString());
+    return muxSafeLogUrl(new URL(url).toString());
   } catch {
     return '<unparseable url>';
   }
@@ -352,6 +404,10 @@ async function resolveRouteSession(
   const sessionId = String(req.params.sessionId);
   let session = muxRegistry.get(sessionId);
   if (!session) {
+    logger.info(
+      { sessionId, path: req.path },
+      'Mux session not found or expired'
+    );
     res.status(404).json({ error: 'Mux session not found or expired' });
     return null;
   }
@@ -464,7 +520,7 @@ async function withHlsInput<T>(
       hlsIndex.segments,
       headers,
       (proxy) => consume(proxy.windowUrl(0, hlsIndex.segments.length - 1)),
-      { timeoutMs: 25_000 }
+      { timeoutMs: 25_000, playlistOrigin: hlsIndex.mediaUrl }
     );
   }
   return withLoopbackUrl(input.file, consume, input.sequential);
@@ -735,6 +791,15 @@ const hlsFollowKnown = new Set<string>();
  * a separate load, so a card selection never masquerades as a playback.
  */
 const hlsPlaybackLeases = new Map<string, CapacityLease>();
+/** Active ?warm=1 request leases by sessionId so playback promotion releases them first. */
+const hlsWarmLeases = new Map<string, Set<() => void>>();
+
+function releaseHlsWarmLeases(sessionId: string): void {
+  const releases = hlsWarmLeases.get(sessionId);
+  if (!releases) return;
+  hlsWarmLeases.delete(sessionId);
+  for (const release of releases) release();
+}
 
 function releaseHlsPlaybackLease(sessionId: string): void {
   const lease = hlsPlaybackLeases.get(sessionId);
@@ -751,6 +816,8 @@ async function ensureHlsPlaybackLease(
   const closing = hlsFollowClosures.get(sessionId);
   if (closing) await closing.catch(() => undefined);
   if (hlsPlaybackLeases.has(sessionId)) return { ok: true };
+  // Never double-count an active ?warm=1 request lease for the same session.
+  releaseHlsWarmLeases(sessionId);
   const admission = capacityGuard.acquirePlayback(session.streamMerge?.preset, {
     kind: 'session',
     sessionId,
@@ -1084,6 +1151,7 @@ function closeHlsSession(sessionId: string): Promise<void> {
     if (hlsFollowClosures.get(sessionId) === closing) {
       hlsFollowClosures.delete(sessionId);
     }
+    releaseHlsWarmLeases(sessionId);
     releaseHlsPlaybackLease(sessionId);
     const activity = hlsFollowActivity.get(sessionId);
     if (!activity || activity.inFlight === 0) {
@@ -1249,6 +1317,9 @@ export async function closeAllHlsSessions(): Promise<void> {
   const pending = [...hlsFollowOpening.values()];
   if (pending.length === 0) {
     await Promise.allSettled([...hlsFollowClosures.values()]);
+    for (const sessionId of [...hlsWarmLeases.keys()]) {
+      releaseHlsWarmLeases(sessionId);
+    }
     for (const sessionId of [...hlsPlaybackLeases.keys()]) {
       releaseHlsPlaybackLease(sessionId);
     }
@@ -1267,6 +1338,9 @@ export async function closeAllHlsSessions(): Promise<void> {
     )
   );
   await Promise.allSettled([...hlsFollowClosures.values()]);
+  for (const sessionId of [...hlsWarmLeases.keys()]) {
+    releaseHlsWarmLeases(sessionId);
+  }
   for (const sessionId of [...hlsPlaybackLeases.keys()]) {
     releaseHlsPlaybackLease(sessionId);
   }
@@ -1422,6 +1496,7 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
     !warmOnly &&
     !hlsFollowSessions.has(sessionId) &&
     hlsFollowOpening.has(sessionId);
+  let releaseWarmLease: (() => void) | undefined;
   if (warmOnly) {
     // Warm preload is listing-side work: hold a request lease only while the
     // preload runs, never a session lease for the whole idle-close window.
@@ -1438,7 +1513,24 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
       sendCapacityDenial(res, sessionId, admission);
       return;
     }
-    const release = () => capacityGuard.release(admission.lease);
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      const set = hlsWarmLeases.get(sessionId);
+      if (set) {
+        set.delete(release);
+        if (set.size === 0) hlsWarmLeases.delete(sessionId);
+      }
+      capacityGuard.release(admission.lease);
+    };
+    let set = hlsWarmLeases.get(sessionId);
+    if (!set) {
+      set = new Set();
+      hlsWarmLeases.set(sessionId, set);
+    }
+    set.add(release);
+    releaseWarmLease = release;
     res.once('close', release);
     res.once('finish', release);
   } else if (!waitForWarmOpen) {
@@ -1466,6 +1558,7 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
     if (abort.signal.aborted) return;
     if (warmOnly) {
       if (!follow) await getHlsIndex(session, abort.signal);
+      releaseWarmLease?.();
       if (!abort.signal.aborted) res.status(204).end();
       return;
     }
@@ -1509,6 +1602,7 @@ router.get('/:sessionId/index.m3u8', async (req: Request, res: Response) => {
   } catch (error) {
     hlsError(res, sessionId, error, 'playlist indexing');
   } finally {
+    releaseWarmLease?.();
     res.removeListener('close', onClientClose);
   }
 });

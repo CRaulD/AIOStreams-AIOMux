@@ -11,6 +11,13 @@ import { makeRequest } from '../utils/http/request.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
+const MAX_HLS_SEGMENTS = 20_000;
+const MAX_HLS_ASSETS = 2_000;
+const SENSITIVE_CROSS_ORIGIN_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+]);
 const DRM_KEY_RE =
   /METHOD\s*=\s*SAMPLE-AES|KEYFORMAT\s*=\s*"[^"]*(?:widevine|streamingkeydelivery|playready|urn:uuid:)/i;
 
@@ -40,17 +47,26 @@ export interface HlsVideoIndexOptions {
   signal?: AbortSignal;
 }
 
+function safeOrigin(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveUri(raw: string, baseUrl: string): string {
-  return new URL(raw.trim(), baseUrl).toString();
+  const parsed = new URL(raw.trim(), baseUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`HLS playlist URI must use http(s): ${parsed.protocol}`);
+  }
+  return parsed.toString();
 }
 
 function rewriteQuotedUri(line: string, baseUrl: string): string {
   return line.replace(/URI="([^"]+)"/i, (_match, uri: string) => {
-    try {
-      return `URI="${resolveUri(uri, baseUrl)}"`;
-    } catch {
-      return `URI="${uri}"`;
-    }
+    return `URI="${resolveUri(uri, baseUrl)}"`;
   });
 }
 
@@ -275,6 +291,11 @@ export async function extractHlsVideoIndex(
     const end = cursor + pendingDuration;
     cursor = end;
     if (pendingDuration > maxDuration) maxDuration = pendingDuration;
+    if (segments.length >= MAX_HLS_SEGMENTS) {
+      throw new Error(
+        `HLS video playlist exceeds ${MAX_HLS_SEGMENTS} segments`
+      );
+    }
     segments.push({
       index: segments.length,
       start,
@@ -387,6 +408,8 @@ export interface HlsVideoProxy {
 
 export interface HlsVideoProxyOptions {
   timeoutMs?: number;
+  /** Origin of the media playlist; sensitive headers are stripped for other origins. */
+  playlistOrigin?: string;
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -407,11 +430,27 @@ async function proxyUpstream(
   forwardRange: string | undefined,
   timeoutMs: number,
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  allowedOrigin?: string
 ): Promise<void> {
+  if (!/^https?:\/\//i.test(upstreamUrl)) {
+    res.writeHead(400).end();
+    return;
+  }
   const abort = new AbortController();
   res.once('close', () => abort.abort());
-  const headers: Record<string, string> = { ...baseHeaders };
+  const upstreamOrigin = safeOrigin(upstreamUrl);
+  const stripSensitive =
+    Boolean(allowedOrigin) &&
+    Boolean(upstreamOrigin) &&
+    upstreamOrigin !== allowedOrigin;
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(baseHeaders)) {
+    if (stripSensitive && SENSITIVE_CROSS_ORIGIN_HEADERS.has(key.toLowerCase())) {
+      continue;
+    }
+    headers[key] = value;
+  }
   if (forwardRange) headers.Range = forwardRange;
 
   let response: Awaited<ReturnType<typeof makeRequest>> | undefined;
@@ -493,6 +532,9 @@ export async function withHlsVideoProxy<T>(
   options: HlsVideoProxyOptions = {}
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? 25_000;
+  const allowedOrigin = options.playlistOrigin
+    ? (safeOrigin(options.playlistOrigin) ?? options.playlistOrigin)
+    : safeOrigin(segments[0]?.url);
   const token = randomBytes(12).toString('hex');
   const assetIds = new Map<string, { id: string; ext: string }>();
   const assetUrls = new Map<string, string>();
@@ -501,6 +543,9 @@ export async function withHlsVideoProxy<T>(
   const registerAsset = (url: string, kind: 'map' | 'key'): string => {
     const existing = assetIds.get(url);
     if (existing) return `${existing.id}.${existing.ext}`;
+    if (assetUrls.size >= MAX_HLS_ASSETS) {
+      throw new Error(`HLS proxy exceeds ${MAX_HLS_ASSETS} assets`);
+    }
     const id = String(nextAsset++);
     const ext = kind === 'map' ? 'mp4' : 'key';
     assetIds.set(url, { id, ext });
@@ -565,7 +610,15 @@ export async function withHlsVideoProxy<T>(
       }
       const forwardRange =
         seg.byteRange && req.headers.range ? req.headers.range : undefined;
-      proxyUpstream(seg.url, headers, forwardRange, timeoutMs, req, res).catch(
+      proxyUpstream(
+        seg.url,
+        headers,
+        forwardRange,
+        timeoutMs,
+        req,
+        res,
+        allowedOrigin
+      ).catch(
         () => {
           if (res.headersSent) res.destroy();
           else res.writeHead(502).end();
@@ -590,7 +643,8 @@ export async function withHlsVideoProxy<T>(
         forwardRange,
         timeoutMs,
         req,
-        res
+        res,
+        allowedOrigin
       ).catch(() => {
         if (res.headersSent) res.destroy();
         else res.writeHead(502).end();

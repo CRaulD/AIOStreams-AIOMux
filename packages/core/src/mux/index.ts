@@ -515,6 +515,30 @@ function isSensitivePathSegment(segment: string): boolean {
   return segment.length >= 24 && /^[A-Za-z0-9._~-]+$/.test(segment);
 }
 
+/**
+ * Mux-specific URL log redaction: strips userinfo/query/hash and masks
+ * sensitive path segments (including dotted tokens like `rsl.<token>` or JWTs)
+ * without altering the shared `makeUrlLogSafe` helper.
+ */
+export function muxSafeLogUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    const maskedPathname = parsed.pathname
+      .split('/')
+      .map((segment) =>
+        isSensitivePathSegment(segment) ? '[redacted]' : segment
+      )
+      .join('/');
+    return `${parsed.origin}${maskedPathname}`;
+  } catch {
+    return makeUrlLogSafe(url);
+  }
+}
+
 /** The pathname alone, with opaque token components masked independent of log flags. */
 function sanitizeLogUrl(url: string | undefined): string | null {
   if (!url) return null;
@@ -1432,7 +1456,7 @@ async function storedProbeMediaInfo(
   } catch (err) {
     logger.debug(
       {
-        url: url ? makeUrlLogSafe(url) : undefined,
+        url: url ? muxSafeLogUrl(url) : undefined,
         err: (err as Error)?.message,
       },
       'stored media info lookup failed; probing with ffprobe'
@@ -1456,7 +1480,7 @@ function writeProbeMediaInfo(
     } catch (err) {
       logger.debug(
         {
-          url: stream.url ? makeUrlLogSafe(stream.url) : undefined,
+          url: stream.url ? muxSafeLogUrl(stream.url) : undefined,
           err: (err as Error)?.message,
         },
         'could not store AIOMux probe in media info'
@@ -1645,7 +1669,7 @@ async function probeRealResolution(
               undefined,
               true
             ),
-          { timeoutMs: probeTimeoutMs }
+          { timeoutMs: probeTimeoutMs, playlistOrigin: hlsIndex.mediaUrl }
         ).then((info) =>
           info ? { ...info, duration: hlsIndex.duration } : undefined
         )
@@ -1696,7 +1720,7 @@ async function probeRealResolution(
     );
     mergeSnapshot(url, { probeFailed: reason });
     logger.debug(
-      { url: makeUrlLogSafe(url), reason },
+      { url: muxSafeLogUrl(url), reason },
       'selectMuxPair: video probe failed, candidate rejected'
     );
     if (parentSignal?.aborted) throw error;
@@ -2168,7 +2192,7 @@ async function selectVideoWithProbe(
         if (reason) {
           failures.push({
             filename: s.filename,
-            url: makeUrlLogSafe(s.url!),
+            url: muxSafeLogUrl(s.url!),
             reason,
             kind,
           });
@@ -2176,7 +2200,7 @@ async function selectVideoWithProbe(
         logger.debug(
           {
             filename: s.filename,
-            url: makeUrlLogSafe(s.url!),
+            url: muxSafeLogUrl(s.url!),
             namedResolution: namedResolution(s),
             probedResolution: real,
             size: s.size,
@@ -2210,7 +2234,7 @@ async function selectVideoWithProbe(
       logger.debug(
         {
           filename: winner.filename,
-          url: makeUrlLogSafe(winner.url!),
+          url: muxSafeLogUrl(winner.url!),
           probedResolution: candidates[0].real,
         },
         'selectMuxPair: video winner after probe'
@@ -2362,7 +2386,7 @@ async function selectVideoWithProbeBestOfBoth(
       if (reason) {
         failures.push({
           filename: s.filename,
-          url: makeUrlLogSafe(s.url!),
+          url: muxSafeLogUrl(s.url!),
           reason,
           kind,
         });
@@ -2370,7 +2394,7 @@ async function selectVideoWithProbeBestOfBoth(
       logger.debug(
         {
           filename: s.filename,
-          url: makeUrlLogSafe(s.url!),
+          url: muxSafeLogUrl(s.url!),
           namedResolution: namedResolution(s),
           probedResolution: real,
           size: s.size,
@@ -2396,7 +2420,7 @@ async function selectVideoWithProbeBestOfBoth(
       logger.debug(
         {
           filename: winner.stream.filename,
-          url: makeUrlLogSafe(winner.stream.url!),
+          url: muxSafeLogUrl(winner.stream.url!),
           probedResolution: winner.real,
           realBitrate: realVideoBitrate(winner.stream),
         },
@@ -3258,7 +3282,7 @@ async function probeAudioTrackIndex(
       });
       logger.info(
         {
-          url: makeUrlLogSafe(url),
+          url: muxSafeLogUrl(url),
           audioTracks: audios.map((track) => ({
             index: track.index,
             language: track.language ?? null,
@@ -3539,7 +3563,7 @@ export async function selectMuxPairAsync(
       logger.info(
         {
           attempt: attemptIndex + 1,
-          excludedVideoUrl: makeUrlLogSafe(attemptInfo.videoUrl),
+          excludedVideoUrl: muxSafeLogUrl(attemptInfo.videoUrl),
           reason: attemptInfo.retryReason,
           preferredAudioDurationSec: preferredAudioDurationSec
             ? Math.round(preferredAudioDurationSec * 100) / 100
@@ -4093,7 +4117,7 @@ async function selectMuxPairWithProbe(
         : undefined;
       logger.debug(
         {
-          videoUrl: makeUrlLogSafe(video.url!),
+          videoUrl: muxSafeLogUrl(video.url!),
           videoFilename: video.filename,
           audioTrackIndex: selfAudio.result.index,
           audioLanguage: selfAudio.result.language,
@@ -4744,7 +4768,7 @@ async function selectMuxPairWithProbe(
         {
           reason: 'duration_mismatch_video_fallback',
           filename: alternate.stream.filename,
-          url: makeUrlLogSafe(alternate.stream.url!),
+          url: muxSafeLogUrl(alternate.stream.url!),
           audioDurationSec: Math.round(audioSec * 100) / 100,
           previousVideoDurationSec: Math.round(videoDurationSec * 100) / 100,
           candidateDurationSec: Math.round(alternate.durationSec * 100) / 100,
@@ -4786,24 +4810,24 @@ async function selectMuxPairWithProbe(
     if (settled.status === 'rejected') {
       const reason = settled.reason instanceof AudioTrackProbeError ? settled.reason.reason : 'probe_failed';
       recordAudioCircuitOnce(audio, reason);
-      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason, kind: reason });
+      audioFailures.push({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), reason, kind: reason });
       diag.audio(audio, undefined);
-      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason }, 'selectMuxPairAsync: audio candidate rejected');
+      logger.warn({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), reason }, 'selectMuxPairAsync: audio candidate rejected');
       return { accepted: false };
     }
     const audioTrack = settled.value;
     if (!audioTrack.hasAudio) {
       recordAudioCircuitOnce(audio, 'no_audio_track');
-      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_audio_track' });
+      audioFailures.push({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), reason: 'no_audio_track' });
       diag.audio(audio, audioTrack);
-      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_audio_track' }, 'selectMuxPairAsync: audio candidate rejected');
+      logger.warn({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), reason: 'no_audio_track' }, 'selectMuxPairAsync: audio candidate rejected');
       return { accepted: false };
     }
     if (audioTrack.index === null || audioTrack.language === null) {
       recordAudioCircuitOnce(audio, null);
-      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'no_matching_language' });
+      audioFailures.push({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), reason: 'no_matching_language' });
       diag.audio(audio, audioTrack);
-      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), preferred, reason: 'no_matching_language' }, 'selectMuxPairAsync: audio candidate rejected');
+      logger.warn({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), preferred, reason: 'no_matching_language' }, 'selectMuxPairAsync: audio candidate rejected');
       return { accepted: false };
     }
     if (
@@ -4815,14 +4839,14 @@ async function selectMuxPairWithProbe(
       recordAudioCircuitOnce(audio, null);
       audioFailures.push({
         filename: audio.filename,
-        url: makeUrlLogSafe(audio.url!),
+        url: muxSafeLogUrl(audio.url!),
         reason: 'incompatible_audio_codec',
       });
       diag.audio(audio, audioTrack, 'incompatible_audio_codec');
       logger.warn(
         {
           filename: audio.filename,
-          url: makeUrlLogSafe(audio.url!),
+          url: muxSafeLogUrl(audio.url!),
           codec: audioTrack.quality.codec,
           reason: 'incompatible_audio_codec',
         },
@@ -4840,12 +4864,12 @@ async function selectMuxPairWithProbe(
       )
     ) {
       recordAudioCircuitOnce(audio, null);
-      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'fps_mismatch' });
+      audioFailures.push({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), reason: 'fps_mismatch' });
       diag.audio(audio, audioTrack, 'fps_mismatch');
       logger.warn(
         {
           filename: audio.filename,
-          url: makeUrlLogSafe(audio.url!),
+          url: muxSafeLogUrl(audio.url!),
           videoFps: videoFps !== undefined ? Math.round(videoFps * 1000) / 1000 : undefined,
           audioSourceFps:
             audioTrack.sourceFps !== undefined
@@ -4860,9 +4884,9 @@ async function selectMuxPairWithProbe(
     const durationDiff = exceedsAudioDurationLimit(audioDurationSec, videoDurationSec, Boolean(audioTrack.assumed));
     if (durationDiff !== null) {
       recordAudioCircuitOnce(audio, null);
-      audioFailures.push({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), reason: 'duration_mismatch' });
+      audioFailures.push({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), reason: 'duration_mismatch' });
       diag.audio(audio, audioTrack, 'duration_mismatch');
-      logger.warn({ filename: audio.filename, url: makeUrlLogSafe(audio.url!), videoDurationSec: videoDurationSec !== undefined ? Math.round(videoDurationSec * 100) / 100 : undefined, audioDurationSec: audioDurationSec !== undefined ? Math.round(audioDurationSec * 100) / 100 : undefined, durationDiffSec: Math.round(durationDiff * 100) / 100, assumedUnlabelled: Boolean(audioTrack.assumed), reason: 'duration_mismatch' }, 'selectMuxPairAsync: audio candidate rejected');
+      logger.warn({ filename: audio.filename, url: muxSafeLogUrl(audio.url!), videoDurationSec: videoDurationSec !== undefined ? Math.round(videoDurationSec * 100) / 100 : undefined, audioDurationSec: audioDurationSec !== undefined ? Math.round(audioDurationSec * 100) / 100 : undefined, durationDiffSec: Math.round(durationDiff * 100) / 100, assumedUnlabelled: Boolean(audioTrack.assumed), reason: 'duration_mismatch' }, 'selectMuxPairAsync: audio candidate rejected');
       return { accepted: false };
     }
     recordAudioCircuitOnce(audio, null);
@@ -4895,7 +4919,7 @@ async function selectMuxPairWithProbe(
       );
     }
     const backupAudios = collectBackupAudios(audio.url!, confirmedAudios, videoDurationSec);
-    logger.debug({ videoUrl: makeUrlLogSafe(selectedVideo.url!), videoFilename: selectedVideo.filename, audioUrl: makeUrlLogSafe(audio.url!), audioFilename: audio.filename, audioTrackIndex: audioTrack.index, audioLanguage: audioTrack.language, audioTrackLanguages: audioTrack.languages, audioDiagnostic: audioTrack.assumed ? 'assumed_unlabelled' : 'confirmed', ...(details ? { audioCodec: details.codec, audioChannels: details.channelLabel, audioAtmos: details.atmos } : {}), ...(videoDurationSec !== undefined ? { videoDurationSec: Math.round(videoDurationSec * 100) / 100 } : {}), ...(audioDurationSec !== undefined ? { audioDurationSec: Math.round(audioDurationSec * 100) / 100 } : {}), ...(videoDurationSec !== undefined && audioDurationSec !== undefined ? { durationDiffSec: Math.round(Math.abs(videoDurationSec - audioDurationSec) * 100) / 100 } : {}), backupAudiosCount: backupAudios.length }, 'selectMuxPairAsync: mux pair selected: video + audio track');
+    logger.debug({ videoUrl: muxSafeLogUrl(selectedVideo.url!), videoFilename: selectedVideo.filename, audioUrl: muxSafeLogUrl(audio.url!), audioFilename: audio.filename, audioTrackIndex: audioTrack.index, audioLanguage: audioTrack.language, audioTrackLanguages: audioTrack.languages, audioDiagnostic: audioTrack.assumed ? 'assumed_unlabelled' : 'confirmed', ...(details ? { audioCodec: details.codec, audioChannels: details.channelLabel, audioAtmos: details.atmos } : {}), ...(videoDurationSec !== undefined ? { videoDurationSec: Math.round(videoDurationSec * 100) / 100 } : {}), ...(audioDurationSec !== undefined ? { audioDurationSec: Math.round(audioDurationSec * 100) / 100 } : {}), ...(videoDurationSec !== undefined && audioDurationSec !== undefined ? { durationDiffSec: Math.round(Math.abs(videoDurationSec - audioDurationSec) * 100) / 100 } : {}), backupAudiosCount: backupAudios.length }, 'selectMuxPairAsync: mux pair selected: video + audio track');
     return {
       accepted: true,
       backupAudios,

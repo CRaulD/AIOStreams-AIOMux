@@ -340,7 +340,12 @@ export async function extractMkvIndex(
 
   let seekHead: LoadedElement | null = null;
   let cursor = segmentDataStart;
+  const MAX_TOP_LEVEL_ELEMENTS = 512;
+  let topLevelCount = 0;
   while (cursor < segmentEnd) {
+    if (++topLevelCount > MAX_TOP_LEVEL_ELEMENTS) {
+      throw new Error(`Segment exceeds ${MAX_TOP_LEVEL_ELEMENTS} top-level elements before SeekHead`);
+    }
     const header = await readHeader(reader, cursor);
     if (header.id === ID.SEEK_HEAD) {
       seekHead = await readElement(reader, cursor, ID.SEEK_HEAD);

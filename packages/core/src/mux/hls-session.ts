@@ -756,17 +756,35 @@ export function isValidSyncOffsetKey(key: string): boolean {
   return true;
 }
 
+const syncOffsetLocks = new Map<string, Promise<unknown>>();
+
+function withSyncOffsetLock<T>(
+  cacheRoot: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = path.resolve(cacheRoot);
+  const prev = syncOffsetLocks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const tail = next.finally(() => {
+    if (syncOffsetLocks.get(key) === tail) syncOffsetLocks.delete(key);
+  });
+  syncOffsetLocks.set(key, tail);
+  return next;
+}
+
 export async function deleteSyncOffsetEntry(
   key: string,
   cacheRoot: string
 ): Promise<boolean> {
   const cleanKey = key.trim();
   if (!isValidSyncOffsetKey(key)) return false;
-  const map = await readSyncOffsetMap(cacheRoot);
-  if (!map.delete(cleanKey)) return false;
-  const file = path.join(cacheRoot, 'sync-offsets.json');
-  await atomicWrite(file, JSON.stringify([...map]));
-  return true;
+  return withSyncOffsetLock(cacheRoot, async () => {
+    const map = await readSyncOffsetMap(cacheRoot);
+    if (!map.delete(cleanKey)) return false;
+    const file = path.join(cacheRoot, 'sync-offsets.json');
+    await atomicWrite(file, JSON.stringify([...map]));
+    return true;
+  });
 }
 
 async function readSyncOffsetCache(
@@ -784,20 +802,22 @@ async function writeSyncOffsetCache(
   entry: SyncOffsetCacheEntry
 ): Promise<void> {
   if (!key) return;
-  const map = await readSyncOffsetMap(cacheRoot);
-  map.delete(key);
-  map.set(key, entry);
-  while (map.size > SYNC_OFFSET_CACHE_MAX) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-  const file = path.join(cacheRoot, 'sync-offsets.json');
-  try {
-    await atomicWrite(file, JSON.stringify([...map]));
-  } catch {
-    // Cache persistence is best effort; playback still has the in-memory offset.
-  }
+  return withSyncOffsetLock(cacheRoot, async () => {
+    const map = await readSyncOffsetMap(cacheRoot);
+    map.delete(key);
+    map.set(key, entry);
+    while (map.size > SYNC_OFFSET_CACHE_MAX) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    const file = path.join(cacheRoot, 'sync-offsets.json');
+    try {
+      await atomicWrite(file, JSON.stringify([...map]));
+    } catch {
+      // Cache persistence is best effort; playback still has the in-memory offset.
+    }
+  });
 }
 
 export function cacheKey(
@@ -3891,7 +3911,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
               audioProxy.windowUrl(0, audioHlsIndex.segments.length - 1)
             );
           },
-          { timeoutMs: readTimeoutMs }
+          { timeoutMs: readTimeoutMs, playlistOrigin: audioHlsIndex.mediaUrl }
         );
         return;
       }
@@ -3915,7 +3935,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
             await openSessionInLoopbacks(ctx.hlsVideoUrl!, audioLoopback, hlsIndex);
           });
         },
-        { timeoutMs: readTimeoutMs }
+        { timeoutMs: readTimeoutMs, playlistOrigin: hlsIndex.mediaUrl }
       );
     } else {
       await withLoopbackUrl(timedReader(video, readTimeoutMs), async (videoLoopback) => {

@@ -119,6 +119,33 @@ describe('HLS video playlist indexer and follow-seek integration', () => {
         res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end(livePlaylist);
         return;
       }
+      if (pathname === '/file-seg.m3u8') {
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end(
+          ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:5', '#EXTINF:5,', 'file:///etc/passwd', '#EXT-X-ENDLIST'].join('\n')
+        );
+        return;
+      }
+      if (pathname === '/file-key.m3u8') {
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end(
+          ['#EXTM3U', '#EXT-X-VERSION:5', '#EXT-X-TARGETDURATION:5', '#EXT-X-KEY:METHOD=AES-128,URI="file:///etc/passwd"', '#EXTINF:5,', 'seg0.ts', '#EXT-X-ENDLIST'].join('\n')
+        );
+        return;
+      }
+      if (pathname === '/file-map.m3u8') {
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end(
+          ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:5', '#EXT-X-MAP:URI="file:///etc/passwd"', '#EXTINF:5,', 'seg0.m4s', '#EXT-X-ENDLIST'].join('\n')
+        );
+        return;
+      }
+      if (pathname === '/huge.m3u8') {
+        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1'];
+        for (let i = 0; i < 20_005; i++) {
+          lines.push('#EXTINF:1,', `s${i}.ts`);
+        }
+        lines.push('#EXT-X-ENDLIST');
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end(lines.join('\n'));
+        return;
+      }
       if (pathname === '/video/media.m3u8' && HAVE_FFMPEG) {
         const body = readFileSync(join(hlsDir, 'media.m3u8'));
         res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }).end(body);
@@ -318,6 +345,79 @@ describe('HLS video playlist indexer and follow-seek integration', () => {
       assert.ok(seg2.size > 0);
     } finally {
       await session.close();
+    }
+  });
+
+  it('rejects non-HTTP URIs and playlists exceeding the segment limit', async () => {
+    await assert.rejects(
+      extractHlsVideoIndex(`${baseUrl}/file-seg.m3u8`),
+      /http\(s\)/i
+    );
+    await assert.rejects(
+      extractHlsVideoIndex(`${baseUrl}/file-key.m3u8`),
+      /http\(s\)/i
+    );
+    await assert.rejects(
+      extractHlsVideoIndex(`${baseUrl}/file-map.m3u8`),
+      /http\(s\)/i
+    );
+    await assert.rejects(
+      extractHlsVideoIndex(`${baseUrl}/huge.m3u8`),
+      /exceeds 20000 segments/i
+    );
+  });
+
+  it('strips sensitive headers on cross-origin proxy fetches while keeping same-origin headers', async () => {
+    const seen = new Map<string, Record<string, string | string[] | undefined>>();
+    const makeOrigin = async (label: string) => {
+      const srv = createServer((req, res) => {
+        seen.set(label, req.headers);
+        res.writeHead(200, { 'content-type': 'video/mp2t' }).end('ok');
+      });
+      await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+      const { port } = srv.address() as AddressInfo;
+      return { srv, url: `http://127.0.0.1:${port}/seg.ts`, origin: `http://127.0.0.1:${port}` };
+    };
+    const same = await makeOrigin('same');
+    const other = await makeOrigin('other');
+    try {
+      await withHlsVideoProxy(
+        [
+          { index: 0, start: 0, end: 5, duration: 5, url: same.url },
+          { index: 1, start: 5, end: 10, duration: 5, url: other.url },
+        ],
+        {
+          Authorization: 'Bearer secret-token',
+          Cookie: 'sid=secret-cookie',
+          'Proxy-Authorization': 'Basic c2VjcmV0',
+          'X-Keep': 'yes',
+        },
+        async (proxy) => {
+          const playlist = proxy.buildWindowPlaylist(0, 1);
+          const uris = playlist.split('\n').filter((line) => line.startsWith('http://'));
+          assert.equal(uris.length, 2);
+          const [r0, r1] = await Promise.all([fetch(uris[0]!), fetch(uris[1]!)]);
+          assert.equal(r0.status, 200);
+          assert.equal(r1.status, 200);
+        },
+        { playlistOrigin: same.origin }
+      );
+      assert.equal(seen.get('same')?.authorization, 'Bearer secret-token');
+      assert.equal(seen.get('same')?.cookie, 'sid=secret-cookie');
+      assert.equal(seen.get('same')?.['proxy-authorization'], 'Basic c2VjcmV0');
+      assert.equal(seen.get('same')?.['x-keep'], 'yes');
+
+      assert.equal(seen.get('other')?.authorization, undefined);
+      assert.equal(seen.get('other')?.cookie, undefined);
+      assert.equal(seen.get('other')?.['proxy-authorization'], undefined);
+      assert.equal(seen.get('other')?.['x-keep'], 'yes');
+    } finally {
+      same.srv.closeAllConnections();
+      other.srv.closeAllConnections();
+      await Promise.all([
+        new Promise<void>((r) => same.srv.close(() => r())),
+        new Promise<void>((r) => other.srv.close(() => r())),
+      ]);
     }
   });
 });

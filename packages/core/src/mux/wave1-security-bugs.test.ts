@@ -12,10 +12,13 @@ import {
   isMergeVideoSafeCandidate,
   muxProbe,
   muxRegistry,
+  muxSafeLogUrl,
   resetMuxProbeState,
   sanitizeHttpHeaders,
   selectMuxPairAsync,
 } from './index.js';
+import { writeFileSync } from 'node:fs';
+import { deleteSyncOffsetEntry, listSyncOffsetEntries } from './hls-session.js';
 import {
   clearStreamMergeSelectionCache,
   injectStreamMergePresetStreams,
@@ -410,5 +413,45 @@ describe('Wave 1 security & bug regressions', () => {
     assert.ok(pair, 'retries Dual-Audio video in safe pool instead of returning null');
     assert.equal(pair.video.url, dualSafe.url);
     assert.equal(pair.audio.url, dualSafe.url);
+  });
+
+  it('redacts dotted path tokens and query credentials in muxSafeLogUrl', () => {
+    const raw =
+      'https://user:pass@addon.pjbr.duckdns.org/resolve/torbox/rsl.hfg1234567890abcdef1234567890/s3e3/0/file.mkv?token=secret#frag';
+    const safe = muxSafeLogUrl(raw);
+    assert.ok(!safe.includes('rsl.hfg'), `expected dotted token redacted: ${safe}`);
+    assert.ok(!safe.includes('secret'), `expected query token redacted: ${safe}`);
+    assert.ok(!safe.includes('user:pass'), `expected userinfo stripped: ${safe}`);
+    assert.ok(!safe.includes('#frag'), `expected hash stripped: ${safe}`);
+    assert.equal(
+      safe,
+      'https://addon.pjbr.duckdns.org/resolve/torbox/[redacted]/s3e3/0/file.mkv'
+    );
+  });
+
+  it('serializes concurrent deleteSyncOffsetEntry calls without losing updates', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiomux-sync-lock-'));
+    try {
+      const now = Date.now();
+      const entries = [
+        ['k1', { offsetSec: 0, updatedAt: now, state: 'timeout' }],
+        ['k2', { offsetSec: 1, updatedAt: now, state: 'timeout' }],
+        ['k3', { offsetSec: 2, updatedAt: now, state: 'timeout' }],
+      ];
+      writeFileSync(join(dir, 'sync-offsets.json'), JSON.stringify(entries));
+      const [d1, d2] = await Promise.all([
+        deleteSyncOffsetEntry('k1', dir),
+        deleteSyncOffsetEntry('k2', dir),
+      ]);
+      assert.equal(d1, true);
+      assert.equal(d2, true);
+      const remaining = await listSyncOffsetEntries(dir);
+      assert.deepEqual(
+        remaining.map((e) => e.key),
+        ['k3']
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -610,4 +610,16 @@ describe('makeSegments', () => {
     assert.deepEqual(legacy.segments[0], { index: 0, start: 0, end: 7.007 });
     assert.throws(() => makeSegments([0, 1], 1, 5, 0), /firstTarget must be positive/);
   });
+
+  it('rejects an MP4 with more than 512 top-level free boxes before moov', async () => {
+    const freeBox = Buffer.from([0, 0, 0, 8, 0x66, 0x72, 0x65, 0x65]); // size 8, 'free'
+    const file = join(dir!, 'many-free.mp4');
+    writeFileSync(file, Buffer.concat(Array.from({ length: 515 }, () => freeBox)));
+    await withServer(file, false, async (server) => {
+      await assert.rejects(
+        extractMp4Index(server.url),
+        /exceeds 512 top-level boxes/i
+      );
+    });
+  });
 });
