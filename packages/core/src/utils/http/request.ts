@@ -208,7 +208,7 @@ export async function makeRequest(url: string, options: RequestOptions) {
       releaseBody(data.body);
       throw new Error('Proxy authentication required');
     }
-    const response = toResponse(method, data);
+    const response = toResponse(method, data, urlObj.href);
     // As fetch() sets them; the URL is without credentials or fragment.
     Object.defineProperties(response, {
       url: { value: urlObj.href.split('#')[0] },

@@ -265,7 +265,6 @@ export async function probeMediaInfo(
       typeof value === 'string' &&
       !/[\r\n\0]/.test(value)
   );
-  );
   const inputArgs = [
     ...(fast ? ['-analyzeduration', '1000000', '-probesize', '5000000'] : []),
     // Detection proved HLS even when the final URL has no extension/MIME, and
