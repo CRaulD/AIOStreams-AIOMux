@@ -5406,4 +5406,76 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     assert.ok(pair);
     assert.equal(pair.video, web);
   });
+
+  it('respects streamTypes preference order (debrid before http and vice versa)', async (t) => {
+    enableBestOfBoth(t);
+    const size = 4 * 1024 ** 3;
+    mockOpen(t, {
+      '/v-debrid.mkv': size,
+      '/v-http.mkv': size,
+    });
+    mockMedia(t, {
+      '/v-debrid.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/v-http.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const debrid = {
+      ...boStream('/v-debrid.mkv', {
+        filename: 'Movie.1080p.WEB-DL.mkv',
+        parsed: { resolution: '1080p', quality: 'WEB-DL' },
+      }),
+      type: 'debrid' as const,
+    };
+    const http = {
+      ...boStream('/v-http.mkv', {
+        filename: 'Movie.1080p.WEB-DL.mkv',
+        parsed: { resolution: '1080p', quality: 'WEB-DL' },
+      }),
+      type: 'http' as const,
+    };
+    const audio = {
+      ...boStream('/a.mkv', {
+        filename: 'Movie.PT-BR.mkv',
+        parsed: { languages: ['Portuguese'], audioChannels: ['5.1'], audioTags: ['DD'] },
+      }),
+      type: 'http' as const,
+    };
+
+    assert.equal(
+      bestMuxVideo([http, debrid], { streamTypes: ['debrid', 'http'] }),
+      debrid
+    );
+    assert.equal(
+      bestMuxVideo([debrid, http], { streamTypes: ['http', 'debrid'] }),
+      http
+    );
+
+    const debridPair = await selectMuxPairAsync([http, debrid, audio], {
+      language: 'Portuguese',
+      streamTypes: ['debrid', 'http'],
+    });
+    assert.ok(debridPair);
+    assert.equal(debridPair.video, debrid);
+
+    resetMuxProbeState();
+    const httpPair = await selectMuxPairAsync([debrid, http, audio], {
+      language: 'Portuguese',
+      streamTypes: ['http', 'debrid'],
+    });
+    assert.ok(httpPair);
+    assert.equal(httpPair.video, http);
+  });
 });

@@ -1158,6 +1158,14 @@ function preferredMergeScores(
   );
 }
 
+function preferredStreamTypeScore(
+  stream: ParsedStream | undefined,
+  streamTypes: string[] | undefined
+): number {
+  if (!stream?.type || !streamTypes?.length) return 0;
+  return preferredListScore([String(stream.type)], streamTypes);
+}
+
 /**
  * Descending score: resolution, then the `preferred` tier, then
  * quality/encode/seeders. Empty preferred buckets keep every component
@@ -1245,11 +1253,13 @@ function realVideoBitrate(stream: ParsedStream): number {
  */
 function bestOfBothVideoScore(
   stream: ParsedStream,
-  filters?: StreamMergeBucketFilters
+  filters?: StreamMergeBucketFilters,
+  streamTypes?: string[]
 ): number[] {
   // Preferred filters are the priority tier, ahead of resolution/bitrate.
   return [
     ...preferredMergeScores(stream, VIDEO_MERGE_BUCKETS, filters),
+    preferredStreamTypeScore(stream, streamTypes),
     namedResolution(stream),
     -rankOf(stream.parsedFile?.quality, BEST_OF_BOTH_QUALITY_ORDER),
     visualFormatScore(stream),
@@ -1261,10 +1271,12 @@ function bestOfBothVideoScore(
 function bestOfBothVideoActualScore(
   stream: ParsedStream,
   realHeight: number,
-  filters?: StreamMergeBucketFilters
+  filters?: StreamMergeBucketFilters,
+  streamTypes?: string[]
 ): number[] {
   return [
     ...preferredMergeScores(stream, VIDEO_MERGE_BUCKETS, filters),
+    preferredStreamTypeScore(stream, streamTypes),
     realHeight,
     realVideoBitrate(stream),
     -rankOf(stream.parsedFile?.quality, BEST_OF_BOTH_QUALITY_ORDER),
@@ -1276,10 +1288,12 @@ function bestOfBothVideoActualScore(
 
 function audioMetadataQualityScore(
   stream: ParsedStream,
-  filters?: StreamMergeBucketFilters
+  filters?: StreamMergeBucketFilters,
+  streamTypes?: string[]
 ): number[] {
   return [
     ...preferredMergeScores(stream, AUDIO_MERGE_BUCKETS, filters),
+    preferredStreamTypeScore(stream, streamTypes),
     metadataAudioTagScore(stream),
     audioChannelsRank(stream),
     -rankOf(stream.parsedFile?.quality, BEST_OF_BOTH_QUALITY_ORDER),
@@ -1296,15 +1310,17 @@ function audioScore(
   stream: ParsedStream,
   priority: number,
   filters?: StreamMergeBucketFilters,
-  bestOfBoth = false
+  bestOfBoth = false,
+  streamTypes?: string[]
 ): number[] {
   if (bestOfBoth) {
-    return [priority, ...audioMetadataQualityScore(stream, filters)];
+    return [priority, ...audioMetadataQualityScore(stream, filters, streamTypes)];
   }
   return [
     priority,
     namedResolution(stream),
     ...preferredMergeScores(stream, AUDIO_MERGE_BUCKETS, filters),
+    preferredStreamTypeScore(stream, streamTypes),
     -rankOf(stream.parsedFile?.quality, QUALITY_ORDER),
     -rankOf(stream.parsedFile?.encode, ENCODE_ORDER),
     stream.torrent?.seeders ?? 0,
@@ -1337,30 +1353,32 @@ function rankMuxCandidates(
 
 function rankVideoBestOfBoth(
   streams: ParsedStream[],
-  filters?: StreamMergeBucketFilters
+  filters?: StreamMergeBucketFilters,
+  streamTypes?: string[]
 ): ParsedStream[] {
   const usable = streams.filter(
     (stream) => stream.url || stream.torrent?.infoHash
   );
   return usable.sort((a, b) =>
     compareScores(
-      bestOfBothVideoScore(a, filters),
-      bestOfBothVideoScore(b, filters)
+      bestOfBothVideoScore(a, filters, streamTypes),
+      bestOfBothVideoScore(b, filters, streamTypes)
     )
   );
 }
 
 function rankAudioBestOfBoth(
   streams: ParsedStream[],
-  filters?: StreamMergeBucketFilters
+  filters?: StreamMergeBucketFilters,
+  streamTypes?: string[]
 ): ParsedStream[] {
   const usable = streams.filter(
     (stream) => stream.url || stream.torrent?.infoHash
   );
   return usable.sort((a, b) =>
     compareScores(
-      audioMetadataQualityScore(a, filters),
-      audioMetadataQualityScore(b, filters)
+      audioMetadataQualityScore(a, filters, streamTypes),
+      audioMetadataQualityScore(b, filters, streamTypes)
     )
   );
 }
@@ -1378,7 +1396,7 @@ export function bestMuxVideo(
         isMergeVideoCandidate(stream, options)
     );
     return (
-      rankVideoBestOfBoth(strict, options.filters).find(
+      rankVideoBestOfBoth(strict, options.filters, options.streamTypes).find(
         (stream) => !!stream.url
       ) ?? null
     );
@@ -2363,7 +2381,11 @@ async function selectVideoWithProbeBestOfBoth(
   opened?: Set<string>,
   deadlineAt?: number,
   prefetchedMediaInfo?: ReadonlyMap<string, MediaInfoRecord>,
-  resolutionBounds?: { minResolution?: string; maxResolution?: string }
+  resolutionBounds?: {
+    minResolution?: string;
+    maxResolution?: string;
+    streamTypes?: string[];
+  }
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -2510,8 +2532,18 @@ async function selectVideoWithProbeBestOfBoth(
     if (confirmed.length > 0) {
       confirmed.sort((a, b) =>
         compareScores(
-          bestOfBothVideoActualScore(a.stream, a.real, filters),
-          bestOfBothVideoActualScore(b.stream, b.real, filters)
+          bestOfBothVideoActualScore(
+            a.stream,
+            a.real,
+            filters,
+            resolutionBounds?.streamTypes
+          ),
+          bestOfBothVideoActualScore(
+            b.stream,
+            b.real,
+            filters,
+            resolutionBounds?.streamTypes
+          )
         )
       );
       const winner = confirmed[0]!;
@@ -3050,11 +3082,13 @@ function preferredAudioTrackScores(
 function audioTrackScoreVector(
   stream: ParsedStream | undefined,
   quality: AudioTrackQuality | undefined,
-  filters?: StreamMergeBucketFilters
+  filters?: StreamMergeBucketFilters,
+  streamTypes?: string[]
 ): number[] {
-  if (!quality) return new Array(AUDIO_MERGE_BUCKETS.length + 7).fill(0);
+  if (!quality) return new Array(AUDIO_MERGE_BUCKETS.length + 8).fill(0);
   return [
     ...preferredAudioTrackScores(stream, quality, filters),
+    preferredStreamTypeScore(stream, streamTypes),
     audioCodecTier(quality),
     quality.channels ?? 0,
     quality.bitrate ?? 0,
@@ -3826,7 +3860,7 @@ async function selectMuxPairWithProbe(
   }
 
   let ranked = bestOfBoth
-    ? rankVideoBestOfBoth(strictVideoPool, options.filters)
+    ? rankVideoBestOfBoth(strictVideoPool, options.filters, options.streamTypes)
     : rankMuxCandidates(
         strictVideoPool,
         options.filters,
@@ -3865,7 +3899,7 @@ async function selectMuxPairWithProbe(
   // No video-filter buckets leak into the base audio order; audioScore below
   // applies only the audio buckets.
   const audioRanked = bestOfBoth
-    ? rankAudioBestOfBoth(audioStrictPool, options.filters)
+    ? rankAudioBestOfBoth(audioStrictPool, options.filters, options.streamTypes)
     : rankMuxCandidates(audioStrictPool);
   logger.info(
     {
@@ -3945,8 +3979,20 @@ async function selectMuxPairWithProbe(
         (a, b) =>
           b.priority - a.priority ||
           compareScores(
-            audioScore(a.stream, a.priority, options.filters, bestOfBoth),
-            audioScore(b.stream, b.priority, options.filters, bestOfBoth)
+            audioScore(
+              a.stream,
+              a.priority,
+              options.filters,
+              bestOfBoth,
+              options.streamTypes
+            ),
+            audioScore(
+              b.stream,
+              b.priority,
+              options.filters,
+              bestOfBoth,
+              options.streamTypes
+            )
           )
       )
       .map(({ stream }) => stream);
@@ -4067,6 +4113,7 @@ async function selectMuxPairWithProbe(
       {
         minResolution: options.minResolution,
         maxResolution: options.maxResolution,
+        streamTypes: options.streamTypes,
       }
     );
   } else {
@@ -4364,7 +4411,8 @@ async function selectMuxPairWithProbe(
           stream,
           prewarmHit ? Math.max(priority, 2) + 1 : priority,
           options.filters,
-          bestOfBoth
+          bestOfBoth,
+          options.streamTypes
         ),
       };
     })
@@ -4469,8 +4517,18 @@ async function selectMuxPairWithProbe(
           assumedA - assumedB ||
           cA.tier - cB.tier ||
           compareScores(
-            audioTrackScoreVector(a, probeQualityOf(a), options.filters),
-            audioTrackScoreVector(b, probeQualityOf(b), options.filters)
+            audioTrackScoreVector(
+              a,
+              probeQualityOf(a),
+              options.filters,
+              options.streamTypes
+            ),
+            audioTrackScoreVector(
+              b,
+              probeQualityOf(b),
+              options.filters,
+              options.streamTypes
+            )
           ) ||
           cA.diff - cB.diff ||
           (a === video ? 0 : 1) - (b === video ? 0 : 1) ||
@@ -4773,7 +4831,8 @@ async function selectMuxPairWithProbe(
             stream,
             (stream.url ? probeResolutionCache.get(stream.url) : undefined) ??
               resolutionOf(stream),
-            options.filters
+            options.filters,
+            options.streamTypes
           );
         return (
           a.diff - b.diff ||

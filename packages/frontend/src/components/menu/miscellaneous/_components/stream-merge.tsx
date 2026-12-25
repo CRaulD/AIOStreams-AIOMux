@@ -188,7 +188,7 @@ const HLS_PROFILE_CARDS: {
 const VIEW_TITLES: Record<string, string> = {
   resolution: 'Resolution bounds',
   'video-addons': 'Video addons',
-  'stream-types': 'Stream types',
+  'stream-types': 'Stream Type',
   'audio-addons': 'Audio addons & trusted',
   qualities: 'Quality',
   videoCodecs: 'Video codecs',
@@ -597,10 +597,23 @@ export function StreamMergeCard() {
     });
   };
 
-  const changeStreamTypes = (id: string, values: string[]) => {
+  const changeStreamTypes = (
+    id: string,
+    values: string[],
+    exactOrder = false
+  ) => {
     updatePreset(id, (preset) => {
-      if (values.length > 0) {
-        preset.streamTypes = values as NonNullable<
+      let nextValues = values;
+      if (!exactOrder) {
+        const prev = (preset.streamTypes ?? []) as string[];
+        const nextSet = new Set(values);
+        nextValues = [
+          ...prev.filter((value) => nextSet.has(value)),
+          ...values.filter((value) => !prev.includes(value)),
+        ];
+      }
+      if (nextValues.length > 0) {
+        preset.streamTypes = nextValues as NonNullable<
           StreamMergePreset['streamTypes']
         >;
       } else {
@@ -1006,26 +1019,43 @@ export function StreamMergeCard() {
             </SettingsCard>
           )}
 
-          {parsed.sub === 'stream-types' && (
-            <SettingsCard
-              title="Allowed stream types"
-              description="Only candidates with these stream types may be used by this preset. Empty means every type."
-            >
-              <Combobox
-                label="Stream types"
-                value={preset.streamTypes ?? []}
-                onValueChange={(values) => changeStreamTypes(preset.id, values)}
-                options={STREAM_TYPES.map((streamType) => ({
-                  value: streamType,
-                  label: streamType,
-                  textValue: streamType,
-                }))}
-                multiple
-                emptyMessage="No stream types available"
-                placeholder="Select stream types..."
-              />
-            </SettingsCard>
-          )}
+          {parsed.sub === 'stream-types' && (() => {
+            const streamTypeValues = preset.streamTypes ?? [];
+            return (
+              <>
+                <SettingsCard
+                  title="Allowed stream types"
+                  description="Only candidates with these stream types may be used by this preset, prioritized in the order below. Empty means every type."
+                >
+                  <Combobox
+                    label="Stream Types"
+                    value={streamTypeValues}
+                    onValueChange={(values) =>
+                      changeStreamTypes(preset.id, values)
+                    }
+                    options={STREAM_TYPES.map((streamType) => ({
+                      value: streamType,
+                      label: streamType,
+                      textValue: streamType,
+                    }))}
+                    multiple
+                    emptyMessage="No stream types available"
+                    placeholder="Select stream types..."
+                  />
+                </SettingsCard>
+
+                {streamTypeValues.length > 0 && (
+                  <PreferenceOrderCard
+                    label="Stream Types"
+                    values={streamTypeValues}
+                    onChange={(next) =>
+                      changeStreamTypes(preset.id, next, true)
+                    }
+                  />
+                )}
+              </>
+            );
+          })()}
 
           {parsed.sub === 'audio-addons' && (
             <>
@@ -1106,7 +1136,7 @@ export function StreamMergeCard() {
       },
       {
         id: 'stream-types',
-        label: 'Stream types',
+        label: 'Stream Type',
         summary:
           preset.streamTypes && preset.streamTypes.length > 0
             ? `${preset.streamTypes.length} selected`
