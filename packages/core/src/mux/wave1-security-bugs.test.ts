@@ -346,7 +346,7 @@ describe('Wave 1 security & bug regressions', () => {
     );
   });
 
-  it('#4 retries Dual-Audio videos in safe pool instead of treating audioPool entries as audio-only', async (t) => {
+  it('#4 retries Dual-Audio videos in strict pool instead of treating audioPool entries as audio-only', async (t) => {
     const wrongStrict = makeStream({
       id: 'wrong-strict',
       url: 'https://strict.test/Silo.S03E02.2160p.REMUX.mkv',
@@ -406,11 +406,11 @@ describe('Wave 1 security & bug regressions', () => {
 
     const pair = await selectMuxPairAsync([wrongStrict, dualSafe], {
       language: 'Portuguese',
-      minResolution: '2160p',
+      minResolution: '1080p',
       titles: ['Silo'],
     });
 
-    assert.ok(pair, 'retries Dual-Audio video in safe pool instead of returning null');
+    assert.ok(pair, 'retries Dual-Audio video in strict pool instead of returning null');
     assert.equal(pair.video.url, dualSafe.url);
     assert.equal(pair.audio.url, dualSafe.url);
   });

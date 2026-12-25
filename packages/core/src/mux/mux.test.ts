@@ -3755,7 +3755,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
       filename: 'Movie.PT-BR.mkv',
       parsed: {
         languages: ['Portuguese'],
-        audioChannels: ['5.1'],
+        audioChannels: ['2.0', '5.1'],
         audioTags: ['DD+'],
       },
     });
@@ -3997,33 +3997,59 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
           },
         ],
       },
+      '/a-fake-atmos.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 2,
+            channelLayout: 'stereo',
+            bitrate: 192000,
+          },
+        ],
+      },
     });
     const video = boStream('/v.mkv', {
       filename: 'Movie.1080p.mkv',
       parsed: { resolution: '1080p' },
     });
-    // Metadata is empty, so the stream starts outside the strict pool; the
-    // confirmed Atmos track still satisfies the required filter.
-    const audio = boStream('/a-atmos.mkv', {
-      filename: 'Movie.PT-BR.mkv',
+    const fakeAtmos = boStream('/a-fake-atmos.mkv', {
+      filename: 'Movie.PT-BR.Atmos.mkv',
       parsed: {
         languages: ['Portuguese'],
-        audioChannels: [],
-        audioTags: [],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+', 'Atmos'],
+      },
+    });
+    const realAtmos = boStream('/a-atmos.mkv', {
+      filename: 'Movie.PT-BR.RealAtmos.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD+', 'Atmos'],
       },
     });
 
-    const pair = await selectMuxPairAsync([video, audio], {
+    const rejected = await selectMuxPairAsync([video, fakeAtmos], {
+      language: 'Portuguese',
+      filters: { audioCodecs: { required: ['Atmos'] } },
+    });
+    assert.equal(rejected, null);
+
+    resetMuxProbeState();
+    const pair = await selectMuxPairAsync([video, fakeAtmos, realAtmos], {
       language: 'Portuguese',
       filters: { audioCodecs: { required: ['Atmos'] } },
     });
     assert.ok(pair);
-    assert.equal(pair.audio, audio);
+    assert.equal(pair.audio, realAtmos);
     assert.equal(pair.audioTrack?.atmos, true);
-    assert.equal(pair.filterFallback?.audio, undefined);
   });
 
-  it('falls back to the best available audio when no confirmed strict track passes the filters', async (t) => {
+  it('returns null when no confirmed strict audio track passes the filters', async (t) => {
     enableBestOfBoth(t);
     mockOpen(t);
     mockMedia(t, {
@@ -4078,37 +4104,11 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
       },
     });
 
-    const previousLevel = process.env.LOG_LEVEL;
-    setLogLevel('info');
-    const logLines: Record<string, unknown>[] = [];
-    const onLine = (record: { line: string }) => {
-      if (!record.line.includes('filter_fallback')) return;
-      try {
-        logLines.push(JSON.parse(record.line) as Record<string, unknown>);
-      } catch {
-        // ignore non-json lines
-      }
-    };
-    logRingBuffer.bus.on('line', onLine);
-    try {
-      const pair = await selectMuxPairAsync([video, strict, fallback], {
-        language: 'Portuguese',
-        filters: { audioCodecs: { required: ['Atmos'] } },
-      });
-      assert.ok(pair);
-      assert.equal(pair.audio, fallback, 'best available confirmed track wins');
-      assert.equal(pair.audioTrack?.codec, 'eac3');
-      assert.equal(pair.audioTrack?.channelLabel, '5.1');
-      assert.equal(pair.filterFallback?.audio, true);
-      const fallbackLog = logLines.find(
-        (line) => line.reason === 'filter_fallback' && line.role === 'audio'
-      );
-      assert.ok(fallbackLog, 'filter fallback must be logged');
-      assert.equal(fallbackLog!.filename, fallback.filename);
-    } finally {
-      logRingBuffer.bus.removeListener('line', onLine);
-      setLogLevel(previousLevel ?? 'error');
-    }
+    const pair = await selectMuxPairAsync([video, strict, fallback], {
+      language: 'Portuguese',
+      filters: { audioCodecs: { required: ['Atmos'] } },
+    });
+    assert.equal(pair, null);
   });
 
   it('lets the winning video self audio compete with external donors', async (t) => {
@@ -4282,7 +4282,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     assert.equal(pair.audio, audio);
   });
 
-  it('falls back per role when no video passes filters or strict videos fail to probe', async (t) => {
+  it('returns null when no video passes filters or strict videos fail to probe', async (t) => {
     enableBestOfBoth(t);
     const sizes = {
       '/v-a.mkv': 2 * 1024 ** 3,
@@ -4343,9 +4343,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
       language: 'Portuguese',
       filters: { qualities: { required: ['BluRay'] } },
     });
-    assert.ok(emptyStrict);
-    assert.equal(emptyStrict.video, videoB, 'higher real bitrate wins the relaxed pool');
-    assert.equal(emptyStrict.filterFallback?.video, true);
+    assert.equal(emptyStrict, null);
 
     resetMuxProbeState();
     const strictFailed = await selectMuxPairAsync(
@@ -4355,9 +4353,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
         filters: { qualities: { required: ['BluRay'] } },
       }
     );
-    assert.ok(strictFailed);
-    assert.equal(strictFailed.video, videoB);
-    assert.equal(strictFailed.filterFallback?.video, true);
+    assert.equal(strictFailed, null);
   });
 
   it('prioritizes preferred video filters over higher resolution and bitrate', async (t) => {
@@ -4804,7 +4800,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     assert.ok(Date.now() - started < 5_000);
   });
 
-  it('drops a wrong-title strict video and pairs the safe matching-title video', async (t) => {
+  it('drops a wrong-title strict video and pairs the matching-title strict video', async (t) => {
     enableBestOfBoth(t);
     mockOpen(t);
     mockMedia(t, {
@@ -4863,7 +4859,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     const pair = await selectMuxPairAsync([wrongVideo, rightVideo, audio], {
       language: 'Portuguese',
       titles: ['Silo'],
-      minResolution: '1080p',
+      minResolution: '720p',
       videoAddons: ['VideoAddon'],
     });
 
@@ -4872,7 +4868,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     assert.equal(pair.audio, audio);
   });
 
-  it('retries the next safe video when every audio donor rejects the video duration', async (t) => {
+  it('retries the next strict video when every audio donor rejects the video duration', async (t) => {
     enableBestOfBoth(t);
     mockOpen(t);
     mockMedia(t, {
@@ -4949,7 +4945,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
       {
         language: 'Portuguese',
         titles: ['Silo'],
-        minResolution: '1080p',
+        minResolution: '720p',
         videoAddons: ['VideoAddon'],
       }
     );
@@ -5100,5 +5096,314 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
       if (previous === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
       else process.env.STREAM_MERGE_BEST_OF_BOTH = previous;
     }
+  });
+
+  it('returns null for 720p-1080p + Required REMUX when only 2160p WEB-DL and 1080p WEB-DL exist', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v-2160.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/v-1080.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const v2160 = boStream('/v-2160.mkv', {
+      filename: 'Movie.2160p.WEB-DL.mkv',
+      parsed: { resolution: '2160p', quality: 'WEB-DL' },
+    });
+    const v1080 = boStream('/v-1080.mkv', {
+      filename: 'Movie.1080p.WEB-DL.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL' },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: { languages: ['Portuguese'], audioChannels: ['5.1'], audioTags: ['DD'] },
+    });
+    const opts = {
+      minResolution: '720p',
+      maxResolution: '1080p',
+      filters: { qualities: { required: ['REMUX'] } },
+    };
+    assert.equal(bestMuxVideo([v2160, v1080, audio], opts), null);
+    assert.equal(
+      await selectMuxPairAsync([v2160, v1080, audio], {
+        language: 'Portuguese',
+        ...opts,
+      }),
+      null
+    );
+  });
+
+  it('selects 1080p WEB-DL and never 2160p REMUX for 720p-1080p + Preferred REMUX', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v-2160-remux.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/v-1080-web.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const v2160Remux = boStream('/v-2160-remux.mkv', {
+      filename: 'Movie.2160p.BluRay.REMUX.mkv',
+      parsed: { resolution: '2160p', quality: 'BluRay REMUX' },
+    });
+    const v1080Web = boStream('/v-1080-web.mkv', {
+      filename: 'Movie.1080p.WEB-DL.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL' },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: { languages: ['Portuguese'], audioChannels: ['5.1'], audioTags: ['DD'] },
+    });
+    const opts = {
+      minResolution: '720p',
+      maxResolution: '1080p',
+      filters: { qualities: { preferred: ['BluRay REMUX'] } },
+    };
+    assert.equal(bestMuxVideo([v2160Remux, v1080Web, audio], opts), v1080Web);
+    const pair = await selectMuxPairAsync([v2160Remux, v1080Web, audio], {
+      language: 'Portuguese',
+      ...opts,
+    });
+    assert.ok(pair);
+    assert.equal(pair.video, v1080Web);
+  });
+
+  it('returns null when all 1080p candidates fail probe even if 2160p is healthy', async (t) => {
+    enableBestOfBoth(t);
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === '/v-1080-dead.mkv') throw new Error('dead origin');
+      return {
+        file: {
+          size: 4 * 1024 ** 3,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    mockMedia(t, {
+      '/v-2160-ok.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const v1080Dead = boStream('/v-1080-dead.mkv', {
+      filename: 'Movie.1080p.WEB-DL.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL' },
+    });
+    const v2160Ok = boStream('/v-2160-ok.mkv', {
+      filename: 'Movie.2160p.WEB-DL.mkv',
+      parsed: { resolution: '2160p', quality: 'WEB-DL' },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: { languages: ['Portuguese'], audioChannels: ['5.1'], audioTags: ['DD'] },
+    });
+    const pair = await selectMuxPairAsync([v1080Dead, v2160Ok, audio], {
+      language: 'Portuguese',
+      minResolution: '720p',
+      maxResolution: '1080p',
+    });
+    assert.equal(pair, null);
+  });
+
+  it('only considers strictVideoPool for duration-mismatch retryVideo', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v-1080-bad.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/v-1080-good.mkv': { duration: 200, tracks: [videoTrack(1080, 1920)] },
+      '/v-2160-good.mkv': { duration: 200, tracks: [videoTrack(2160, 3840)] },
+      '/a.mkv': {
+        duration: 200,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const v1080Bad = boStream('/v-1080-bad.mkv', {
+      filename: 'Movie.1080p.Bad.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL', duration: 100 },
+    });
+    const v1080Good = boStream('/v-1080-good.mkv', {
+      filename: 'Movie.1080p.Good.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL', duration: 200 },
+    });
+    const v2160Good = boStream('/v-2160-good.mkv', {
+      filename: 'Movie.2160p.Good.mkv',
+      parsed: { resolution: '2160p', quality: 'WEB-DL', duration: 200 },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: {
+        languages: ['Portuguese'],
+        audioChannels: ['5.1'],
+        audioTags: ['DD'],
+        duration: 200,
+      },
+    });
+
+    const noAltPair = await selectMuxPairAsync([v1080Bad, v2160Good, audio], {
+      language: 'Portuguese',
+      minResolution: '720p',
+      maxResolution: '1080p',
+    });
+    assert.equal(noAltPair, null);
+
+    resetMuxProbeState();
+    const withAltPair = await selectMuxPairAsync(
+      [v1080Bad, v1080Good, v2160Good, audio],
+      {
+        language: 'Portuguese',
+        minResolution: '720p',
+        maxResolution: '1080p',
+      }
+    );
+    assert.ok(withAltPair);
+    assert.equal(withAltPair.video, v1080Good);
+  });
+
+  it('rejects a filename without resolution when ffprobe returns 2160p under maxResolution 1080p', async (t) => {
+    enableBestOfBoth(t);
+    mockOpen(t);
+    mockMedia(t, {
+      '/v-unknown-4k.mkv': { duration: 100, tracks: [videoTrack(2160, 3840)] },
+      '/v-1080.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const unknown4k = boStream('/v-unknown-4k.mkv', {
+      filename: 'Movie.mkv',
+      parsed: {},
+    });
+    const v1080 = boStream('/v-1080.mkv', {
+      filename: 'Movie.1080p.WEB-DL.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL' },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: { languages: ['Portuguese'], audioChannels: ['5.1'], audioTags: ['DD'] },
+    });
+
+    const rejected = await selectMuxPairAsync([unknown4k, audio], {
+      language: 'Portuguese',
+      maxResolution: '1080p',
+    });
+    assert.equal(rejected, null);
+
+    resetMuxProbeState();
+    const picked = await selectMuxPairAsync([unknown4k, v1080, audio], {
+      language: 'Portuguese',
+      maxResolution: '1080p',
+    });
+    assert.ok(picked);
+    assert.equal(picked.video, v1080);
+  });
+
+  it('respects preferred list order (WEB-DL before Remux)', async (t) => {
+    enableBestOfBoth(t);
+    const size = 4 * 1024 ** 3;
+    mockOpen(t, {
+      '/v-web.mkv': size,
+      '/v-remux.mkv': size,
+    });
+    mockMedia(t, {
+      '/v-web.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/v-remux.mkv': { duration: 100, tracks: [videoTrack(1080, 1920)] },
+      '/a.mkv': {
+        duration: 100,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'ac3',
+            channels: 6,
+            channelLayout: '5.1',
+            bitrate: 448000,
+          },
+        ],
+      },
+    });
+    const web = boStream('/v-web.mkv', {
+      filename: 'Movie.1080p.WEB-DL.mkv',
+      parsed: { resolution: '1080p', quality: 'WEB-DL' },
+    });
+    const remux = boStream('/v-remux.mkv', {
+      filename: 'Movie.1080p.Remux.mkv',
+      parsed: { resolution: '1080p', quality: 'Remux' },
+    });
+    const audio = boStream('/a.mkv', {
+      filename: 'Movie.PT-BR.mkv',
+      parsed: { languages: ['Portuguese'], audioChannels: ['5.1'], audioTags: ['DD'] },
+    });
+    const opts = {
+      filters: { qualities: { preferred: ['WEB-DL', 'Remux'] } },
+    };
+
+    assert.equal(bestMuxVideo([remux, web], opts), web);
+    const pair = await selectMuxPairAsync([remux, web, audio], {
+      language: 'Portuguese',
+      ...opts,
+    });
+    assert.ok(pair);
+    assert.equal(pair.video, web);
   });
 });
