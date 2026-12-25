@@ -46,6 +46,7 @@ import {
 } from './hls-video-index.js';
 import { detectAvOffsetSec } from './av-sync.js';
 import {
+  detectCrossFileAudioOffsetSec,
   detectDubOffsetSec,
   hasStrictCrossFileConsensus,
 } from './audio-sync.js';
@@ -310,6 +311,8 @@ interface SessionContext {
   dir: string;
   videoUrl: string;
   audioUrl: string;
+  /** True when the session's video and audio originate from the exact same input URL. */
+  isSameInputFile: boolean;
   audioTrackIndex: number;
   videoHeaders: Record<string, string>;
   audioHeaders: Record<string, string>;
@@ -2663,9 +2666,12 @@ class HlsSessionImpl implements HlsSession {
             ? [
                 '-vn',
                 ...inputPacingArgs,
+                // With -copyts + -itsoffset, FFmpeg validates `-to >= -ss` pre-offset
+                // but stops on post-itsoffset PTS, so negative offsets need `end`
+                // while positive offsets need `end + offset`.
                 '-itsoffset', (-offset).toFixed(6),
                 '-ss', Math.max(0, start + offset).toFixed(6),
-                '-to', Math.max(Math.max(0, start + offset) + 0.001, end + offset).toFixed(6),
+                '-to', Math.max(Math.max(0, start + offset) + 0.001, end, end + offset).toFixed(6),
                 '-i', this.ctx.audioUrl,
               ]
             : [
@@ -3051,9 +3057,12 @@ class HlsSessionImpl implements HlsSession {
         : offset !== 0
           ? [
               '-vn',
+              // With -copyts + -itsoffset, FFmpeg validates `-to >= -ss` pre-offset
+              // but stops on post-itsoffset PTS, so negative offsets need `segment.end`
+              // while positive offsets need `segment.end + offset`.
               '-itsoffset', (-offset).toFixed(6),
               '-ss', Math.max(0, segment.start + offset).toFixed(6),
-              '-to', Math.max(Math.max(0, segment.start + offset) + 0.001, segment.end + offset).toFixed(6),
+              '-to', Math.max(Math.max(0, segment.start + offset) + 0.001, segment.end, segment.end + offset).toFixed(6),
               '-i', this.ctx.audioUrl,
             ]
           : ['-ss', segment.start.toFixed(6), '-to', segment.end.toFixed(6), '-i', this.ctx.audioUrl];
@@ -3459,6 +3468,7 @@ async function prepareContent(
       );
     } else if (
       ctx.audioDurationSec !== undefined &&
+      !ctx.isSameInputFile &&
       (() => {
         const tempoRatio =
           ctx.audioTranscode?.tempoRatio &&
@@ -3467,7 +3477,15 @@ async function prepareContent(
             : 1;
         if (tempoRatio !== 1) return true;
         const gap = Math.abs(meta.duration - ctx.audioDurationSec);
-        return gap > 1.0 && gap <= maxSyncGapSec(meta.duration);
+        if (gap > 1.0 && gap <= maxSyncGapSec(meta.duration)) return true;
+        // Also run fast audio-only sync when two distinct files have similar
+        // total duration (<= 1s gap) to catch hidden intro/outro shifts where
+        // opposite logo/credit differences cancel out in total runtime.
+        return (
+          !ctx.hlsVideoSegments &&
+          gap <= 1.0 &&
+          Math.min(meta.duration, ctx.audioDurationSec) >= 45
+        );
       })()
     ) {
       const tempoRatio =
@@ -3475,6 +3493,9 @@ async function prepareContent(
         Math.abs(ctx.audioTranscode.tempoRatio - 1) > 0.0005
           ? ctx.audioTranscode.tempoRatio
           : 1;
+      const audioOnlySync =
+        tempoRatio === 1 &&
+        Math.abs(meta.duration - ctx.audioDurationSec) <= 1.0;
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
       const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
@@ -3547,6 +3568,79 @@ async function prepareContent(
         const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
+        const dubPromise = runDubDetection(dubSignal);
+
+        // Try fast audio-only same-language envelope sync first (0% HEVC video
+        // decode CPU) so 4K dual-audio donors do not time out visual sync on
+        // low-power hosts. Returns null immediately when no matching-language
+        // track exists or duration < 45s.
+        if (!ctx.hlsVideoSegments && tempoRatio === 1) {
+          const crossAudio = await detectCrossFileAudioOffsetSec({
+            videoUrl: videoLoopback,
+            videoDurationSec: meta!.duration,
+            audioUrl: ctx.audioUrl,
+            audioDurationSec,
+            audioTrackIndex: ctx.audioTrackIndex,
+            timeoutMs: Math.min(detectionLimitMs, 16_000),
+            signal,
+          }).catch(() => null);
+          if (crossAudio && !signal.aborted) {
+            if (crossAudio.incompatibleCut) {
+              dubController.abort();
+              return {
+                offsetSec: 0,
+                confidence: crossAudio.confidence,
+                incompatibleCut: true,
+                videoOffsetSec: 0,
+              };
+            }
+            if (!crossAudio.matchedReferenceTrack) {
+              dubController.abort();
+            }
+            const dub = crossAudio.matchedReferenceTrack ? await dubPromise : null;
+            const dubOffsetSec = dub
+              ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
+              : 0;
+            const total =
+              Math.round((crossAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
+            return {
+              offsetSec: total,
+              confidence: crossAudio.confidence,
+              videoOffsetSec: crossAudio.offsetSec,
+              ...(dub
+                ? {
+                    dubOffsetSec,
+                    dubVerified: true,
+                    dubConfidence: dub.confidence,
+                  }
+                : { dubVerified: !crossAudio.matchedReferenceTrack }),
+            };
+          }
+        }
+
+        // For matching-duration external pairs (<= 1s gap), never run heavy visual
+        // frame decoding; apply any significant internal dub offset or confirm 0s.
+        if (audioOnlySync) {
+          const dub = await dubPromise;
+          if (signal.aborted) return null;
+          const dubOffsetSec =
+            dub && Math.abs(dub.offsetSec) >= 0.15
+              ? Math.round(dub.offsetSec * 1000) / 1000
+              : 0;
+          return {
+            offsetSec: dubOffsetSec,
+            confidence: dub?.confidence ?? 0,
+            videoOffsetSec: 0,
+            ...(dub
+              ? {
+                  dubOffsetSec: Math.round(dub.offsetSec * 1000) / 1000,
+                  dubVerified: true,
+                  dubConfidence: dub.confidence,
+                }
+              : { dubVerified: false }),
+          };
+        }
+
         const videoPromise = runVideoDetection(signal).then((video) => {
           // combineDetection discards dub whenever video is null/incompatible;
           // abort dub immediately so first-play startup does not wait for it.
@@ -3555,52 +3649,63 @@ async function prepareContent(
           }
           return video;
         });
-        const [video, dub] = await Promise.all([
-          videoPromise,
-          runDubDetection(dubSignal),
-        ]);
+        const [video, dub] = await Promise.all([videoPromise, dubPromise]);
         const combined = combineDetection(video, dub);
-        if (combined) return combined;
-        // Scoped cross-file audio-sync fallback: only when visual frame sync
-        // returned inconclusive (null, never mismatch/incompatibleCut) and
-        // direct loopback video is available.
+        // Only short-circuit immediately on a confirmed offset or a confirmed
+        // incompatibleCut (early vs late checkpoints disagreed). When visual
+        // frame sync merely reported a low-correlation mismatch (e.g. HDR/SDR),
+        // let cross-file audio sync try before rejecting the donor.
+        if (combined && !combined.mismatch) return combined;
+        // Scoped cross-file audio-sync fallback when visual frame sync was
+        // inconclusive or reported a frame mismatch.
         const remainingMs =
           detectionLimitMs - (Date.now() - detectionStartedAt);
+        const crossBudgetMs = Math.max(remainingMs, 10_000);
         if (
-          !video &&
+          tempoRatio === 1 &&
+          (!video || video.mismatch) &&
+          !video?.incompatibleCut &&
           !ctx.hlsVideoSegments &&
           canAttemptCrossFileSync(
             meta!.duration,
             audioDurationSec,
-            remainingMs,
+            crossBudgetMs,
             signal.aborted
           )
         ) {
-          const cross = await detectDubOffsetSec({
-            audioUrl: ctx.audioUrl,
-            audioTrackIndex: ctx.audioTrackIndex,
-            referenceUrl: videoLoopback,
-            durationSec: Math.min(meta!.duration, audioDurationSec),
-            initialOffsetSec: audioDurationSec - meta!.duration,
-            timeoutMs: Math.min(remainingMs, DUB_SYNC_TIMEOUT_MS),
-            signal,
-          }).catch(() => null);
-          if (
-            !signal.aborted &&
-            cross &&
-            cross.crossFile &&
-            hasStrictCrossFileConsensus(cross)
-          ) {
-            const offset = Math.round(cross.offsetSec * 1000) / 1000;
-            return {
-              offsetSec: offset,
-              confidence: cross.confidence,
-              dubOffsetSec: offset,
-              dubVerified: true,
-              dubConfidence: cross.confidence,
-            };
+          const durationDelta = audioDurationSec - meta!.duration;
+          const initialOffsets =
+            Math.abs(durationDelta) > 0.5 ? [0, durationDelta] : [durationDelta];
+          for (const initOff of initialOffsets) {
+            if (signal.aborted) break;
+            const cross = await detectDubOffsetSec({
+              audioUrl: ctx.audioUrl,
+              audioTrackIndex: ctx.audioTrackIndex,
+              referenceUrl: videoLoopback,
+              forceCrossFile: true,
+              durationSec: Math.min(meta!.duration, audioDurationSec),
+              initialOffsetSec: initOff,
+              timeoutMs: Math.min(crossBudgetMs, DUB_SYNC_TIMEOUT_MS),
+              signal,
+            }).catch(() => null);
+            if (
+              !signal.aborted &&
+              cross &&
+              cross.crossFile &&
+              hasStrictCrossFileConsensus(cross)
+            ) {
+              const offset = Math.round(cross.offsetSec * 1000) / 1000;
+              return {
+                offsetSec: offset,
+                confidence: cross.confidence,
+                dubOffsetSec: offset,
+                dubVerified: true,
+                dubConfidence: cross.confidence,
+              };
+            }
           }
         }
+        if (combined) return combined;
         return null;
       };
       // The short critical wait may probe right away; when it does not settle in
@@ -3865,6 +3970,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     dir,
     videoUrl: '',
     audioUrl: '',
+    isSameInputFile: options.videoUrl === options.audioUrl,
     audioTrackIndex: options.audioTrackIndex ?? 0,
     videoHeaders,
     audioHeaders,

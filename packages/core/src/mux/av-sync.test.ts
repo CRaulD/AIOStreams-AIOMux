@@ -34,9 +34,9 @@ function hasBinary(name: string): boolean {
 const HAVE_FFMPEG = hasBinary('ffmpeg') && hasBinary('ffprobe');
 
 describe('avSyncDecodeArgs', () => {
-  it('skips bidir frames only on coarse pass and keeps full decode for reference/fine pass', () => {
+  it('skips non-reference frames only on coarse pass and keeps full decode for reference/fine pass', () => {
     assert.deepEqual(avSyncDecodeArgs(4), [
-      '-flags2', 'fast', '-skip_loop_filter', 'all', '-skip_frame', 'bidir',
+      '-flags2', 'fast', '-skip_loop_filter', 'all', '-skip_frame', 'noref',
     ]);
     assert.deepEqual(avSyncDecodeArgs(24), [
       '-flags2', 'fast', '-skip_loop_filter', 'all',

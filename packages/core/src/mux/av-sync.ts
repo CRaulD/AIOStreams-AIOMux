@@ -20,10 +20,14 @@ const MIN_APPLY_OFFSET_SEC = 0.15;
 const DEFAULT_SYNC_TIMEOUT_MS = 8_000;
 const FAST_DECODE_ARGS = ['-flags2', 'fast', '-skip_loop_filter', 'all'];
 
-/** Skip B-frames only on Pass 1 coarse search; reference & Pass 2 fine keep full accuracy. */
+/**
+ * Skip only non-reference frames on Pass 1 coarse search; skipping all B-frames
+ * (`bidir`) breaks HEVC 10-bit B-pyramid reference chains on x265 donors,
+ * corrupting decoded frames and frame counts. Reference & Pass 2 fine keep full decode.
+ */
 export function avSyncDecodeArgs(fps?: number): string[] {
   return typeof fps === 'number' && fps <= COARSE_FPS
-    ? [...FAST_DECODE_ARGS, '-skip_frame', 'bidir']
+    ? [...FAST_DECODE_ARGS, '-skip_frame', 'noref']
     : [...FAST_DECODE_ARGS];
 }
 
@@ -374,8 +378,9 @@ export async function detectAvOffsetSec(
   const expectedOffset = audioDur - videoDur;
   let hadInconclusiveAbort = false;
 
-  // Try up to two probe positions in case the first lands on a dark/blank scene.
-  for (const fraction of [0.22, 0.42]) {
+  // Try up to three probe positions in case an earlier point lands on a
+  // dark/blank scene or right on a hard scene cut at 4fps coarse spacing.
+  for (const fraction of [0.22, 0.42, 0.62]) {
     if (Date.now() >= deadline - 500 || options.signal?.aborted) {
       hadInconclusiveAbort = true;
       fail('deadline');
