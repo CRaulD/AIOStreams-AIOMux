@@ -919,7 +919,12 @@ function followAudioVariant(session: MuxSession): unknown[] {
         ]
       : null,
     transcode
-      ? [transcode.codec, transcode.bitrate, transcode.channels ?? null]
+      ? [
+          transcode.codec,
+          transcode.bitrate,
+          transcode.channels ?? null,
+          transcode.tempoRatio ?? null,
+        ]
       : null,
   ];
 }

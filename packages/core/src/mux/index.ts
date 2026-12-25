@@ -788,6 +788,56 @@ export function hasIncompatibleFrameRate(
   return true;
 }
 
+function cadenceBaseFps(fps: number): number | undefined {
+  let base = fps;
+  while (base > 32) base /= 2;
+  if (base >= 24.85 && base <= 25.15) return 25;
+  if ((base >= 23.9 && base <= 23.99) || (base >= 29.9 && base <= 30.05)) {
+    return 24000 / 1001;
+  }
+  if (base > 23.99 && base <= 24.05) return 24;
+  return undefined;
+}
+
+/**
+ * Returns the audio playback speed multiplier (`videoCadence / audioCadence`,
+ * e.g. `23.976 / 25 ≈ 0.959041`) when a donor has a genuine PAL↔NTSC speed
+ * mismatch whose scaled duration matches the video.
+ */
+export function resolvePalNtscTempoRatio(
+  videoFps: number | undefined,
+  audioSourceFps: number | undefined,
+  videoDurationSec?: number,
+  audioDurationSec?: number
+): number | undefined {
+  if (
+    !hasIncompatibleFrameRate(
+      videoFps,
+      audioSourceFps,
+      videoDurationSec,
+      audioDurationSec
+    )
+  ) {
+    return undefined;
+  }
+  const vBase = cadenceBaseFps(videoFps!);
+  const aBase = cadenceBaseFps(audioSourceFps!);
+  if (vBase === undefined || aBase === undefined || vBase === aBase) {
+    return undefined;
+  }
+  const ratio = vBase / aBase;
+  if (Math.abs(ratio - 1) <= 0.0005) return undefined;
+  if (
+    videoDurationSec !== undefined &&
+    audioDurationSec !== undefined &&
+    exceedsAudioDurationLimit(audioDurationSec / ratio, videoDurationSec, false) !==
+      null
+  ) {
+    return undefined;
+  }
+  return Math.round(ratio * 1_000_000) / 1_000_000;
+}
+
 function audioChannelsRank(stream: ParsedStream): number {
   const channels = stream.parsedFile?.audioChannels ?? [];
   const tracks = stream.parsedFile?.audioTracks ?? [];
@@ -2743,6 +2793,8 @@ export interface MuxAudioTranscode {
   codec: 'eac3' | 'aac';
   bitrate: string;
   channels?: number;
+  /** Audio playback speed multiplier (`videoCadence / audioCadence`, e.g. 23.976/25 ≈ 0.959041) for PAL↔NTSC speedup compensation. */
+  tempoRatio?: number;
 }
 
 export function isTranscodableAudioCodec(codec: string | null | undefined): boolean {
@@ -2752,23 +2804,31 @@ export function isTranscodableAudioCodec(codec: string | null | undefined): bool
 }
 
 export function resolveAudioTranscode(
-  quality: Pick<AudioTrackQuality, 'codec' | 'channels' | 'copyCompatible'> | undefined
+  quality: Pick<AudioTrackQuality, 'codec' | 'channels' | 'copyCompatible'> | undefined,
+  tempoRatio?: number
 ): MuxAudioTranscode | undefined {
-  if (!quality || quality.copyCompatible) return undefined;
-  if (!isTranscodableAudioCodec(quality.codec)) return undefined;
-  const channels = quality.channels ?? 0;
-  if (channels >= 3) {
-    return {
-      codec: 'eac3',
-      bitrate: channels >= 6 ? '448k' : '384k',
-      channels: Math.min(channels, 6),
-    };
+  const needsTempo =
+    tempoRatio !== undefined &&
+    Number.isFinite(tempoRatio) &&
+    Math.abs(tempoRatio - 1) > 0.0005;
+  if (quality && !quality.copyCompatible && !isTranscodableAudioCodec(quality.codec)) {
+    return undefined;
   }
-  return {
-    codec: 'aac',
-    bitrate: '192k',
-    channels: Math.min(channels > 0 ? channels : 2, 2),
-  };
+  if (!needsTempo && (!quality || quality.copyCompatible)) return undefined;
+  const channels = quality?.channels ?? 0;
+  const base: MuxAudioTranscode =
+    channels >= 3
+      ? {
+          codec: 'eac3',
+          bitrate: channels >= 6 ? '448k' : '384k',
+          channels: Math.min(channels, 6),
+        }
+      : {
+          codec: 'aac',
+          bitrate: '192k',
+          channels: Math.min(channels > 0 ? channels : 2, 2),
+        };
+  return needsTempo ? { ...base, tempoRatio } : base;
 }
 
 function audioSourceQuality(
@@ -4367,6 +4427,7 @@ async function selectMuxPairWithProbe(
   const confirmedAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe }> = [];
   /** Target-language donors rejected only by duration for the current video. */
   const durationMismatchAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe; diff: number }> = [];
+  const palFallbackAudios: Array<{ audio: ParsedStream; probe: AudioTrackProbe; tempoRatio: number }> = [];
 
   const audioChannelQuality = (s: ParsedStream): number => audioChannelsRank(s);
 
@@ -4598,6 +4659,21 @@ async function selectMuxPairWithProbe(
               // Keep duration-mismatched donors to detect an audio consensus
               // cluster and retry with a video that matches it.
               durationMismatchAudios.push({ audio, probe: value, diff: limitDiff });
+            }
+          } else {
+            const incompatible =
+              value.quality?.copyCompatible === false &&
+              !isTranscodableAudioCodec(value.quality.codec);
+            const tempoRatio = !incompatible
+              ? resolvePalNtscTempoRatio(
+                  videoFps,
+                  value.sourceFps,
+                  videoDurationSec,
+                  audioDur
+                )
+              : undefined;
+            if (tempoRatio !== undefined && value.index !== null && value.language !== null) {
+              palFallbackAudios.push({ audio, probe: value, tempoRatio });
             }
           }
         }
@@ -5087,7 +5163,21 @@ async function selectMuxPairWithProbe(
     consensusDonors = bestCount;
   }
   if (attemptInfo) {
-    attemptInfo.retryVideo = Boolean(hasAlternateVideo && durationFailure);
+    const selectedRes =
+      resolvedVideoHeight(selectedVideo) ?? namedResolution(selectedVideo);
+    const hasSameOrHigherResAlternateVideo = alternateVideos.some(
+      (stream) =>
+        stream !== selectedVideo &&
+        !!stream.url &&
+        stream.url !== selectedVideo.url &&
+        !isConfirmedAudioOnly(stream) &&
+        (resolvedVideoHeight(stream) ?? namedResolution(stream)) >= selectedRes
+    );
+    const preferPalFallback =
+      palFallbackAudios.length > 0 && !hasSameOrHigherResAlternateVideo;
+    attemptInfo.retryVideo = Boolean(
+      hasAlternateVideo && durationFailure && !preferPalFallback
+    );
     if (attemptInfo.retryVideo) {
       attemptInfo.retryReason =
         preferredConsensusSec !== undefined
@@ -5105,6 +5195,85 @@ async function selectMuxPairWithProbe(
           'selectMuxPairAsync: audio duration consensus conflicts with selected video; retrying video'
         );
       }
+    }
+  }
+
+  if (!attemptInfo?.retryVideo && palFallbackAudios.length > 0) {
+    const pal = palFallbackAudios[0]!;
+    const audioTrack = pal.probe;
+    const audio = pal.audio;
+    const audioDurationSec = audioTrack.duration ?? streamDurationSeconds(audio);
+    const audioTranscode = resolveAudioTranscode(audioTrack.quality, pal.tempoRatio);
+    if (audioTranscode && audioTrack.index !== null && audioTrack.language !== null) {
+      const details = audioTrackDetails(audioTrack.quality);
+      const videoHeight = resolvedVideoHeight(selectedVideo);
+      const originalVideoBackup: MuxVideoSource[] =
+        selectedVideoUrl && selectedVideoUrl !== selectedVideo.url && selectedVideo.url
+          ? [{
+              url: selectedVideo.url,
+              headers: selectedVideo.requestHeaders ?? selectedVideo.responseHeaders,
+            }]
+          : [];
+      const originalAudioBackup: MuxAudioSource[] =
+        audioTrack.resolvedUrl && audioTrack.resolvedUrl !== audio.url && audio.url
+          ? [{
+              url: audio.url,
+              headers: audio.requestHeaders ?? audio.responseHeaders,
+              trackIndex: audioTrack.index,
+              ...(audioDurationSec !== undefined ? { durationSec: audioDurationSec } : {}),
+              ...(audioSourceQuality(audioTrack.quality)
+                ? { quality: audioSourceQuality(audioTrack.quality) }
+                : {}),
+            }]
+          : [];
+      const secondaryAudio = options.includeOriginalAudio
+        ? pickSecondaryOriginalAudio(
+            selectedVideo.url,
+            audioTrack.language,
+            audioTrack.index,
+            audio === selectedVideo ||
+              (audioTrack.resolvedUrl ?? audio.url) ===
+                (selectedVideoUrl ?? selectedVideo.url)
+          )
+        : undefined;
+      diag.selected(selectedVideo, audio, audioTrack.index, audioTrack.language);
+      diag.emit('pair');
+      logger.info(
+        {
+          videoFilename: selectedVideo.filename,
+          audioFilename: audio.filename,
+          videoFps: videoFps !== undefined ? Math.round(videoFps * 1000) / 1000 : undefined,
+          audioSourceFps:
+            audioTrack.sourceFps !== undefined
+              ? Math.round(audioTrack.sourceFps * 1000) / 1000
+              : undefined,
+          tempoRatio: pal.tempoRatio,
+          audioCodec: audioTranscode.codec,
+          audioBitrate: audioTranscode.bitrate,
+        },
+        'selectMuxPairAsync: using PAL/NTSC audio tempo fallback'
+      );
+      return {
+        video:
+          selectedVideoUrl && selectedVideoUrl !== selectedVideo.url
+            ? { ...selectedVideo, url: selectedVideoUrl }
+            : selectedVideo,
+        audio:
+          audioTrack.resolvedUrl && audioTrack.resolvedUrl !== audio.url
+            ? { ...audio, url: audioTrack.resolvedUrl }
+            : audio,
+        audioTrackIndex: audioTrack.index,
+        audioLanguage: audioTrack.language,
+        ...(videoHeight !== undefined ? { videoHeight } : {}),
+        ...(details ? { audioTrack: details } : {}),
+        ...(videoDurationSec !== undefined ? { videoDurationSec } : {}),
+        ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
+        requireSyncConfirm: true,
+        audioTranscode,
+        ...(secondaryAudio ? { secondaryAudio } : {}),
+        ...(originalAudioBackup.length > 0 ? { backupAudios: originalAudioBackup } : {}),
+        ...(originalVideoBackup.length > 0 ? { backupVideos: originalVideoBackup } : {}),
+      };
     }
   }
 

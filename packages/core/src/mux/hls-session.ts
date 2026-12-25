@@ -514,7 +514,7 @@ export function capBackgroundWindowLastIndex(params: {
 export function buildAudioCodecArgs(
   audioTranscode?: MuxAudioTranscode,
   streamIndex?: number,
-  options: { resetFirstPts?: boolean } = {}
+  options: { resetFirstPts?: boolean; outputStartSec?: number } = {}
 ): string[] {
   const sel = streamIndex !== undefined ? `:a:${streamIndex}` : ':a';
   if (!audioTranscode) {
@@ -529,12 +529,22 @@ export function buildAudioCodecArgs(
   if (audioTranscode.channels && audioTranscode.channels > 0) {
     args.push(`-ac${sel}`, String(audioTranscode.channels));
   }
-  args.push(
-    streamIndex !== undefined ? `-filter${sel}` : '-af',
-    options.resetFirstPts
-      ? 'aresample=async=1:first_pts=0'
-      : 'aresample=async=1'
-  );
+  const hasTempo =
+    audioTranscode.tempoRatio !== undefined &&
+    Number.isFinite(audioTranscode.tempoRatio) &&
+    Math.abs(audioTranscode.tempoRatio - 1) > 0.0005;
+  const tempoPrefix = hasTempo
+    ? `atempo=${audioTranscode.tempoRatio!.toFixed(6)},`
+    : '';
+  let filter: string;
+  if (options.resetFirstPts) {
+    filter = `${tempoPrefix}aresample=async=1:first_pts=0`;
+  } else if (hasTempo && options.outputStartSec !== undefined) {
+    filter = `asetpts=PTS-STARTPTS,${tempoPrefix}aresample=async=1,asetpts=PTS+(${options.outputStartSec.toFixed(6)}/TB)`;
+  } else {
+    filter = `${tempoPrefix}aresample=async=1`;
+  }
+  args.push(streamIndex !== undefined ? `-filter${sel}` : '-af', filter);
   return args;
 }
 
@@ -557,7 +567,7 @@ export function buildDualAudioMappingArgs(
   audioTranscode: MuxAudioTranscode | undefined,
   secondaryAudio: MuxSecondaryAudio | undefined,
   primaryAudioLanguage: string | undefined,
-  options: { resetFirstPts?: boolean } = {}
+  options: { resetFirstPts?: boolean; outputStartSec?: number } = {}
 ): string[] {
   const args: string[] = ['-map', '0:v:0', '-map', primaryMap];
   if (secondaryAudio) {
@@ -849,6 +859,7 @@ export function cacheKey(
           options.audioTranscode.codec,
           options.audioTranscode.bitrate,
           options.audioTranscode.channels ?? null,
+          options.audioTranscode.tempoRatio ?? null,
         ]
       : null,
   ];
@@ -2584,10 +2595,15 @@ class HlsSessionImpl implements HlsSession {
           ...playlistUrlMarkers(windowPlaylist),
         ];
         await writeFile(videoWindowPath, windowPlaylist, { mode: 0o600 });
-        const rawAudioStart = start + offset;
+        const tempoRatio =
+          this.ctx.audioTranscode?.tempoRatio &&
+          Math.abs(this.ctx.audioTranscode.tempoRatio - 1) > 0.0005
+            ? this.ctx.audioTranscode.tempoRatio
+            : 1;
+        const rawAudioStart = (start + offset) * tempoRatio;
         const audioSeek = Math.max(0, rawAudioStart);
-        const audioDelay = rawAudioStart < 0 ? -rawAudioStart : 0;
-        const audioDur = Math.max(0.001, end - start - audioDelay);
+        const audioDelay = rawAudioStart < 0 ? -rawAudioStart / tempoRatio : 0;
+        const audioDur = Math.max(0.001, (end - start - audioDelay) * tempoRatio);
         const hlsProtocolWhitelist =
           this.ctx.hlsVideoProxy &&
           /^http:\/\/127\.0\.0\.1:\d+\//.test(this.ctx.audioUrl)
@@ -2625,8 +2641,25 @@ class HlsSessionImpl implements HlsSession {
           path.join(dir, 'seg%d.ts'),
         ];
       } else {
-        const audioInputArgs =
-          offset !== 0
+        const tempoRatio =
+          this.ctx.audioTranscode?.tempoRatio &&
+          Math.abs(this.ctx.audioTranscode.tempoRatio - 1) > 0.0005
+            ? this.ctx.audioTranscode.tempoRatio
+            : 1;
+        const hasTempo = tempoRatio !== 1;
+        const rawAudioStart = (start + offset) * tempoRatio;
+        const audioSeek = Math.max(0, rawAudioStart);
+        const audioDelay = rawAudioStart < 0 ? -rawAudioStart / tempoRatio : 0;
+        const audioDur = Math.max(0.001, (end - start - audioDelay) * tempoRatio);
+        const audioInputArgs = hasTempo
+          ? [
+              '-vn',
+              ...inputPacingArgs,
+              '-ss', audioSeek.toFixed(6),
+              '-t', audioDur.toFixed(6),
+              '-i', this.ctx.audioUrl,
+            ]
+          : offset !== 0
             ? [
                 '-vn',
                 ...inputPacingArgs,
@@ -2649,7 +2682,8 @@ class HlsSessionImpl implements HlsSession {
             map,
             this.ctx.audioTranscode,
             this.ctx.secondaryAudio,
-            this.ctx.primaryAudioLanguage
+            this.ctx.primaryAudioLanguage,
+            hasTempo ? { outputStartSec: start + audioDelay } : undefined
           ),
           '-threads', '1',
           ...(start > 0 || offset !== 0 ? ['-copypriorss', '0'] : []),
@@ -2955,10 +2989,18 @@ class HlsSessionImpl implements HlsSession {
         : buildHlsVideoWindowPlaylist(this.ctx.hlsVideoSegments, index, index);
       videoMarkers = [videoWindowPath, ...playlistUrlMarkers(windowPlaylist)];
       await writeFile(videoWindowPath, windowPlaylist, { mode: 0o600 });
-      const rawAudioStart = segment.start + offset;
+      const tempoRatio =
+        this.ctx.audioTranscode?.tempoRatio &&
+        Math.abs(this.ctx.audioTranscode.tempoRatio - 1) > 0.0005
+          ? this.ctx.audioTranscode.tempoRatio
+          : 1;
+      const rawAudioStart = (segment.start + offset) * tempoRatio;
       const audioSeek = Math.max(0, rawAudioStart);
-      const audioDelay = rawAudioStart < 0 ? -rawAudioStart : 0;
-      const audioDur = Math.max(0.001, segment.end - segment.start - audioDelay);
+      const audioDelay = rawAudioStart < 0 ? -rawAudioStart / tempoRatio : 0;
+      const audioDur = Math.max(
+        0.001,
+        (segment.end - segment.start - audioDelay) * tempoRatio
+      );
       const hlsProtocolWhitelist =
         this.ctx.hlsVideoProxy &&
         /^http:\/\/127\.0\.0\.1:\d+\//.test(this.ctx.audioUrl)
@@ -2986,8 +3028,27 @@ class HlsSessionImpl implements HlsSession {
         path.join(jobDir, `seg${index}.ts`),
       ];
     } else {
-      const audioInputArgs =
-        offset !== 0
+      const tempoRatio =
+        this.ctx.audioTranscode?.tempoRatio &&
+        Math.abs(this.ctx.audioTranscode.tempoRatio - 1) > 0.0005
+          ? this.ctx.audioTranscode.tempoRatio
+          : 1;
+      const hasTempo = tempoRatio !== 1;
+      const rawAudioStart = (segment.start + offset) * tempoRatio;
+      const audioSeek = Math.max(0, rawAudioStart);
+      const audioDelay = rawAudioStart < 0 ? -rawAudioStart / tempoRatio : 0;
+      const audioDur = Math.max(
+        0.001,
+        (segment.end - segment.start - audioDelay) * tempoRatio
+      );
+      const audioInputArgs = hasTempo
+        ? [
+            '-vn',
+            '-ss', audioSeek.toFixed(6),
+            '-t', audioDur.toFixed(6),
+            '-i', this.ctx.audioUrl,
+          ]
+        : offset !== 0
           ? [
               '-vn',
               '-itsoffset', (-offset).toFixed(6),
@@ -3005,7 +3066,8 @@ class HlsSessionImpl implements HlsSession {
           map,
           this.ctx.audioTranscode,
           this.ctx.secondaryAudio,
-          this.ctx.primaryAudioLanguage
+          this.ctx.primaryAudioLanguage,
+          hasTempo ? { outputStartSec: segment.start + audioDelay } : undefined
         ),
         '-copypriorss', '0', '-avoid_negative_ts', 'disabled',
         '-f', 'segment', '-segment_format', 'mpegts',
@@ -3397,10 +3459,22 @@ async function prepareContent(
       );
     } else if (
       ctx.audioDurationSec !== undefined &&
-      Math.abs(meta.duration - ctx.audioDurationSec) > 1.0 &&
-      Math.abs(meta.duration - ctx.audioDurationSec) <=
-        maxSyncGapSec(meta.duration)
+      (() => {
+        const tempoRatio =
+          ctx.audioTranscode?.tempoRatio &&
+          Math.abs(ctx.audioTranscode.tempoRatio - 1) > 0.0005
+            ? ctx.audioTranscode.tempoRatio
+            : 1;
+        if (tempoRatio !== 1) return true;
+        const gap = Math.abs(meta.duration - ctx.audioDurationSec);
+        return gap > 1.0 && gap <= maxSyncGapSec(meta.duration);
+      })()
     ) {
+      const tempoRatio =
+        ctx.audioTranscode?.tempoRatio &&
+        Math.abs(ctx.audioTranscode.tempoRatio - 1) > 0.0005
+          ? ctx.audioTranscode.tempoRatio
+          : 1;
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
       const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
@@ -3421,6 +3495,7 @@ async function prepareContent(
                 },
           audioUrl: ctx.audioUrl,
           audioDurationSec,
+          ...(tempoRatio !== 1 ? { audioTempoRatio: tempoRatio } : {}),
           timeoutMs: detectionLimitMs,
           signal,
           reportMismatch: ctx.requireSyncConfirm,

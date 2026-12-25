@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import {
   isTranscodableAudioCodec,
   resolveAudioTranscode,
+  resolvePalNtscTempoRatio,
   selectMuxPairAsync,
   resetMuxProbeState,
   muxProbe,
@@ -316,6 +317,226 @@ describe('audio-only transcode fallback', () => {
         Math.abs(audioStart - videoStart) < 0.25,
         `audio start_time ${audioStart} misaligned with video start_time ${videoStart}`
       );
+    } finally {
+      if (session) await session.close().catch(() => undefined);
+      if (server) {
+        server.closeAllConnections?.();
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('computes PAL/NTSC tempo ratios only for true speed mismatches matching scaled duration', () => {
+    assert.equal(resolvePalNtscTempoRatio(23.976, 25, 1800, 1726), 0.959041);
+    assert.equal(resolvePalNtscTempoRatio(23.976, 50, 1800, 1726), 0.959041);
+    assert.equal(resolvePalNtscTempoRatio(25, 23.976, 1726, 1800), 1.042708);
+    assert.equal(resolvePalNtscTempoRatio(23.976, 23.976, 1800, 1800), undefined);
+    // Same wall-clock duration means frame duplication, not PAL speedup.
+    assert.equal(resolvePalNtscTempoRatio(23.976, 25, 1800, 1800.5), undefined);
+    // Different episode duration even after scaling must not match.
+    assert.equal(resolvePalNtscTempoRatio(23.976, 25, 1800, 1200), undefined);
+    // Copy-compatible audio gets audioTranscode when tempoRatio is set.
+    assert.deepEqual(
+      resolveAudioTranscode({ codec: 'aac', channels: 2, copyCompatible: true }, 0.959041),
+      { codec: 'aac', bitrate: '192k', channels: 2, tempoRatio: 0.959041 }
+    );
+    assert.equal(
+      resolveAudioTranscode({ codec: 'aac', channels: 2, copyCompatible: true }),
+      undefined
+    );
+  });
+
+  it('falls back to PAL audio tempo transcode only when no same-FPS donor exists', async (t) => {
+    const videoUrl = 'https://pal-fb.example/video-23976.mkv';
+    const palUrl = 'https://pal-fb.example/audio-25.mkv';
+    const ntscUrl = 'https://pal-fb.example/audio-23976.mkv';
+
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size: 20 * 1024 * 1024,
+        hlsUrl: url,
+        resolvedUrl: url,
+        open: async () => Readable.from(Buffer.alloc(0)),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_p: string, url: string) => {
+      if (url === videoUrl) {
+        return {
+          reportedBy: 'ffprobe',
+          duration: 1800,
+          chapters: false,
+          tracks: [{ type: 'video', index: 0, width: 3840, height: 2160, fps: 23.976 }],
+        };
+      }
+      if (url === palUrl) {
+        return {
+          reportedBy: 'ffprobe',
+          duration: 1726,
+          chapters: false,
+          tracks: [
+            { type: 'video', index: 0, width: 1920, height: 1080, fps: 25 },
+            { type: 'audio', index: 1, language: 'spa', codec: 'eac3', channels: 6 },
+          ],
+        };
+      }
+      return {
+        reportedBy: 'ffprobe',
+        duration: 1798,
+        chapters: false,
+        tracks: [
+          { type: 'video', index: 0, width: 1920, height: 1080, fps: 23.976 },
+          { type: 'audio', index: 1, language: 'spa', codec: 'eac3', channels: 6 },
+        ],
+      };
+    });
+
+    const video = {
+      ...makeStream('v1', 'Show.S01E01.2160p.WEB-DL.mkv', videoUrl),
+      parsedFile: {
+        ...makeStream('v1', 'Show.S01E01.2160p.WEB-DL.mkv', videoUrl).parsedFile,
+        resolution: '2160p',
+        languages: ['English'],
+      },
+    } as ParsedStream;
+    const pal = {
+      ...makeStream('a-pal', 'Show.S01E01.1080p.WEB-DL.mkv', palUrl),
+      parsedFile: {
+        ...makeStream('a-pal', 'Show.S01E01.1080p.WEB-DL.mkv', palUrl).parsedFile,
+        languages: ['Spanish'],
+      },
+    } as ParsedStream;
+    const ntsc = {
+      ...makeStream('a-ntsc', 'Show.S01E01.1080p.WEB-DL.mkv', ntscUrl),
+      parsedFile: {
+        ...makeStream('a-ntsc', 'Show.S01E01.1080p.WEB-DL.mkv', ntscUrl).parsedFile,
+        languages: ['Spanish'],
+      },
+    } as ParsedStream;
+
+    const fallbackPair = await selectMuxPairAsync([video, pal], {
+      language: 'Spanish',
+      bestOfBoth: false,
+    });
+    assert.ok(fallbackPair);
+    assert.equal(fallbackPair.video.url, videoUrl);
+    assert.equal(fallbackPair.audio.url, palUrl);
+    assert.equal(fallbackPair.requireSyncConfirm, true);
+    assert.deepEqual(fallbackPair.audioTranscode, {
+      codec: 'eac3',
+      bitrate: '448k',
+      channels: 6,
+      tempoRatio: 0.959041,
+    });
+
+    resetMuxProbeState();
+    const sameFpsPair = await selectMuxPairAsync([video, pal, ntsc], {
+      language: 'Spanish',
+      bestOfBoth: false,
+    });
+    assert.ok(sameFpsPair);
+    assert.equal(sameFpsPair.audio.url, ntscUrl);
+    assert.equal(sameFpsPair.audioTranscode, undefined);
+  });
+
+  it('applies atempo and aligns PTS across seeks in HlsSession for PAL/NTSC tempoRatio', async (t) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'aiomux-pal-tempo-'));
+    const cacheRoot = path.join(dir, 'cache');
+    const videoPath = path.join(dir, 'video-23976.mkv');
+    const audioPath = path.join(dir, 'audio-25.mkv');
+    let server: ReturnType<typeof createServer> | undefined;
+    let session: Awaited<ReturnType<typeof createHlsSession>> | undefined;
+    try {
+      try {
+        await execFileAsync('ffmpeg', [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24000/1001:duration=12',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '24', '-keyint_min', '24', '-sc_threshold', '0',
+          videoPath,
+        ]);
+        await execFileAsync('ffmpeg', [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=12',
+          '-ac', '2', '-c:a', 'aac', '-b:a', '128k',
+          audioPath,
+        ]);
+      } catch {
+        t.skip('ffmpeg not available');
+        return;
+      }
+
+      const MIN_TEST_SIZE = 17 * 1024 * 1024;
+      const files: Record<string, string> = { '/video.mkv': videoPath, '/audio.mkv': audioPath };
+      server = createServer((req, res) => {
+        const file = files[req.url ?? ''];
+        if (!file) { res.writeHead(404).end(); return; }
+        const realSize = statSync(file).size;
+        const size = Math.max(realSize, MIN_TEST_SIZE);
+        const sendRange = (start: number, end: number) => {
+          if (start < realSize) {
+            const fileEnd = Math.min(end, realSize - 1);
+            const stream = createReadStream(file, { start, end: fileEnd });
+            if (fileEnd < end) {
+              stream.on('end', () => res.end(Buffer.alloc(end - fileEnd)));
+              stream.pipe(res, { end: false });
+            } else {
+              stream.pipe(res);
+            }
+          } else {
+            res.end(Buffer.alloc(end - start + 1));
+          }
+        };
+        const range = req.headers.range;
+        if (range) {
+          const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+          const start = m && m[1] ? Number(m[1]) : 0;
+          const end = m && m[2] ? Math.min(size - 1, Number(m[2])) : size - 1;
+          res.writeHead(206, {
+            'Content-Type': 'video/x-matroska',
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(end - start + 1),
+            'Content-Range': `bytes ${start}-${end}/${size}`,
+          });
+          sendRange(start, end);
+        } else {
+          res.writeHead(200, {
+            'Content-Type': 'video/x-matroska',
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(size),
+          });
+          sendRange(0, size - 1);
+        }
+      });
+      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+      const port = (server.address() as { port: number }).port;
+      session = await createHlsSession({
+        videoUrl: `http://127.0.0.1:${port}/video.mkv`,
+        audioUrl: `http://127.0.0.1:${port}/audio.mkv`,
+        audioTrackIndex: 0,
+        audioTranscode: { codec: 'aac', bitrate: '192k', channels: 2, tempoRatio: 0.959041 },
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: false,
+      });
+      const lastIdx = Math.max(0, session.segments.length - 1);
+      assert.ok(lastIdx > 0);
+      for (const idx of [0, lastIdx]) {
+        const seg = await session.getSegment(idx);
+        const { stdout } = await execFileAsync('ffprobe', [
+          '-v', 'error', '-print_format', 'json', '-show_streams', seg.file,
+        ]);
+        const parsed = JSON.parse(stdout) as {
+          streams: Array<{ codec_type: string; codec_name: string; start_time?: string }>;
+        };
+        const v = parsed.streams.find((s) => s.codec_type === 'video');
+        const a = parsed.streams.find((s) => s.codec_type === 'audio');
+        assert.equal(v?.codec_name, 'h264');
+        assert.equal(a?.codec_name, 'aac');
+        const vStart = Number(v?.start_time);
+        const aStart = Number(a?.start_time);
+        assert.ok(Math.abs(aStart - vStart) < 0.25, `seg${idx} audio start ${aStart} misaligned with video ${vStart}`);
+      }
     } finally {
       if (session) await session.close().catch(() => undefined);
       if (server) {

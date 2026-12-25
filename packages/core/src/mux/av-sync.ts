@@ -44,6 +44,8 @@ export interface DetectAvOffsetOptions {
   video: AvSyncVideoSource;
   audioUrl: string;
   audioDurationSec: number;
+  /** Audio speed multiplier (`videoCadence / audioCadence`, e.g. 23.976/25) when compensating PAL↔NTSC speedup. */
+  audioTempoRatio?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   /**
@@ -268,17 +270,21 @@ async function extractAudioCandidateFrames(
   durationSec: number,
   fps: number,
   timeoutMs: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  tempoRatio = 1
 ): Promise<NormalizedFrame[]> {
+  const rawStart = Math.max(0, startSec * tempoRatio);
+  const rawDur = Math.max(0.5, durationSec * tempoRatio);
+  const sampleFps = tempoRatio !== 1 ? fps / tempoRatio : fps;
   const buf = await runFfmpegRaw(
     [
       '-hide_banner', '-nostdin', '-loglevel', 'error',
       ...avSyncDecodeArgs(fps),
-      '-ss', Math.max(0, startSec).toFixed(3),
-      '-t', Math.max(0.5, durationSec).toFixed(3),
+      '-ss', rawStart.toFixed(3),
+      '-t', rawDur.toFixed(3),
       '-i', audioUrl,
       '-an', '-sn', '-dn',
-      '-vf', `fps=${fps},${ASPECT_CROP_SCALE}`,
+      '-vf', `fps=${tempoRatio !== 1 ? sampleFps.toFixed(6) : fps},${ASPECT_CROP_SCALE}`,
       '-f', 'rawvideo',
       'pipe:1',
     ],
@@ -347,8 +353,14 @@ export async function detectAvOffsetSec(
     return null;
   };
 
+  const tempoRatio =
+    options.audioTempoRatio !== undefined &&
+    Number.isFinite(options.audioTempoRatio) &&
+    options.audioTempoRatio > 0
+      ? options.audioTempoRatio
+      : 1;
   const videoDur = options.video.durationSec;
-  const audioDur = options.audioDurationSec;
+  const audioDur = options.audioDurationSec / tempoRatio;
   if (
     !Number.isFinite(videoDur) ||
     !Number.isFinite(audioDur) ||
@@ -394,7 +406,8 @@ export async function detectAvOffsetSec(
             win.durationSec,
             COARSE_FPS,
             remainingMs(),
-            passSignal
+            passSignal,
+            tempoRatio
           )
         ),
       ]);
@@ -456,7 +469,8 @@ export async function detectAvOffsetSec(
           fineDur,
           FINE_FPS,
           remainingMs(),
-          options.signal
+          options.signal,
+          tempoRatio
         );
         const fine = bestMatchIndex(
           refResult.frames,
@@ -533,7 +547,8 @@ export async function detectAvOffsetSec(
               lateDur,
               FINE_FPS,
               remainingMs(),
-              lateSignal
+              lateSignal,
+              tempoRatio
             ),
           ]);
           const richLateScene =
