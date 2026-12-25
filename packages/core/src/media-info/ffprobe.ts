@@ -4,7 +4,8 @@ import { hlsHeaders } from './hls.js';
 
 const PROBE_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
-const VIDEO_FRAME_SAMPLE = 5;
+/** Packets decoded from the start, for what only shows in frames. */
+const FRAME_SAMPLE = 5;
 const MAX_TEXT = 512;
 
 interface FfprobeStream {
@@ -35,6 +36,7 @@ interface FfprobeStream {
     side_data_type?: string;
     dv_profile?: number;
     dv_level?: number;
+    dv_bl_signal_compatibility_id?: number;
   }[];
   tags?: Record<string, string | undefined>;
   disposition?: Record<string, number | undefined>;
@@ -195,6 +197,7 @@ function toTrack(
             : undefined,
         dvProfile: number(dovi?.dv_profile),
         dvLevel: number(dovi?.dv_level),
+        dvCompatibilityId: number(dovi?.dv_bl_signal_compatibility_id),
         hdr10Plus: frames?.hdr10Plus.has(stream.index) || undefined,
       };
       return track;
@@ -226,27 +229,8 @@ function toTrack(
   }
 }
 
-/** Reference frames and HDR10+ metadata only show once a few frames decode. */
-async function probeFrames(
-  path: string,
-  url: string,
-  signal?: AbortSignal,
-  headerArgs: string[] = []
-): Promise<FrameFacts> {
-  const output = await run(
-    path,
-    [
-      '-select_streams',
-      'v',
-      '-show_streams',
-      '-show_frames',
-      '-read_intervals',
-      `%+#${VIDEO_FRAME_SAMPLE}`,
-      ...headerArgs,
-      url,
-    ],
-    signal
-  );
+/** Reference frames and HDR10+ metadata only show once frames decode. */
+function frameFacts(output: FfprobeOutput): FrameFacts {
   const refs = new Map<number, number>();
   for (const stream of output.streams ?? []) {
     if (stream.refs !== undefined) refs.set(stream.index, stream.refs);
@@ -280,6 +264,7 @@ export async function probeMediaInfo(
       key.trim().toLowerCase() !== 'host' &&
       typeof value === 'string' &&
       !/[\r\n\0]/.test(value)
+  );
   );
   const inputArgs = [
     ...(fast ? ['-analyzeduration', '1000000', '-probesize', '5000000'] : []),
@@ -319,7 +304,18 @@ export async function probeMediaInfo(
   try {
     output = await run(
       path,
-      ['-show_format', '-show_streams', '-show_chapters', ...inputArgs, url],
+      [
+        '-show_format',
+        '-show_streams',
+        '-show_chapters',
+        '-show_frames',
+        '-show_entries',
+        'frame=stream_index,side_data_list',
+        '-read_intervals',
+        `%+#${FRAME_SAMPLE}`,
+        ...inputArgs,
+        url,
+      ],
       signal
     );
   } catch (err) {
@@ -328,17 +324,50 @@ export async function probeMediaInfo(
     if (err instanceof FfprobeMissingError || signal?.aborted) throw err;
     output = await run(
       path,
-      ['-show_format', '-show_streams', ...inputArgs, url],
+      [
+        '-show_format',
+        '-show_streams',
+        '-show_frames',
+        '-show_entries',
+        'frame=stream_index,side_data_list',
+        '-read_intervals',
+        `%+#${FRAME_SAMPLE}`,
+        ...inputArgs,
+        url,
+      ],
       signal
     );
   }
   const streams = output.streams ?? [];
-  const frames = streams.some((s) => s.codec_type === 'video')
-    ? await probeFrames(path, url, signal, inputArgs).catch((err) => {
-        if (err instanceof FfprobeMissingError || signal?.aborted) throw err;
-        return undefined;
-      })
-    : undefined;
+  const video = new Set(
+    streams
+      .filter((s) => s.codec_type === 'video' && !s.disposition?.attached_pic)
+      .map((s) => s.index)
+  );
+  let frames: FrameFacts | undefined = frameFacts(output);
+  // The first packets may all be audio or subtitles.
+  if (
+    video.size > 0 &&
+    !output.frames?.some((f) => video.has(f.stream_index ?? -1))
+  ) {
+    frames = await run(
+      path,
+      [
+        '-select_streams',
+        'v',
+        '-show_streams',
+        '-show_frames',
+        '-read_intervals',
+        `%+#${FRAME_SAMPLE}`,
+        ...inputArgs,
+        url,
+      ],
+      signal
+    ).then(frameFacts, (err) => {
+      if (err instanceof FfprobeMissingError || signal?.aborted) throw err;
+      return undefined;
+    });
+  }
   const tracks = streams
     .map((s) => toTrack(s, frames))
     .filter((t): t is MediaTrack => t !== undefined)

@@ -25,6 +25,7 @@ const AUTO = '__auto__';
 type RowKind =
   | 'text'
   | 'textList'
+  | 'number'
   | 'numberList'
   | 'enum'
   | 'enumList'
@@ -131,6 +132,27 @@ const COMMON_ROWS: readonly Row[] = [
     field: 'stream.visualTags',
     kind: 'enumList',
     options: constants.VISUAL_TAGS,
+  },
+  {
+    key: 'dvProfile',
+    label: 'Dolby Vision profile',
+    field: 'stream.dvProfile',
+    kind: 'number',
+    help: 'Only media info fills this in, e.g. 5, 7 or 8',
+  },
+  {
+    key: 'dvCompatibilityId',
+    label: 'Dolby Vision compatibility ID',
+    field: 'stream.dvCompatibilityId',
+    kind: 'number',
+    help: 'Only media info fills this in, e.g. 1 for HDR10 or 4 for HLG',
+  },
+  {
+    key: 'dvLevel',
+    label: 'Dolby Vision level',
+    field: 'stream.dvLevel',
+    kind: 'number',
+    help: 'Only media info fills this in, e.g. 6',
   },
   {
     key: 'audioTags',
@@ -467,6 +489,21 @@ function ParsedFileRow({
               false
             )
           }
+          className="w-full"
+        />
+      );
+      break;
+    case 'number':
+      control = (
+        <TextInput
+          label={label}
+          moreHelp={row.help}
+          value={toText(value)}
+          placeholder="Not detected"
+          onValueChange={(next) => {
+            const number = Number(next?.trim() || NaN);
+            setOverride(row.key, Number.isNaN(number) ? undefined : number);
+          }}
           className="w-full"
         />
       );

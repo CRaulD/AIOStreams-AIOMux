@@ -208,7 +208,12 @@ export async function makeRequest(url: string, options: RequestOptions) {
       releaseBody(data.body);
       throw new Error('Proxy authentication required');
     }
-    const response = toResponse(method, data, urlObj.href);
+    const response = toResponse(method, data);
+    // As fetch() sets them; the URL is without credentials or fragment.
+    Object.defineProperties(response, {
+      url: { value: urlObj.href.split('#')[0] },
+      redirected: { value: redirects > 0 },
+    });
     await recordCooldown(cooldown, sentAt, response);
 
     if (options.redirect === 'manual') {

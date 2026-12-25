@@ -40,6 +40,8 @@ import {
   partySchema,
   appReportsSchema,
   aiomuxSchema,
+  torrentSchema,
+  engineSchema,
 } from './schema/index.js';
 
 export const runtimeSchemas = {
@@ -75,12 +77,24 @@ export const runtimeSchemas = {
   party: partySchema,
   appReports: appReportsSchema,
   aiomux: aiomuxSchema,
+  torrent: torrentSchema,
+  engine: engineSchema,
 } as const;
 
 export const runtimeKeyAliases: Record<string, string> = {
   'userLimits.maxNzbFailoverCount': 'userLimits.maxFailoverAttempts',
   'usenet.maxDownloadConnections': 'usenet.maxConcurrentDownloads',
   'jellyfin.maxPersonas': 'jellyfin.maxProfiles',
+  'builtins.getTorrent.lazily': 'builtins.torrent.lookup',
+  'builtins.getTorrent.timeout': 'builtins.torrent.lookupTimeout',
+  'builtins.getTorrent.concurrency': 'builtins.torrent.fetchConcurrency',
+  'builtins.grab.torrentCacheBytes': 'builtins.torrent.fileCacheBytes',
+  'builtins.grab.torrentDiskCacheBytes': 'builtins.torrent.fileDiskCacheBytes',
+  'builtins.debrid.useTorrentDownloadUrl': 'builtins.torrent.preferFiles',
+  'builtins.torrent.minimumBackgroundRefreshInterval':
+    'builtins.scrape.minimumBackgroundRefreshInterval',
+  'builtins.grab.nzbCacheBytes': 'proxy.nzb.cacheBytes',
+  'builtins.grab.nzbDiskCacheBytes': 'proxy.nzb.diskCacheBytes',
 };
 
 export const settingsStore = new SettingsStore(

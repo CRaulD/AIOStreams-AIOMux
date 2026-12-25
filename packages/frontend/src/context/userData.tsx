@@ -11,6 +11,7 @@ import {
 } from '../../../core/src/utils/constants';
 import { migrateProfiles } from '../../../core/src/utils/profiles';
 import { migrateStreamMergePresets } from '../../../core/src/utils/stream-merge-hls';
+import { renameLegacyServiceIds } from '../../../core/src/utils/service-ids';
 import { useStatus } from './status';
 import { computeUserDataDiff } from '../utils/diff/userData';
 import {
@@ -27,6 +28,7 @@ import {
 } from '@/lib/drafts';
 
 export function applyMigrations(config: any): UserData {
+  renameLegacyServiceIds(config);
   if (
     config &&
     config.addonPassword !== undefined &&

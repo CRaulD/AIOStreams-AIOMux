@@ -11,6 +11,10 @@ import {
   parseRetryAfter,
 } from '../utils/index.js';
 import type { UsenetStreamToken } from '../usenet/integration/tokens.js';
+import { openTorrentFile } from '../torrent/integration/stream-session.js';
+import type { TorrentStreamToken } from '../torrent/integration/tokens.js';
+import { openQbittorrentFile } from '../debrid/qbittorrent/stream.js';
+import type { QbittorrentStreamToken } from '../debrid/qbittorrent/tokens.js';
 import {
   isOwnHostRedirect,
   MIN_PLAUSIBLE_FILE_SIZE,
@@ -27,8 +31,20 @@ const HLS_URL_RE = /\.m3u8(?:[?#]|$)/i;
 
 const VIDEO_EXTENSION = /\.(mkv|mp4|m4v|avi|ts|m2ts|mov|webm|wmv|mpg|mpeg)$/i;
 
-export function engineReader(decoded: UsenetStreamToken): Promise<OpenedFile> {
+export function usenetReader(decoded: UsenetStreamToken): Promise<OpenedFile> {
   return openUsenetFile(decoded);
+}
+
+export function torrentReader(
+  decoded: TorrentStreamToken
+): Promise<OpenedFile> {
+  return openTorrentFile(decoded);
+}
+
+export function qbittorrentReader(
+  decoded: QbittorrentStreamToken
+): Promise<OpenedFile> {
+  return openQbittorrentFile(decoded);
 }
 
 export function contentDispositionName(
@@ -489,11 +505,10 @@ export async function httpReader(
     );
   }
   await head.body?.cancel().catch(() => undefined);
-  const first = rewriteRequestUrl(new URL(url));
-  first.hash = '';
-  // undici builds our Response from status/headers only, so `url` is empty
-  // here; only run the error-video heuristic when a final URL is reported.
-  if (head.url && head.url !== first.href && isOwnHostRedirect(url, head.url)) {
+  const requested = rewriteRequestUrl(new URL(url)).href;
+  const errorVideo = (response: Response) =>
+    response.redirected && isOwnHostRedirect(requested, response.url);
+  if (errorVideo(head)) {
     throw new Error('redirected to an error video');
   }
   if (size < MIN_PLAUSIBLE_FILE_SIZE) {
@@ -523,6 +538,10 @@ export async function httpReader(
           retryTransient,
           retryMaxWaitMs
         );
+        if (errorVideo(response)) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new Error('redirected to an error video');
+        }
         const range = contentRange(response.headers.get('content-range'));
         const maxEnd = Math.min(e, size);
         const validRange =
