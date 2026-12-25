@@ -16,6 +16,7 @@ import {
 import { Switch } from '@aiostreams/ui/switch';
 import { TextInput } from '@aiostreams/ui/text-input';
 import { Tooltip } from '@aiostreams/ui/tooltip';
+import { FaRegTrashAlt } from 'react-icons/fa';
 import { FiCopy, FiEdit2, FiPlus, FiTrash2 } from 'react-icons/fi';
 import { toast } from 'sonner';
 import { useMenu } from '@/context/menu';
@@ -36,7 +37,6 @@ import { SettingsCard } from '../../../shared/settings-card';
 import { GuardSettingsCard } from './stream-merge/GuardSettingsCard';
 import { ServerCapacityPanel } from './stream-merge/CapacityPanel';
 import {
-  ItemActions,
   rowActionsClass,
   rowControlsClass,
   SortableList,
@@ -1528,7 +1528,14 @@ function PreferenceOrderCard({
           >
             <span className="text-sm font-medium flex-1 truncate">{value}</span>
             <div className={rowActionsClass}>
-              <ItemActions rows={sortable} index={index} />
+              <IconButton
+                size="sm"
+                rounded
+                icon={<FaRegTrashAlt />}
+                intent="alert-subtle"
+                aria-label={`Remove ${value}`}
+                onClick={() => sortable.removeAt(index)}
+              />
             </div>
           </SortableRow>
         ))}
