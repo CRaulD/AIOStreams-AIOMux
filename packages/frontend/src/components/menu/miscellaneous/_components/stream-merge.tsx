@@ -36,6 +36,7 @@ import { SettingsCard } from '../../../shared/settings-card';
 import { GuardSettingsCard } from './stream-merge/GuardSettingsCard';
 import { ServerCapacityPanel } from './stream-merge/CapacityPanel';
 import {
+  ItemActions,
   rowActionsClass,
   rowControlsClass,
   SortableList,
@@ -126,7 +127,7 @@ const BUCKET_HELP: Record<BucketKey, string> = {
   excluded:
     'Excluded overrides Required: a candidate matching any of these values is never used.',
   preferred:
-    'Preferred only adds ranking weight; it does not exclude other values, and the order inside the list does not matter.',
+    'Preferred ranks matching candidates ahead of others without excluding non-matching values. Control priority order below (first item wins).',
 };
 
 const NUMERIC_LIMITS: Record<
@@ -642,14 +643,24 @@ export function StreamMergeCard() {
     id: string,
     category: FilterCategoryId,
     bucket: BucketKey,
-    values: string[]
+    values: string[],
+    exactOrder = false
   ) => {
     updatePreset(id, (preset) => {
       // Keep every other category/bucket as saved; only replace the edited list.
       const filters = {
         ...(preset.filters ?? emptyFilters()),
       } as unknown as Record<FilterCategoryId, MergeBucket>;
-      filters[category] = { ...(filters[category] ?? {}), [bucket]: values };
+      let nextValues = values;
+      if (bucket === 'preferred' && !exactOrder) {
+        const prev = filters[category]?.preferred ?? [];
+        const nextSet = new Set(values);
+        nextValues = [
+          ...prev.filter((value) => nextSet.has(value)),
+          ...values.filter((value) => !prev.includes(value)),
+        ];
+      }
+      filters[category] = { ...(filters[category] ?? {}), [bucket]: nextValues };
       preset.filters = filters as unknown as StreamMergePreset['filters'];
     });
   };
@@ -915,36 +926,66 @@ export function StreamMergeCard() {
             </SettingsCard>
           )}
 
-          {filterCategory && (
-            <SettingsCard
-              title={`${filterCategory.label} selection`}
-              description="Excluded overrides Required. Preferred only adds ranking weight."
-            >
-              {(['required', 'excluded', 'preferred'] as BucketKey[]).map(
-                (bucket) => (
-                  <Combobox
-                    key={bucket}
-                    label={`${BUCKET_LABELS[bucket]} ${filterCategory.singular}`}
-                    help={BUCKET_HELP[bucket]}
-                    value={bucketValues(preset, filterCategory.id, bucket)}
-                    onValueChange={(values) =>
-                      changeBucket(preset.id, filterCategory.id, bucket, values)
+          {filterCategory && (() => {
+            const preferredValues = bucketValues(
+              preset,
+              filterCategory.id,
+              'preferred'
+            );
+            return (
+              <>
+                <SettingsCard
+                  title={`${filterCategory.label} selection`}
+                  description="Excluded overrides Required. Preferred ranks matching candidates in the order below."
+                >
+                  {(['required', 'excluded', 'preferred'] as BucketKey[]).map(
+                    (bucket) => (
+                      <Combobox
+                        key={bucket}
+                        label={`${BUCKET_LABELS[bucket]} ${filterCategory.singular}`}
+                        help={BUCKET_HELP[bucket]}
+                        value={bucketValues(preset, filterCategory.id, bucket)}
+                        onValueChange={(values) =>
+                          changeBucket(
+                            preset.id,
+                            filterCategory.id,
+                            bucket,
+                            values
+                          )
+                        }
+                        options={filterCategory.values.map((value) => ({
+                          value,
+                          label: value,
+                          textValue: value,
+                        }))}
+                        multiple
+                        emptyMessage={`No ${filterCategory.singular} values available`}
+                        placeholder={`Select ${BUCKET_LABELS[
+                          bucket
+                        ].toLowerCase()} ${filterCategory.singular}...`}
+                      />
+                    )
+                  )}
+                </SettingsCard>
+
+                {preferredValues.length > 0 && (
+                  <PreferenceOrderCard
+                    label={filterCategory.label}
+                    values={preferredValues}
+                    onChange={(next) =>
+                      changeBucket(
+                        preset.id,
+                        filterCategory.id,
+                        'preferred',
+                        next,
+                        true
+                      )
                     }
-                    options={filterCategory.values.map((value) => ({
-                      value,
-                      label: value,
-                      textValue: value,
-                    }))}
-                    multiple
-                    emptyMessage={`No ${filterCategory.singular} values available`}
-                    placeholder={`Select ${BUCKET_LABELS[
-                      bucket
-                    ].toLowerCase()} ${filterCategory.singular}...`}
                   />
-                )
-              )}
-            </SettingsCard>
-          )}
+                )}
+              </>
+            );
+          })()}
 
           {parsed.sub === 'video-addons' && (
             <SettingsCard
@@ -1431,5 +1472,37 @@ export function StreamMergeCard() {
 
       <ConfirmationDialog {...removeDialogProps} />
     </>
+  );
+}
+
+function PreferenceOrderCard({
+  label,
+  values,
+  onChange,
+}: {
+  label: string;
+  values: string[];
+  onChange: (next: string[]) => void;
+}) {
+  const sortable = useSortableRows(values, onChange);
+  return (
+    <SettingsCard
+      title="Preference Order"
+      description={`Drag to reorder your preferred ${label.toLowerCase()}`}
+    >
+      <SortableList rows={sortable}>
+        {values.map((value, index) => (
+          <SortableRow
+            key={sortable.keyAt(index)}
+            id={sortable.keyAt(index)}
+          >
+            <span className="text-sm font-medium flex-1 truncate">{value}</span>
+            <div className={rowActionsClass}>
+              <ItemActions rows={sortable} index={index} />
+            </div>
+          </SortableRow>
+        ))}
+      </SortableList>
+    </SettingsCard>
   );
 }
