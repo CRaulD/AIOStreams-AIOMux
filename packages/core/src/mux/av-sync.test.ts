@@ -965,4 +965,92 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       await session.close();
     }
   });
+
+  it('syncs a pure PAL 25fps donor with +2s intro offset and rejects a PAL donor with a 2s mid-episode cut', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const palRatio = 24000 / 1001 / 25;
+    const ntscFile = join(rootDir, 'pal-test-ntsc.mp4');
+    const palIntroFile = join(rootDir, 'pal-test-intro.mp4');
+    const palCutFile = join(rootDir, 'pal-test-cut.mp4');
+    // 30s 23.976fps scene-rich video (testsrc2 guarantees high contrast & motion at every probe point).
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24000/1001:duration=30',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '24', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+        ntscFile,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    // Pure PAL speedup (25fps) with a 2.0s intro prepended at the start.
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'color=c=blue:size=320x180:rate=25:duration=2',
+        '-i', ntscFile,
+        '-filter_complex',
+        `[1:v]setpts=${palRatio.toFixed(6)}*PTS,fps=25[main];[0:v][main]concat=n=2:v=1:a=0[v]`,
+        '-map', '[v]', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '25', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+        palIntroFile,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    // PAL speedup (25fps) with a 2.0s regional cut removed from the middle (12s..14s in NTSC time).
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-i', ntscFile,
+        '-filter_complex',
+        `[0:v]trim=0:12,setpts=PTS-STARTPTS[a];[0:v]trim=14:30,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0,setpts=${palRatio.toFixed(6)}*PTS,fps=25[v]`,
+        '-map', '[v]', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '25', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+        palCutFile,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+
+    const probeDur = (file: string) =>
+      Number(
+        execFileSync(
+          'ffprobe',
+          ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', file],
+          { encoding: 'utf8' }
+        ).trim()
+      );
+    const ntscDur = probeDur(ntscFile);
+    const palIntroDur = probeDur(palIntroFile);
+    const palCutDur = probeDur(palCutFile);
+
+    const pureResult = await detectAvOffsetSec({
+      video: { type: 'url', url: ntscFile, durationSec: ntscDur },
+      audioUrl: palIntroFile,
+      audioDurationSec: palIntroDur,
+      audioTempoRatio: palRatio,
+      reportMismatch: true,
+      timeoutMs: 12_000,
+    });
+    assert.ok(pureResult, 'expected pure PAL speedup sync result');
+    assert.equal(pureResult.incompatibleCut, undefined);
+    assert.equal(pureResult.mismatch, undefined);
+    const expectedVideoTimelineOffset = 2.0 / palRatio;
+    assert.ok(
+      Math.abs(pureResult.offsetSec - expectedVideoTimelineOffset) <= 0.35,
+      `expected PAL intro offset ~${expectedVideoTimelineOffset.toFixed(3)}s, got ${pureResult.offsetSec}`
+    );
+
+    const cutResult = await detectAvOffsetSec({
+      video: { type: 'url', url: ntscFile, durationSec: ntscDur },
+      audioUrl: palCutFile,
+      audioDurationSec: palCutDur,
+      audioTempoRatio: palRatio,
+      reportMismatch: true,
+      timeoutMs: 12_000,
+    });
+    assert.equal(cutResult?.incompatibleCut, true);
+  });
 });

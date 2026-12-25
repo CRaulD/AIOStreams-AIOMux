@@ -3479,6 +3479,8 @@ export interface MuxAudioSource {
   durationSec?: number;
   /** Confirmed track quality, used to recompute the audio transcode plan on failover. */
   quality?: MuxAudioQuality;
+  /** PAL↔NTSC audio playback speed multiplier preserved across backup promotion. */
+  tempoRatio?: number;
 }
 
 export interface MuxVideoSource {
@@ -5199,6 +5201,9 @@ async function selectMuxPairWithProbe(
   }
 
   if (!attemptInfo?.retryVideo && palFallbackAudios.length > 0) {
+    palFallbackAudios.sort(
+      (a, b) => audioRanked.indexOf(a.audio) - audioRanked.indexOf(b.audio)
+    );
     const pal = palFallbackAudios[0]!;
     const audioTrack = pal.probe;
     const audio = pal.audio;
@@ -5207,6 +5212,7 @@ async function selectMuxPairWithProbe(
     if (audioTranscode && audioTrack.index !== null && audioTrack.language !== null) {
       const details = audioTrackDetails(audioTrack.quality);
       const videoHeight = resolvedVideoHeight(selectedVideo);
+      const primaryAudioUrl = audioTrack.resolvedUrl ?? audio.url!;
       const originalVideoBackup: MuxVideoSource[] =
         selectedVideoUrl && selectedVideoUrl !== selectedVideo.url && selectedVideo.url
           ? [{
@@ -5224,8 +5230,35 @@ async function selectMuxPairWithProbe(
               ...(audioSourceQuality(audioTrack.quality)
                 ? { quality: audioSourceQuality(audioTrack.quality) }
                 : {}),
+              tempoRatio: pal.tempoRatio,
             }]
           : [];
+      const seenBackupUrls = new Set<string>([
+        primaryAudioUrl,
+        ...originalAudioBackup.map((entry) => entry.url),
+      ]);
+      const otherPalBackups: MuxAudioSource[] = [];
+      for (const entry of palFallbackAudios.slice(1)) {
+        if (otherPalBackups.length >= 3) break;
+        const backupUrl = entry.probe.resolvedUrl ?? entry.audio.url;
+        if (!backupUrl || seenBackupUrls.has(backupUrl)) continue;
+        seenBackupUrls.add(backupUrl);
+        const backupDurationSec =
+          entry.probe.duration ?? streamDurationSeconds(entry.audio);
+        const backupQuality = audioSourceQuality(entry.probe.quality);
+        otherPalBackups.push({
+          url: backupUrl,
+          headers: entry.audio.requestHeaders ?? entry.audio.responseHeaders,
+          trackIndex: entry.probe.index,
+          ...(entry.audio.filename ? { filename: entry.audio.filename } : {}),
+          ...(backupDurationSec !== undefined
+            ? { durationSec: backupDurationSec }
+            : {}),
+          ...(backupQuality ? { quality: backupQuality } : {}),
+          tempoRatio: entry.tempoRatio,
+        });
+      }
+      const backupAudios = [...originalAudioBackup, ...otherPalBackups];
       const secondaryAudio = options.includeOriginalAudio
         ? pickSecondaryOriginalAudio(
             selectedVideo.url,
@@ -5250,6 +5283,7 @@ async function selectMuxPairWithProbe(
           tempoRatio: pal.tempoRatio,
           audioCodec: audioTranscode.codec,
           audioBitrate: audioTranscode.bitrate,
+          backupAudiosCount: backupAudios.length,
         },
         'selectMuxPairAsync: using PAL/NTSC audio tempo fallback'
       );
@@ -5271,7 +5305,7 @@ async function selectMuxPairWithProbe(
         requireSyncConfirm: true,
         audioTranscode,
         ...(secondaryAudio ? { secondaryAudio } : {}),
-        ...(originalAudioBackup.length > 0 ? { backupAudios: originalAudioBackup } : {}),
+        ...(backupAudios.length > 0 ? { backupAudios } : {}),
         ...(originalVideoBackup.length > 0 ? { backupVideos: originalVideoBackup } : {}),
       };
     }

@@ -190,10 +190,11 @@ function promoteBackupAudio(
   session.audioDurationSec = next.durationSec;
   // Keep the cache/sync key tied to the promoted donor when it is known.
   if (next.filename) session.audioFilename = next.filename;
-  // The promoted donor has its own codec; never keep the old donor's plan.
-  const audioTranscode = next.quality
-    ? resolveAudioTranscode(next.quality)
-    : undefined;
+  // The promoted donor has its own codec/tempo plan; never keep the old donor's plan.
+  const audioTranscode =
+    next.quality || next.tempoRatio !== undefined
+      ? resolveAudioTranscode(next.quality, next.tempoRatio)
+      : undefined;
   if (audioTranscode) session.audioTranscode = audioTranscode;
   else delete session.audioTranscode;
   validatePromotedSecondaryAudio(session);

@@ -440,6 +440,91 @@ describe('audio-only transcode fallback', () => {
     assert.equal(sameFpsPair.audioTranscode, undefined);
   });
 
+  it('ranks PAL fallback donors deterministically and preserves tempoRatio on backupAudios', async (t) => {
+    const videoUrl = 'https://pal-bk.example/video-23976.mkv';
+    const pal1Url = 'https://pal-bk.example/audio-25-high.mkv';
+    const pal2Url = 'https://pal-bk.example/audio-25-low.mkv';
+
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size: 20 * 1024 * 1024,
+        hlsUrl: url,
+        resolvedUrl: url,
+        open: async () => Readable.from(Buffer.alloc(0)),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_p: string, url: string) => {
+      if (url === videoUrl) {
+        return {
+          reportedBy: 'ffprobe',
+          duration: 1800,
+          chapters: false,
+          tracks: [{ type: 'video', index: 0, width: 3840, height: 2160, fps: 23.976 }],
+        };
+      }
+      if (url === pal1Url) {
+        return {
+          reportedBy: 'ffprobe',
+          duration: 1726,
+          chapters: false,
+          tracks: [
+            { type: 'video', index: 0, width: 1920, height: 1080, fps: 25 },
+            { type: 'audio', index: 1, language: 'spa', codec: 'eac3', channels: 6 },
+          ],
+        };
+      }
+      return {
+        reportedBy: 'ffprobe',
+        duration: 1726,
+        chapters: false,
+        tracks: [
+          { type: 'video', index: 0, width: 1280, height: 720, fps: 25 },
+          { type: 'audio', index: 1, language: 'spa', codec: 'aac', channels: 2 },
+        ],
+      };
+    });
+
+    const video = {
+      ...makeStream('v1', 'Show.S01E01.2160p.WEB-DL.mkv', videoUrl),
+      parsedFile: {
+        ...makeStream('v1', 'Show.S01E01.2160p.WEB-DL.mkv', videoUrl).parsedFile,
+        resolution: '2160p',
+        languages: ['English'],
+      },
+    } as ParsedStream;
+    const palHigh = {
+      ...makeStream('a-pal-1', 'Show.S01E01.1080p.WEB-DL.DDP5.1.mkv', pal1Url),
+      parsedFile: {
+        ...makeStream('a-pal-1', 'Show.S01E01.1080p.WEB-DL.DDP5.1.mkv', pal1Url).parsedFile,
+        resolution: '1080p',
+        languages: ['Spanish'],
+        audioChannels: ['5.1'],
+      },
+    } as ParsedStream;
+    const palLow = {
+      ...makeStream('a-pal-2', 'Show.S01E01.720p.HDTV.AAC2.0.mkv', pal2Url),
+      parsedFile: {
+        ...makeStream('a-pal-2', 'Show.S01E01.720p.HDTV.AAC2.0.mkv', pal2Url).parsedFile,
+        resolution: '720p',
+        languages: ['Spanish'],
+        audioChannels: ['2.0'],
+      },
+    } as ParsedStream;
+
+    const pair = await selectMuxPairAsync([video, palLow, palHigh], {
+      language: 'Spanish',
+      bestOfBoth: false,
+    });
+    assert.ok(pair);
+    assert.equal(pair.video.url, videoUrl);
+    assert.equal(pair.audio.url, pal1Url);
+    assert.equal(pair.audioTranscode?.tempoRatio, 0.959041);
+    assert.ok(pair.backupAudios && pair.backupAudios.length === 1);
+    assert.equal(pair.backupAudios[0]!.url, pal2Url);
+    assert.equal(pair.backupAudios[0]!.tempoRatio, 0.959041);
+  });
+
   it('applies atempo and aligns PTS across seeks in HlsSession for PAL/NTSC tempoRatio', async (t) => {
     const dir = await mkdtemp(path.join(tmpdir(), 'aiomux-pal-tempo-'));
     const cacheRoot = path.join(dir, 'cache');

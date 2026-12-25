@@ -3525,7 +3525,9 @@ async function prepareContent(
             videoOffsetSec: video.offsetSec,
           };
         }
-        const dubOffsetSec = dub ? Math.round(dub.offsetSec * 1000) / 1000 : 0;
+        const dubOffsetSec = dub
+          ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
+          : 0;
         const total =
           Math.round((video.offsetSec + dubOffsetSec) * 1000) / 1000;
         return {
