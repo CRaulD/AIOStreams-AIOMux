@@ -26,6 +26,7 @@ import {
 import { withLoopbackUrl } from '../media-info/loopback.js';
 import { withBlockCache } from '../media-info/block-cache.js';
 import { probeMediaInfo } from '../media-info/ffprobe.js';
+import { fastProbeMedia } from './fast-probe.js';
 import {
   mediaInfoIdentity,
   storeProbeMediaInfo,
@@ -1311,8 +1312,23 @@ function audioScore(
   priority: number,
   filters?: StreamMergeBucketFilters,
   bestOfBoth = false,
-  streamTypes?: string[]
+  streamTypes?: string[],
+  preferSmallestDonor = false
 ): number[] {
+  if (preferSmallestDonor) {
+    return [
+      priority,
+      ...preferredMergeScores(stream, AUDIO_MERGE_BUCKETS, filters),
+      preferredStreamTypeScore(stream, streamTypes),
+      metadataAudioTagScore(stream),
+      audioChannelsRank(stream),
+      stream.size && stream.size > 0
+        ? -stream.size
+        : -Number.MAX_SAFE_INTEGER,
+      -namedResolution(stream),
+      stream.torrent?.seeders ?? 0,
+    ];
+  }
   if (bestOfBoth) {
     return [priority, ...audioMetadataQualityScore(stream, filters, streamTypes)];
   }
@@ -1618,6 +1634,38 @@ export async function openProbedInput(
 /** Test mocks replace these two boundaries; playback still uses openProbedInput directly. */
 export const muxProbe = { open: openProbedInput, mediaInfo: probeMediaInfo };
 
+async function probeOpenedFileMediaInfo(
+  input: Awaited<ReturnType<typeof openProbedInput>>,
+  signal: AbortSignal,
+  headers?: Record<string, string>,
+  urlOrName?: string
+): Promise<MediaInfoRecord | undefined> {
+  const nonFastProbeHint =
+    urlOrName !== undefined &&
+    /\.(ts|m2ts|avi|wmv|mpg|mpeg)(?:[?#]|$)/i.test(urlOrName);
+  if (
+    muxProbe.mediaInfo === probeMediaInfo &&
+    !input.sequential &&
+    !input.file.hlsUrl &&
+    !nonFastProbeHint
+  ) {
+    const fast = await fastProbeMedia(input.file, signal);
+    if (fast) return fast;
+  }
+  return withLoopbackUrl(
+    input.file,
+    (loopUrl) =>
+      muxProbe.mediaInfo(
+        'ffprobe',
+        loopUrl,
+        signal,
+        input.file.hlsUrl ? headers : undefined,
+        true
+      ),
+    input.sequential
+  );
+}
+
 /**
  * Real vertical resolution via a partial ffprobe over Range requests. Each
  * selection opens the origin once, so a dead signed URL is caught even when the
@@ -1773,18 +1821,7 @@ async function probeRealResolution(
         ).then((info) =>
           info ? { ...info, duration: hlsIndex.duration } : undefined
         )
-      : await withLoopbackUrl(
-          input.file,
-          (loopUrl) =>
-            muxProbe.mediaInfo(
-              'ffprobe',
-              loopUrl,
-              signal,
-              input.file.hlsUrl ? headers : undefined,
-              true
-            ),
-          input.sequential
-        );
+      : await probeOpenedFileMediaInfo(input, signal, headers, url);
     result = await Promise.resolve(probedInfo).then(async (info) => {
       if (!info) {
         mergeSnapshot(url, {
@@ -3380,17 +3417,11 @@ async function probeAudioTrackIndex(
   const timeout = setTimeout(() => controller.abort(), probeBudgetMs);
   const probeStarted = Date.now();
   try {
-    return await withLoopbackUrl(
-      input.file,
-      (loopUrl) =>
-        muxProbe.mediaInfo(
-          'ffprobe',
-          loopUrl,
-          signal,
-          input.file.hlsUrl ? headers : undefined,
-          true
-        ),
-      input.sequential
+    return await probeOpenedFileMediaInfo(
+      input,
+      signal,
+      headers,
+      url
     ).then(async (info) => {
       if (!info) throw new Error('Audio probe returned no media info');
       rememberBounded(probeMediaInfoCache, url, info, MAX_PROBE_SNAPSHOTS);
@@ -3611,6 +3642,8 @@ export interface StreamMergeOptions extends StreamMergePoolOptions {
   waitBudgetMs?: number;
   /** Requested metadata titles (original + aliases) used by the title guard. */
   titles?: string[];
+  /** Client mode: after audio quality (channels/codec/preferred buckets), prefer the smallest donor file to minimize client bandwidth. */
+  preferSmallestDonor?: boolean;
 }
 
 interface InternalStreamMergeOptions extends StreamMergeOptions {
@@ -3984,14 +4017,16 @@ async function selectMuxPairWithProbe(
               a.priority,
               options.filters,
               bestOfBoth,
-              options.streamTypes
+              options.streamTypes,
+              options.preferSmallestDonor === true
             ),
             audioScore(
               b.stream,
               b.priority,
               options.filters,
               bestOfBoth,
-              options.streamTypes
+              options.streamTypes,
+              options.preferSmallestDonor === true
             )
           )
       )
@@ -4412,7 +4447,8 @@ async function selectMuxPairWithProbe(
           prewarmHit ? Math.max(priority, 2) + 1 : priority,
           options.filters,
           bestOfBoth,
-          options.streamTypes
+          options.streamTypes,
+          options.preferSmallestDonor === true
         ),
       };
     })

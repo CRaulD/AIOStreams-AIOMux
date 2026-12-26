@@ -123,6 +123,7 @@ describe('buildClientMergeStream', () => {
       notWebReady: true,
       audioUrl: audio.url,
       audioHeaders: audio.requestHeaders,
+      audioDelayLanguage: 'Portuguese',
     });
     assert.deepEqual(merged.requestHeaders, video.requestHeaders);
     assert.deepEqual(merged.responseHeaders, video.responseHeaders);
@@ -143,6 +144,25 @@ describe('buildClientMergeStream', () => {
     );
     assert.equal(unpinned.filename, 'AIOMux Portuguese');
     assert.equal(unpinned.addon.pinPosition, undefined);
+
+    const synced = buildClientMergeStream(
+      pair,
+      'Portuguese',
+      false,
+      undefined,
+      -1250
+    );
+    assert.equal(synced.otherBehaviorHints?.audioDelayMs, -1250);
+    assert.equal(synced.otherBehaviorHints?.audioDelayLanguage, 'Portuguese');
+
+    const tinyDelay = buildClientMergeStream(
+      pair,
+      'Portuguese',
+      false,
+      undefined,
+      20
+    );
+    assert.equal(tinyDelay.otherBehaviorHints?.audioDelayMs, undefined);
   });
 });
 

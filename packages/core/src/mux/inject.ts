@@ -20,6 +20,10 @@ import {
 } from './index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from './hls-session.js';
 import {
+  detectDubOffsetSec,
+  hasStrictCrossFileConsensus,
+} from './audio-sync.js';
+import {
   aiomuxGuardEnabled,
   capacityDiagnosticMessage,
   capacityGuard,
@@ -242,11 +246,113 @@ function cardAddon(
     : addon;
 }
 
+const CLIENT_SYNC_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const CLIENT_SYNC_CACHE_MAX_ENTRIES = 500;
+const CLIENT_SYNC_MIN_DURATION_SEC = 60;
+const CLIENT_SYNC_MIN_GAP_SEC = 0.5;
+const CLIENT_SYNC_MIN_EMIT_MS = 50;
+const CLIENT_SYNC_MAX_MS = 15_000;
+const clientSyncCache = new Map<
+  string,
+  { delayMs: number; expiresAt: number }
+>();
+
+function clientSyncCacheKey(pair: MuxPair): string {
+  const videoKey =
+    pair.video.filename ??
+    (pair.video.size ? String(pair.video.size) : undefined) ??
+    pair.video.url?.split('?')[0] ??
+    '';
+  const audioKey =
+    pair.audio.filename ??
+    (pair.audio.size ? String(pair.audio.size) : undefined) ??
+    pair.audio.url?.split('?')[0] ??
+    '';
+  return `${videoKey}|${audioKey}|${pair.audioTrackIndex}`;
+}
+
+async function resolveClientAudioDelayMs(
+  pair: MuxPair,
+  timeoutMs = 8_000
+): Promise<number | undefined> {
+  if (!pair.video.url || !pair.audio.url || pair.video.url === pair.audio.url) {
+    return undefined;
+  }
+  const hasGap =
+    pair.videoDurationSec !== undefined &&
+    pair.audioDurationSec !== undefined &&
+    Math.abs(pair.videoDurationSec - pair.audioDurationSec) >=
+      CLIENT_SYNC_MIN_GAP_SEC;
+  if (!pair.requireSyncConfirm && !hasGap) {
+    return undefined;
+  }
+  const durationSec = pair.audioDurationSec ?? pair.videoDurationSec ?? 0;
+  if (durationSec < CLIENT_SYNC_MIN_DURATION_SEC) {
+    return undefined;
+  }
+
+  const key = clientSyncCacheKey(pair);
+  const now = Date.now();
+  const cached = clientSyncCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return Math.abs(cached.delayMs) >= CLIENT_SYNC_MIN_EMIT_MS
+      ? cached.delayMs
+      : undefined;
+  }
+
+  const storeCache = (delayMs: number) => {
+    if (clientSyncCache.size >= CLIENT_SYNC_CACHE_MAX_ENTRIES) {
+      const oldestKey = clientSyncCache.keys().next().value;
+      if (oldestKey !== undefined) clientSyncCache.delete(oldestKey);
+    }
+    clientSyncCache.set(key, {
+      delayMs,
+      expiresAt: now + CLIENT_SYNC_CACHE_TTL_MS,
+    });
+  };
+
+  try {
+    const initialOffsetSec =
+      pair.videoDurationSec !== undefined && pair.audioDurationSec !== undefined
+        ? pair.audioDurationSec - pair.videoDurationSec
+        : undefined;
+    const result = await detectDubOffsetSec({
+      audioUrl: pair.audio.url,
+      audioTrackIndex: pair.audioTrackIndex,
+      referenceUrl: pair.video.url,
+      durationSec,
+      initialOffsetSec,
+      timeoutMs,
+    });
+    if (result && hasStrictCrossFileConsensus(result)) {
+      const delayMs = Math.max(
+        -CLIENT_SYNC_MAX_MS,
+        Math.min(CLIENT_SYNC_MAX_MS, Math.round(-result.offsetSec * 1000))
+      );
+      storeCache(delayMs);
+      return Math.abs(delayMs) >= CLIENT_SYNC_MIN_EMIT_MS ? delayMs : undefined;
+    }
+    storeCache(0);
+    return undefined;
+  } catch (error) {
+    logger.debug(
+      {
+        err: error instanceof Error ? error.message : String(error),
+        videoFilename: pair.video.filename,
+        audioFilename: pair.audio.filename,
+      },
+      'client Stream Merge audio sync probe skipped'
+    );
+    return undefined;
+  }
+}
+
 export function buildClientMergeStream(
   pair: MuxPair,
   label: string,
   pinToTop = false,
-  card?: StreamMergeCardSnapshot
+  card?: StreamMergeCardSnapshot,
+  audioDelayMs?: number
 ): ParsedStream {
   const { video, audio } = pair;
   const audioHeaders = audio.requestHeaders ?? audio.responseHeaders;
@@ -290,6 +396,12 @@ export function buildClientMergeStream(
       audioUrl: audio.url!,
       ...(audioHeaders && Object.keys(audioHeaders).length > 0
         ? { audioHeaders }
+        : {}),
+      ...(pair.audioLanguage ? { audioDelayLanguage: pair.audioLanguage } : {}),
+      ...(typeof audioDelayMs === 'number' &&
+      Number.isFinite(audioDelayMs) &&
+      Math.abs(audioDelayMs) >= CLIENT_SYNC_MIN_EMIT_MS
+        ? { audioDelayMs: Math.round(audioDelayMs) }
         : {}),
     },
     // The client fetches the video directly; do not leak donor alternatives.
@@ -911,6 +1023,7 @@ export async function injectStreamMergeStreams(
         ...selectionOptions,
         timeoutMs: 15_000,
         parallelAudioPrewarm: true,
+        preferSmallestDonor: true,
       });
       if (
         !pair ||
@@ -924,15 +1037,23 @@ export async function injectStreamMergeStreams(
         );
         return streams;
       }
+      const audioDelayMs = await resolveClientAudioDelayMs(pair);
       logger.info(
         {
           language: label,
           videoFilename: pair.video.filename,
           audioFilename: pair.audio.filename,
+          ...(audioDelayMs !== undefined ? { audioDelayMs } : {}),
         },
         'injecting client Stream Merge stream'
       );
-      const mergeStream = buildClientMergeStream(pair, label, pinToTop);
+      const mergeStream = buildClientMergeStream(
+        pair,
+        label,
+        pinToTop,
+        undefined,
+        audioDelayMs
+      );
       return options.onlyMerged ? [mergeStream] : [...streams, mergeStream];
     } catch (error) {
       logger.warn(
@@ -1404,6 +1525,7 @@ export async function injectStreamMergePresetStreams(
           ...selectionOptions,
           timeoutMs: options.selectionTimeoutMs ?? 15_000,
           parallelAudioPrewarm: true,
+          preferSmallestDonor: true,
         });
         if (!pair) {
           logger.warn(
@@ -1424,11 +1546,21 @@ export async function injectStreamMergePresetStreams(
               language: label,
               videoFilename: pair.video.filename,
             },
-            'Stream Merge preset winning video already has target audio, skipping injection'
+            'Stream Merge client preset winning video already has target audio, emitting direct card'
           );
-          if (!pinToTop) return null;
-          return { kind: 'native', videoId: pair.video.id, index };
+          return {
+            kind: 'card',
+            card: buildDirectMergeStream(
+              pair.video,
+              label,
+              pinToTop,
+              pair.audioTrack,
+              card
+            ),
+            index,
+          };
         }
+        const audioDelayMs = await resolveClientAudioDelayMs(pair);
         logger.info(
           {
             presetId: preset.id,
@@ -1436,12 +1568,19 @@ export async function injectStreamMergePresetStreams(
             language: label,
             videoFilename: pair.video.filename,
             audioFilename: pair.audio.filename,
+            ...(audioDelayMs !== undefined ? { audioDelayMs } : {}),
           },
           'injecting client Stream Merge preset stream'
         );
         return {
           kind: 'card',
-          card: buildClientMergeStream(pair, label, pinToTop, card),
+          card: buildClientMergeStream(
+            pair,
+            label,
+            pinToTop,
+            card,
+            audioDelayMs
+          ),
           index,
         };
       } catch (error) {
