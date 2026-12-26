@@ -1082,4 +1082,132 @@ describe('dubbed audio track auto-sync', () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('cross-language: prefers eng over track 0 (cze) and detects +2.2s offset', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-cross-lang-'));
+    try {
+      const videoDurationSec = 40;
+      const offsetSec = 2.2;
+      const czeNoise = makeMusicBed(videoDurationSec, 2100);
+      const engA = makeMusicBed(videoDurationSec, 2200);
+      addCenterDialogue(engA, videoDurationSec, 2201, 125);
+      const porBase = makeMusicBed(videoDurationSec, 2200);
+      addCenterDialogue(porBase, videoDurationSec, 2202, 220);
+      const porB = shiftTracks(porBase, offsetSec);
+
+      const czeWav = join(tmp, 'cze.wav');
+      const engAWav = join(tmp, 'engA.wav');
+      const porBWav = join(tmp, 'porB.wav');
+      const releaseA = join(tmp, 'releaseA.mkv');
+      const releaseB = join(tmp, 'releaseB.mkv');
+      writeStereoWav(czeWav, czeNoise);
+      writeStereoWav(engAWav, engA);
+      writeStereoWav(porBWav, porB);
+
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', czeWav, '-i', engAWav,
+        '-map', '0:a:0', '-map', '1:a:0',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=cze',
+        '-metadata:s:a:1', 'language=eng',
+        releaseA,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', porBWav,
+        '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=por',
+        releaseB,
+      ]);
+
+      const result = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 0,
+        videoDurationSec,
+        audioDurationSec: videoDurationSec + offsetSec,
+        allowCrossLanguageFallback: true,
+      });
+      assert.ok(result, 'expected cross-language offset result');
+      assert.equal(result.crossLanguage, true);
+      assert.equal(result.videoReferenceTrackIndex, 1, 'must pick eng track 1, not cze track 0');
+      assert.equal(result.referenceLanguage, 'eng');
+      assert.equal(hasStrictReferenceAudioConsensus(result), true);
+      assert.ok(
+        Math.abs(result.offsetSec - offsetSec) <= 0.03,
+        `expected ~${offsetSec}s, got ${result.offsetSec}`
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('cross-language: aligns mono dialogue bursts via speech envelope (+1.8s)', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-envelope-'));
+    try {
+      const videoDurationSec = 40;
+      const offsetSec = 1.8;
+      const makeBursts = (seed: number, pitchHz: number) => {
+        const rand = mulberry32(seed);
+        const samples = Math.round(videoDurationSec * SR);
+        const mono = new Float32Array(samples);
+        let t = 0.6;
+        const rhythm = mulberry32(777);
+        while (t < videoDurationSec - 1.2) {
+          const burstDur = 0.35 + rhythm() * 0.9;
+          const pauseDur = 0.4 + rhythm() * 1.1;
+          const start = Math.floor(t * SR);
+          const end = Math.min(samples, Math.floor((t + burstDur) * SR));
+          for (let i = start; i < end; i++) {
+            const p = i / SR;
+            mono[i] =
+              0.45 * Math.sin(2 * Math.PI * pitchHz * p) +
+              0.2 * (rand() * 2 - 1);
+          }
+          t += burstDur + pauseDur;
+        }
+        return { left: mono, right: new Float32Array(mono) };
+      };
+      const engA = makeBursts(3001, 140);
+      const porB = shiftTracks(makeBursts(3002, 290), offsetSec);
+      const engAWav = join(tmp, 'engA.wav');
+      const porBWav = join(tmp, 'porB.wav');
+      const releaseA = join(tmp, 'releaseA.mkv');
+      const releaseB = join(tmp, 'releaseB.mkv');
+      writeStereoWav(engAWav, engA);
+      writeStereoWav(porBWav, porB);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engAWav, '-c:a', 'pcm_s16le',
+        '-metadata:s:a:0', 'language=eng', releaseA,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', porBWav, '-c:a', 'pcm_s16le',
+        '-metadata:s:a:0', 'language=por', releaseB,
+      ]);
+
+      const result = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 0,
+        videoDurationSec,
+        audioDurationSec: videoDurationSec + offsetSec,
+        allowCrossLanguageFallback: true,
+      });
+      assert.ok(result, 'expected envelope cross-language offset result');
+      assert.equal(result.crossLanguage, true);
+      assert.ok(
+        result.windows.some((w) => w.mode === 'envelope'),
+        'expected at least one envelope candidate'
+      );
+      assert.ok(
+        Math.abs(result.offsetSec - offsetSec) <= 0.05,
+        `expected ~${offsetSec}s, got ${result.offsetSec}`
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

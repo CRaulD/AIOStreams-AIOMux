@@ -3573,10 +3573,21 @@ async function prepareContent(
             audioTrackIndex: ctx.audioTrackIndex,
             videoDurationSec: meta!.duration,
             audioDurationSec,
+            allowCrossLanguageFallback: !smallGapRefAudioOnly,
             timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 5_000 : 8_000),
             signal,
           }).catch(() => null);
           if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
+            if (refAudio.crossLanguage) {
+              dubController.abort();
+              return {
+                offsetSec: refAudio.offsetSec,
+                confidence: refAudio.confidence,
+                dubOffsetSec: refAudio.offsetSec,
+                dubVerified: true,
+                dubConfidence: refAudio.confidence,
+              };
+            }
             let dubGraceTimer: ReturnType<typeof setTimeout> | undefined;
             const dub = await Promise.race([
               dubPromise,

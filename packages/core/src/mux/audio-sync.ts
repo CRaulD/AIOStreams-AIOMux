@@ -61,7 +61,7 @@ export interface DubSyncWindowResult {
   offsetSec: number;
   score: number;
   prominence: number;
-  mode: 'side' | 'mid';
+  mode: 'side' | 'mid' | 'envelope';
   sideToMidRatio: number;
 }
 
@@ -123,6 +123,8 @@ export interface DetectReferenceAudioOffsetOptions {
   audioTrackIndex: number;
   videoDurationSec: number;
   audioDurationSec: number;
+  /** When true, fall back to cross-language matching (target dub vs video original) if no shared language exists. */
+  allowCrossLanguageFallback?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -140,6 +142,8 @@ export interface ReferenceAudioOffsetResult {
   referenceLanguage: string;
   /** Difference between donor target audio and video stream start times reported by ffprobe. */
   containerStartDeltaSec?: number;
+  /** True when matched directly across different languages (target dub vs video original). */
+  crossLanguage?: boolean;
 }
 
 export function hasStrictReferenceAudioConsensus(
@@ -435,6 +439,28 @@ function isOriginalCandidate(
   return true;
 }
 
+function pickVideoReferenceStream(
+  streams: StreamInfo[],
+  targetLanguage: string
+): StreamInfo | undefined {
+  const candidates = streams.filter((s) => !s.commentary && !s.forced);
+  const pool = candidates.length > 0 ? candidates : streams;
+  if (pool.length === 0) return undefined;
+  return [...pool].sort((a, b) => {
+    const score = (stream: StreamInfo) => {
+      const lang = normaliseLanguage(stream.language);
+      let value = 0;
+      if (stream.original) value += 100;
+      if (targetLanguage !== 'eng' && lang === 'eng') value += 50;
+      if (lang && lang !== targetLanguage) value += 20;
+      if (stream.default) value += 5;
+      value += Math.min(stream.channels ?? 0, 8);
+      return value;
+    };
+    return score(b) - score(a);
+  })[0];
+}
+
 function pickReferenceStream(
   streams: StreamInfo[],
   target: StreamInfo
@@ -719,6 +745,65 @@ function extractFeatures(signal: Float32Array): FeatureMatrix | null {
   return { data, features, frames };
 }
 
+function extractEnvelopeFeatures(signal: Float32Array): FeatureMatrix | null {
+  const frames = Math.floor((signal.length - FFT_SIZE) / HOP_SIZE) + 1;
+  if (frames < 20) return null;
+  const rawEnv = new Float32Array(frames);
+  for (let f = 0; f < frames; f++) {
+    const base = f * HOP_SIZE;
+    let sumSq = 0;
+    for (let i = 0; i < FFT_SIZE; i++) {
+      const s = signal[base + i];
+      sumSq += s * s;
+    }
+    rawEnv[f] = Math.log(Math.sqrt(sumSq / FFT_SIZE) + 1e-5);
+  }
+  // 5-frame (50 ms) moving average captures syllable/pause rhythm across languages.
+  const env = new Float32Array(frames);
+  for (let f = 0; f < frames; f++) {
+    let sum = 0;
+    let count = 0;
+    for (let k = Math.max(0, f - 2); k <= Math.min(frames - 1, f + 2); k++) {
+      sum += rawEnv[k];
+      count++;
+    }
+    env[f] = sum / count;
+  }
+  const features = 2;
+  const data = new Float32Array(features * frames);
+  let mean = 0;
+  for (let f = 0; f < frames; f++) mean += env[f];
+  mean /= frames;
+  let varSum = 0;
+  for (let f = 0; f < frames; f++) {
+    const d = env[f] - mean;
+    varSum += d * d;
+  }
+  if (varSum / frames < 1e-12) return null;
+  const std = Math.sqrt(varSum / frames);
+  for (let f = 0; f < frames; f++) {
+    data[f] = (env[f] - mean) / std;
+  }
+  let onsetMean = 0;
+  for (let f = 1; f < frames; f++) {
+    const d = Math.max(0, env[f] - env[f - 1]);
+    data[frames + f] = d;
+    onsetMean += d;
+  }
+  onsetMean /= Math.max(1, frames - 1);
+  let onsetVar = 0;
+  for (let f = 1; f < frames; f++) {
+    const d = data[frames + f] - onsetMean;
+    onsetVar += d * d;
+  }
+  if (onsetVar / Math.max(1, frames - 1) < 1e-12) return null;
+  const onsetStd = Math.sqrt(onsetVar / Math.max(1, frames - 1));
+  for (let f = 0; f < frames; f++) {
+    data[frames + f] = (data[frames + f] - onsetMean) / onsetStd;
+  }
+  return { data, features, frames };
+}
+
 interface CorrelationResult {
   offsetSec: number;
   score: number;
@@ -865,7 +950,8 @@ async function analyzeWindow(
   signal: AbortSignal | undefined,
   crossFile?: { referenceUrl: string; initialOffsetSec: number },
   maxLagSec = MAX_LAG_SEC,
-  monoOnly = false
+  monoOnly = false,
+  includeEnvelope = false
 ): Promise<WindowCandidates> {
   const refStartSec = startSec;
   if (crossFile && startSec + crossFile.initialOffsetSec < -1e-6) {
@@ -934,6 +1020,23 @@ async function analyzeWindow(
       mode: mode.mode,
       sideToMidRatio: sideRatio,
     });
+  }
+  if (includeEnvelope && !monoOnly) {
+    const targetEnv = extractEnvelopeFeatures(target.mid);
+    const referenceEnv = extractEnvelopeFeatures(reference.mid);
+    if (targetEnv && referenceEnv) {
+      const envResult = correlate(targetEnv, referenceEnv, maxLagSec);
+      if (envResult && envResult.prominence >= 0.04) {
+        candidates.push({
+          startSec,
+          offsetSec: baseOffsetSec + envResult.offsetSec,
+          score: envResult.score,
+          prominence: envResult.prominence,
+          mode: 'envelope',
+          sideToMidRatio: sideRatio,
+        });
+      }
+    }
   }
   return { startSec, candidates };
 }
@@ -1085,8 +1188,10 @@ export async function detectDubOffsetSec(
           : undefined;
       reference =
         explicitRef ??
-        refProbe.streams.find((s) => !s.commentary && !s.forced) ??
-        refProbe.streams[0];
+        pickVideoReferenceStream(
+          refProbe.streams,
+          normaliseLanguage(target.language)
+        );
       if (reference) {
         const initialOffsetSec =
           typeof options.initialOffsetSec === 'number' &&
@@ -1325,7 +1430,29 @@ export async function detectReferenceAudioOffsetSec(
     donorProbe.streams,
     target
   );
-  if (!shared) {
+  let donorRef = shared?.donorRef;
+  let videoRef = shared?.videoRef;
+  let referenceLanguage = shared?.language ?? '';
+  let isCrossLanguage = false;
+
+  if (!shared && options.allowCrossLanguageFallback) {
+    const targetLang = normaliseLanguage(target.language);
+    const fallbackVideoRef = pickVideoReferenceStream(
+      videoProbe.streams,
+      targetLang
+    );
+    if (fallbackVideoRef) {
+      donorRef = target;
+      videoRef = fallbackVideoRef;
+      referenceLanguage =
+        normaliseLanguage(fallbackVideoRef.language) ||
+        fallbackVideoRef.language ||
+        'und';
+      isCrossLanguage = true;
+    }
+  }
+
+  if (!donorRef || !videoRef) {
     logger.info(
       {
         reason: 'no_shared_reference',
@@ -1356,7 +1483,10 @@ export async function detectReferenceAudioOffsetSec(
       ? donorProbe.durationSec
       : Infinity
   );
-  if (!Number.isFinite(usableDuration) || usableDuration < REF_AUDIO_WINDOW_SEC + 2) {
+  if (
+    !Number.isFinite(usableDuration) ||
+    usableDuration < REF_AUDIO_WINDOW_SEC * 2
+  ) {
     logger.info(
       {
         reason: 'duration_too_short',
@@ -1390,15 +1520,16 @@ export async function detectReferenceAudioOffsetSec(
           try {
             const result = await analyzeWindow(
               options.audioUrl,
-              shared.donorRef.relativeAudioIndex,
-              shared.videoRef.relativeAudioIndex,
+              donorRef.relativeAudioIndex,
+              videoRef.relativeAudioIndex,
               starts[index],
               REF_AUDIO_WINDOW_SEC,
               Math.min(left, WINDOW_TIMEOUT_MS),
               options.signal,
               { referenceUrl: options.videoUrl, initialOffsetSec: center },
               REF_AUDIO_MAX_LAG_SEC,
-              true
+              !isCrossLanguage,
+              isCrossLanguage
             );
             if (result.candidates.length > 0) windows.push(result);
           } catch {
@@ -1438,14 +1569,17 @@ export async function detectReferenceAudioOffsetSec(
   if (!bestAggregated) {
     logger.info(
       {
-        referenceLanguage: shared.language,
-        videoReferenceTrackIndex: shared.videoRef.relativeAudioIndex,
-        donorReferenceTrackIndex: shared.donorRef.relativeAudioIndex,
+        referenceLanguage,
+        videoReferenceTrackIndex: videoRef.relativeAudioIndex,
+        donorReferenceTrackIndex: donorRef.relativeAudioIndex,
+        ...(isCrossLanguage ? { crossLanguage: true, targetLanguage: target.language } : {}),
         containerStartDeltaSec,
         windows: allCandidates.map(compactWindow),
         elapsedMs,
       },
-      'A/V reference-audio auto-sync inconclusive'
+      isCrossLanguage
+        ? 'A/V cross-language audio auto-sync inconclusive'
+        : 'A/V reference-audio auto-sync inconclusive'
     );
     return null;
   }
@@ -1456,14 +1590,17 @@ export async function detectReferenceAudioOffsetSec(
       confidence: bestAggregated.confidence,
       agreeingWindows: bestAggregated.agreeing,
       spreadSec: bestAggregated.spreadSec,
-      referenceLanguage: shared.language,
-      videoReferenceTrackIndex: shared.videoRef.relativeAudioIndex,
-      donorReferenceTrackIndex: shared.donorRef.relativeAudioIndex,
+      referenceLanguage,
+      videoReferenceTrackIndex: videoRef.relativeAudioIndex,
+      donorReferenceTrackIndex: donorRef.relativeAudioIndex,
+      ...(isCrossLanguage ? { crossLanguage: true, targetLanguage: target.language } : {}),
       containerStartDeltaSec,
       windows: allCandidates.map(compactWindow),
       elapsedMs,
     },
-    'A/V reference-audio auto-sync detected'
+    isCrossLanguage
+      ? 'A/V cross-language audio auto-sync detected'
+      : 'A/V reference-audio auto-sync detected'
   );
   return {
     offsetSec: bestAggregated.offsetSec,
@@ -1472,10 +1609,11 @@ export async function detectReferenceAudioOffsetSec(
     windows: allCandidates,
     agreeingWindows: bestAggregated.agreeing,
     spreadSec: bestAggregated.spreadSec,
-    videoReferenceTrackIndex: shared.videoRef.relativeAudioIndex,
-    donorReferenceTrackIndex: shared.donorRef.relativeAudioIndex,
-    referenceLanguage: shared.language,
+    videoReferenceTrackIndex: videoRef.relativeAudioIndex,
+    donorReferenceTrackIndex: donorRef.relativeAudioIndex,
+    referenceLanguage,
     ...(containerStartDeltaSec !== undefined ? { containerStartDeltaSec } : {}),
+    ...(isCrossLanguage ? { crossLanguage: true } : {}),
   };
 }
 
