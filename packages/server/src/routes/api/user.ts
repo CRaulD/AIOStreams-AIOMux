@@ -207,7 +207,13 @@ router.post('/', userCreateRateLimiter, async (req, res, next) => {
   try {
     const { uuid, encryptedPassword } = await UserRepository.createUser(
       config,
-      password
+      password,
+      {
+        ownerUsername: req.user?.username,
+        bypassLimits: req.user
+          ? sessionHasPermission(req.user, Permission.Admin)
+          : false,
+      }
     );
     res.status(201).json(
       createResponse({

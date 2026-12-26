@@ -1,4 +1,9 @@
-﻿import { UserData, isProfileLockHash } from '../schemas.js';
+﻿import { createHmac } from 'node:crypto';
+import { UserData, isProfileLockHash } from '../schemas.js';
+import {
+  getAiomuxMaxUsers,
+  isAiomuxOneConfigPerAccount,
+} from '../../mux/env.js';
 import { getDb } from '../db.js';
 import { sql } from '../sql.js';
 import { config as appConfig } from '../../config/index.js';
@@ -80,7 +85,8 @@ export function isTrustedUuid(uuid: string): boolean {
 export class UserRepository {
   static async createUser(
     config: UserData,
-    password: string
+    password: string,
+    options?: { ownerUsername?: string; bypassLimits?: boolean }
   ): Promise<{ uuid: string; encryptedPassword: string }> {
     if (password.length < 6) {
       throw new APIError(constants.ErrorCode.USER_NEW_PASSWORD_TOO_SHORT);
@@ -146,12 +152,52 @@ export class UserRepository {
     }
     const encryptedPassword = data;
 
+    const maxUsers = options?.bypassLimits ? null : getAiomuxMaxUsers();
+    const ownerHash =
+      !options?.bypassLimits &&
+      isAiomuxOneConfigPerAccount() &&
+      options?.ownerUsername
+        ? createHmac('sha256', Env.SECRET_KEY)
+            .update(options.ownerUsername)
+            .digest('hex')
+        : null;
+
     try {
       await getDb().tx(async (tx) => {
+        if (maxUsers !== null) {
+          const total = await tx.count(
+            sql`SELECT COUNT(*) AS count FROM users`
+          );
+          if (total >= maxUsers) {
+            throw new APIError(
+              constants.ErrorCode.FORBIDDEN,
+              undefined,
+              `Instance capacity reached (${total}/${maxUsers} slots used)`
+            );
+          }
+        }
+        if (ownerHash) {
+          const existing = await tx.maybeOne<{ uuid: string }>(
+            sql`SELECT uuid FROM aiomux_signup_owners WHERE owner_hash = ${ownerHash}`
+          );
+          if (existing) {
+            throw new APIError(
+              constants.ErrorCode.FORBIDDEN,
+              undefined,
+              'This account already has a configuration on this instance'
+            );
+          }
+        }
         await tx.exec(
           sql`INSERT INTO users (uuid, password_hash, config, config_salt)
               VALUES (${uuid}, ${hashedPassword}, ${encryptedConfig}, ${configSalt})`
         );
+        if (ownerHash) {
+          await tx.exec(
+            sql`INSERT INTO aiomux_signup_owners (owner_hash, uuid, created_at)
+                VALUES (${ownerHash}, ${uuid}, ${Date.now()})`
+          );
+        }
         await JellyfinAddressRepository.syncForUuid(
           tx,
           uuid,

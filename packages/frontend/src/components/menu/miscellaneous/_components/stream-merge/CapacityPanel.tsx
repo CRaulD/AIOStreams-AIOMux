@@ -155,11 +155,13 @@ export function ServerCapacityPanel({
   impact,
   presets = [],
   isAdmin,
+  clientOnly: clientOnlyProp = false,
 }: {
   capacity: AiomuxCapacitySnapshot;
   impact?: CapacityConfigImpact;
   presets?: readonly StreamMergePreset[];
   isAdmin: boolean;
+  clientOnly?: boolean;
 }) {
   const raw = capacity.budget.rawSessions;
   const safe = capacity.effectiveSafeSessions;
@@ -256,18 +258,24 @@ export function ServerCapacityPanel({
       };
     };
 
+    const baselineClient: PresetCeilingRow = {
+      key: 'baseline-client',
+      label: 'Direct (Client)',
+      detail: 'Zero playback bandwidth · probe only',
+      tier: '2160p',
+      safeScreens: 0,
+      rawScreens: 0,
+      bottleneck: 'cpu',
+      isClient: true,
+      clientUsersEstimate: safeClientUsers,
+    };
+
+    if (clientOnlyProp) {
+      return [baselineClient];
+    }
+
     return [
-      {
-        key: 'baseline-client',
-        label: 'Direct (Client)',
-        detail: 'Zero playback bandwidth · probe only',
-        tier: '2160p',
-        safeScreens: 0,
-        rawScreens: 0,
-        bottleneck: 'cpu',
-        isClient: true,
-        clientUsersEstimate: safeClientUsers,
-      },
+      baselineClient,
       makeBaseline('baseline-hls-1080p', '1080p', 'HLS (Server) · 1080p'),
       makeBaseline('baseline-hls-4k', '2160p', 'HLS (Server) · 4K'),
     ];
@@ -275,6 +283,7 @@ export function ServerCapacityPanel({
     capacity.budget,
     capacity.effectiveReserve,
     capacity.guardMaxPlaybacks,
+    clientOnlyProp,
     impact,
     includeBandwidth,
     presets,
@@ -283,7 +292,7 @@ export function ServerCapacityPanel({
 
   const hlsRows = rows.filter((row) => !row.isClient);
   const hasClientRows = rows.some((row) => row.isClient);
-  const clientOnly = hlsRows.length === 0 && hasClientRows;
+  const clientOnly = clientOnlyProp || (hlsRows.length === 0 && hasClientRows);
 
   const scaleMax = Math.max(
     1,

@@ -52,6 +52,30 @@ export function aiomuxClientOnly(
   return value === '1' || value === 'true';
 }
 
+/**
+ * Maximum number of user configurations allowed on this instance
+ * (`AIOMUX_MAX_USERS`). Returns `null` when unset or invalid (unlimited).
+ */
+export function getAiomuxMaxUsers(
+  env: NodeJS.ProcessEnv = process.env
+): number | null {
+  const raw = env.AIOMUX_MAX_USERS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * When enabled (`AIOMUX_ONE_CONFIG_PER_ACCOUNT=1` or `true`), limits each
+ * authenticated account (keyed by HMAC-SHA256 of username/sub) to one config.
+ */
+export function isAiomuxOneConfigPerAccount(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const value = env.AIOMUX_ONE_CONFIG_PER_ACCOUNT?.trim().toLowerCase();
+  return value === '1' || value === 'true';
+}
+
 export function muxHlsPrefetch(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.MUX_HLS_PREFETCH === '1';
 }

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Button } from '@aiostreams/ui/button';
 import { toast } from 'sonner';
 import { aiomuxCapacityQuery } from '@/lib/queries';
+import { useStatus } from '@/context/status';
 import { ServerCapacityPanel } from '@/components/menu/miscellaneous/_components/stream-merge/CapacityPanel';
 import { GuardSettingsCard } from '@/components/menu/miscellaneous/_components/stream-merge/GuardSettingsCard';
 import {
@@ -21,6 +22,8 @@ function formatSec(sec: number): string {
 }
 
 export function AiomuxDashboardPage() {
+  const { status } = useStatus();
+  const clientOnly = status?.settings?.streamMerge?.clientOnly === true;
   const { data, isLoading, isError, refetch } = useAiomuxDashboard();
   const {
     data: capacity,
@@ -97,7 +100,11 @@ export function AiomuxDashboardPage() {
         <h2 className="text-sm font-semibold text-white">Server capacity</h2>
         {capacity ? (
           <>
-            <ServerCapacityPanel capacity={capacity} isAdmin={true} />
+            <ServerCapacityPanel
+              capacity={capacity}
+              isAdmin={true}
+              clientOnly={clientOnly}
+            />
             <GuardSettingsCard />
           </>
         ) : capacityLoading ? (
