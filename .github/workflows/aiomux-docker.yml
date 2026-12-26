@@ -28,7 +28,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v*-aiomux* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
             TAGS="${VERSION} ${GITHUB_REF_NAME} ${TAGS}"
-            if [[ "${GITHUB_REF_NAME}" != *-* ]]; then
+            if [[ "${GITHUB_REF_NAME}" != *-beta* && "${GITHUB_REF_NAME}" != *-alpha* && "${GITHUB_REF_NAME}" != *-rc* ]]; then
               TAGS="${TAGS} latest"
             fi
           else
