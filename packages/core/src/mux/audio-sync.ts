@@ -1536,7 +1536,7 @@ export async function detectReferenceAudioOffsetSec(
               videoRef.relativeAudioIndex,
               starts[index],
               windowSec,
-              Math.min(left, WINDOW_TIMEOUT_MS),
+              Math.min(left, 9_500),
               options.signal,
               { referenceUrl: options.videoUrl, initialOffsetSec: center },
               maxLagSec,

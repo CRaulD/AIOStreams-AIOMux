@@ -3563,9 +3563,8 @@ async function prepareContent(
         const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
-        const dubPromise = runDubDetection(dubSignal);
         // Fast path: match a shared original-language reference track (e.g. English <-> English)
-        // before decoding video frames. On small-gap (<=1.0s) pairs, never fall back to av-sync.
+        // before decoding video frames or opening dub-sync connections so it gets full bandwidth.
         if (!ctx.hlsVideoSegments && tempoRatio === 1) {
           const refAudio = await detectReferenceAudioOffsetSec({
             videoUrl: videoLoopback,
@@ -3574,13 +3573,12 @@ async function prepareContent(
             videoDurationSec: meta!.duration,
             audioDurationSec,
             allowCrossLanguageFallback: !smallGapRefAudioOnly,
-            ...(smallGapRefAudioOnly ? { windowSec: 10, maxLagSec: 2.5 } : {}),
-            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 10_000 : 8_000),
+            ...(smallGapRefAudioOnly ? { windowSec: 6, maxLagSec: 1.5 } : {}),
+            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 12_000 : 8_000),
             signal,
           }).catch(() => null);
           if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
             if (refAudio.crossLanguage) {
-              dubController.abort();
               return {
                 offsetSec: refAudio.offsetSec,
                 confidence: refAudio.confidence,
@@ -3589,19 +3587,18 @@ async function prepareContent(
                 dubConfidence: refAudio.confidence,
               };
             }
-            let dubGraceTimer: ReturnType<typeof setTimeout> | undefined;
-            const dub = await Promise.race([
-              dubPromise,
-              new Promise<null>((resolve) => {
-                dubGraceTimer = setTimeout(() => {
-                  dubController.abort();
-                  resolve(null);
-                }, 2_000);
-                dubGraceTimer.unref?.();
-              }),
-            ]).finally(() => {
-              if (dubGraceTimer) clearTimeout(dubGraceTimer);
-            });
+            const remainingForDub =
+              detectionLimitMs - (Date.now() - detectionStartedAt);
+            const dub =
+              remainingForDub > 2_500 && !signal.aborted
+                ? await detectDubOffsetSec({
+                    audioUrl: ctx.audioUrl,
+                    audioTrackIndex: ctx.audioTrackIndex,
+                    durationSec: audioDurationSec,
+                    timeoutMs: Math.min(remainingForDub, 3_000),
+                    signal: dubSignal,
+                  }).catch(() => null)
+                : null;
             const dubOffsetSec = dub
               ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
               : 0;
@@ -3623,10 +3620,10 @@ async function prepareContent(
             };
           }
           if (smallGapRefAudioOnly) {
-            dubController.abort();
             return null;
           }
         }
+        const dubPromise = runDubDetection(dubSignal);
         const videoTimeoutMs = Math.max(
           1,
           detectionLimitMs - (Date.now() - detectionStartedAt)
