@@ -47,7 +47,9 @@ import {
 import { detectAvOffsetSec } from './av-sync.js';
 import {
   detectDubOffsetSec,
+  detectReferenceAudioOffsetSec,
   hasStrictCrossFileConsensus,
+  hasStrictReferenceAudioConsensus,
 } from './audio-sync.js';
 import type { MuxAudioTranscode, MuxSecondaryAudio } from './index.js';
 import { maxSyncGapSec } from './sync-limits.js';
@@ -3478,7 +3480,10 @@ async function prepareContent(
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
       const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
-      const runVideoDetection = (signal: AbortSignal) =>
+      const runVideoDetection = (
+        signal: AbortSignal,
+        timeoutMs = detectionLimitMs
+      ) =>
         detectAvOffsetSec({
           video:
             ctx.hlsVideoSegments && ctx.hlsVideoProxy
@@ -3496,7 +3501,7 @@ async function prepareContent(
           audioUrl: ctx.audioUrl,
           audioDurationSec,
           ...(tempoRatio !== 1 ? { audioTempoRatio: tempoRatio } : {}),
-          timeoutMs: detectionLimitMs,
+          timeoutMs,
           signal,
           reportMismatch: ctx.requireSyncConfirm,
         }).catch(() => null);
@@ -3547,7 +3552,58 @@ async function prepareContent(
         const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
-        const videoPromise = runVideoDetection(signal).then((video) => {
+        const dubPromise = runDubDetection(dubSignal);
+        // Fast path: match a shared original-language reference track (e.g. English <-> English)
+        // before decoding video frames. Falls back cleanly to av-sync when unavailable or inconclusive.
+        if (!ctx.hlsVideoSegments && tempoRatio === 1) {
+          const refAudio = await detectReferenceAudioOffsetSec({
+            videoUrl: videoLoopback,
+            audioUrl: ctx.audioUrl,
+            audioTrackIndex: ctx.audioTrackIndex,
+            videoDurationSec: meta!.duration,
+            audioDurationSec,
+            timeoutMs: Math.min(detectionLimitMs, 8_000),
+            signal,
+          }).catch(() => null);
+          if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
+            let dubGraceTimer: ReturnType<typeof setTimeout> | undefined;
+            const dub = await Promise.race([
+              dubPromise,
+              new Promise<null>((resolve) => {
+                dubGraceTimer = setTimeout(() => {
+                  dubController.abort();
+                  resolve(null);
+                }, 2_000);
+                dubGraceTimer.unref?.();
+              }),
+            ]).finally(() => {
+              if (dubGraceTimer) clearTimeout(dubGraceTimer);
+            });
+            const dubOffsetSec = dub
+              ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
+              : 0;
+            const total =
+              Math.round((refAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
+            return {
+              offsetSec: total,
+              confidence: refAudio.confidence,
+              videoOffsetSec: refAudio.offsetSec,
+              ...(dub
+                ? {
+                    dubOffsetSec,
+                    dubVerified: true,
+                    dubConfidence: dub.confidence,
+                  }
+                : { dubVerified: false }),
+            };
+          }
+        }
+        const videoTimeoutMs = Math.max(
+          2_000,
+          detectionLimitMs - (Date.now() - detectionStartedAt)
+        );
+        const videoPromise = runVideoDetection(signal, videoTimeoutMs).then(
+          (video) => {
           // combineDetection discards dub whenever video is null/incompatible;
           // abort dub immediately so first-play startup does not wait for it.
           if (!video || video.incompatibleCut || video.mismatch) {
@@ -3555,10 +3611,7 @@ async function prepareContent(
           }
           return video;
         });
-        const [video, dub] = await Promise.all([
-          videoPromise,
-          runDubDetection(dubSignal),
-        ]);
+        const [video, dub] = await Promise.all([videoPromise, dubPromise]);
         const combined = combineDetection(video, dub);
         if (combined) return combined;
         // Scoped cross-file audio-sync fallback: only when visual frame sync

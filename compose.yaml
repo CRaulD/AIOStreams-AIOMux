@@ -1,6 +1,6 @@
 services:
   aiostreams:
-    image: ghcr.io/crauld/aiostreams-aiomux:v2.38.1-aiomux-beta.6
+    image: ghcr.io/crauld/aiostreams-aiomux:latest
     container_name: aiostreams
     restart: unless-stopped
     ports:

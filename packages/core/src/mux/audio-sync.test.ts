@@ -16,7 +16,9 @@ import { createHlsSession } from './hls-session.js';
 import {
   _audioSyncTestConstants,
   detectDubOffsetSec,
+  detectReferenceAudioOffsetSec,
   hasStrictCrossFileConsensus,
+  hasStrictReferenceAudioConsensus,
 } from './audio-sync.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
@@ -834,6 +836,156 @@ describe('dubbed audio track auto-sync', () => {
     } finally {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('reference-audio: detects +2.5s offset between shared English tracks', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-ref-audio-'));
+    try {
+      const videoDurationSec = 40;
+      const offsetSec = 2.5;
+      const engA = makeMusicBed(videoDurationSec, 1201);
+      addCenterDialogue(engA, videoDurationSec, 1202, 130);
+      const engB = shiftTracks(engA, offsetSec);
+      const itaBase = makeMusicBed(videoDurationSec, 1201);
+      addCenterDialogue(itaBase, videoDurationSec, 1203, 210);
+      const itaB = shiftTracks(itaBase, offsetSec);
+
+      const engAWav = join(tmp, 'engA.wav');
+      const engBWav = join(tmp, 'engB.wav');
+      const itaBWav = join(tmp, 'itaB.wav');
+      const releaseA = join(tmp, 'releaseA.mkv');
+      const releaseB = join(tmp, 'releaseB.mkv');
+      writeStereoWav(engAWav, engA);
+      writeStereoWav(engBWav, engB);
+      writeStereoWav(itaBWav, itaB);
+
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engAWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng', releaseA,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engBWav, '-i', itaBWav,
+        '-map', '0:a:0', '-map', '1:a:0',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng',
+        '-metadata:s:a:1', 'language=ita',
+        releaseB,
+      ]);
+
+      const result = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 1,
+        videoDurationSec,
+        audioDurationSec: videoDurationSec + offsetSec,
+      });
+      assert.ok(result, 'expected reference-audio offset result');
+      assert.equal(result.referenceLanguage, 'eng');
+      assert.equal(result.videoReferenceTrackIndex, 0);
+      assert.equal(result.donorReferenceTrackIndex, 0);
+      assert.equal(hasStrictReferenceAudioConsensus(result), true);
+      assert.ok(
+        Math.abs(result.offsetSec - offsetSec) <= 0.03,
+        `expected ~${offsetSec}s, got ${result.offsetSec}`
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('reference-audio: returns null fast when donor has no shared language track', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-ref-mono-'));
+    try {
+      const durationSec = 40;
+      const engA = makeMusicBed(durationSec, 1301);
+      const itaB = makeMusicBed(durationSec, 1301);
+      addCenterDialogue(engA, durationSec, 1302, 125);
+      addCenterDialogue(itaB, durationSec, 1303, 210);
+      const engAWav = join(tmp, 'engA.wav');
+      const itaBWav = join(tmp, 'itaB.wav');
+      const releaseA = join(tmp, 'releaseA.mkv');
+      const releaseB = join(tmp, 'releaseB.mkv');
+      writeStereoWav(engAWav, engA);
+      writeStereoWav(itaBWav, itaB);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engAWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng', releaseA,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', itaBWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=ita', releaseB,
+      ]);
+
+      const result = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 0,
+        videoDurationSec: durationSec,
+        audioDurationSec: durationSec,
+      });
+      assert.equal(result, null);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('reference-audio: rejects drifting/mismatched timeline between releases', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-ref-drift-'));
+    try {
+      const durationSec = 40;
+      const engA = makeMusicBed(durationSec, 1401);
+      addCenterDialogue(engA, durationSec, 1402, 135);
+      // Introduce a 1.2s jump halfway through so start and end windows disagree.
+      const totalSamples = engA.left.length;
+      const split = Math.floor(totalSamples / 2);
+      const jump = Math.round(1.2 * SR);
+      const driftLeft = new Float32Array(totalSamples + jump);
+      const driftRight = new Float32Array(totalSamples + jump);
+      driftLeft.set(engA.left.subarray(0, split), 0);
+      driftRight.set(engA.right.subarray(0, split), 0);
+      driftLeft.set(engA.left.subarray(split), split + jump);
+      driftRight.set(engA.right.subarray(split), split + jump);
+      const engB = { left: driftLeft, right: driftRight };
+      const itaB = makeMusicBed(durationSec + 1.2, 1403);
+
+      const engAWav = join(tmp, 'engA.wav');
+      const engBWav = join(tmp, 'engB.wav');
+      const itaBWav = join(tmp, 'itaB.wav');
+      const releaseA = join(tmp, 'releaseA.mkv');
+      const releaseB = join(tmp, 'releaseB.mkv');
+      writeStereoWav(engAWav, engA);
+      writeStereoWav(engBWav, engB);
+      writeStereoWav(itaBWav, itaB);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engAWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng', releaseA,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engBWav, '-i', itaBWav,
+        '-map', '0:a:0', '-map', '1:a:0',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng',
+        '-metadata:s:a:1', 'language=ita',
+        releaseB,
+      ]);
+
+      const result = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 1,
+        videoDurationSec: durationSec,
+        audioDurationSec: durationSec + 1.2,
+      });
+      assert.equal(result, null);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
