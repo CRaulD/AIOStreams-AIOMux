@@ -187,7 +187,7 @@ const VIEW_TITLES: Record<string, string> = {
   visualTags: 'Visual tags',
   audioCodecs: 'Audio codecs',
   audioChannels: 'Audio channels',
-  hls: 'HLS playback',
+  hls: 'Playback',
 };
 
 const capitaliseLanguage = (language: string) =>
@@ -323,8 +323,8 @@ const bucketSummary = (bucket: MergeBucket | undefined) => {
   return parts.length > 0 ? parts.join(' · ') : 'Any';
 };
 
-function hlsSummary(preset: StreamMergePreset): string {
-  if (preset.mode === 'client') return 'Direct (Client)';
+function hlsSummary(preset: StreamMergePreset, clientOnly = false): string {
+  if (clientOnly || preset.mode === 'client') return 'Direct (Client)';
   const hls = preset.hls ?? defaultHls();
   if (hls.profile === 'default') return 'Server HLS defaults';
   if (hls.profile === 'custom') {
@@ -808,7 +808,7 @@ export function StreamMergeCard() {
                 )}
               </SettingsCard>
 
-              {preset.mode !== 'client' && (
+              {!clientOnly && preset.mode !== 'client' && (
               <>
               <SettingsCard
                 title="Playback profile"
@@ -1252,7 +1252,7 @@ export function StreamMergeCard() {
     const hlsRow: Row = {
       id: 'hls',
       label: 'Playback profile',
-      summary: hlsSummary(preset),
+      summary: hlsSummary(preset, clientOnly),
       onOpen: () => setView(subView(preset.id, 'hls')),
     };
 
@@ -1325,7 +1325,7 @@ export function StreamMergeCard() {
                   });
                 }}
               />
-              {preset.mode !== 'client' && (
+              {!clientOnly && preset.mode !== 'client' && (
                 <div className="pt-2">
                   <Switch
                     label="Include original audio track"
