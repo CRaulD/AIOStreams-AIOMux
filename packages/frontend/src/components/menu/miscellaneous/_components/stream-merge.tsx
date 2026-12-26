@@ -1,5 +1,4 @@
 import React from 'react';
-import { useQuery } from '@tanstack/react-query';
 import type {
   StreamMergePreset,
   UserData,
@@ -20,13 +19,8 @@ import { FaRegTrashAlt } from 'react-icons/fa';
 import { FiCopy, FiEdit2, FiPlus, FiTrash2 } from 'react-icons/fi';
 import { toast } from 'sonner';
 import { useMenu } from '@/context/menu';
-import { useSession } from '@/context/session';
 import { useStatus } from '@/context/status';
 import { useUserData } from '@/context/userData';
-import { aiomuxCapacityQuery } from '@/lib/queries';
-import {
-  estimatePresetConfig,
-} from '../../../../../../core/src/utils/capacity-model';
 import {
   DrillIn,
   RowList,
@@ -34,8 +28,6 @@ import {
 } from '../../../../app/configure/pages/rows';
 import { Group } from '../../../shared/group';
 import { SettingsCard } from '../../../shared/settings-card';
-import { GuardSettingsCard } from './stream-merge/GuardSettingsCard';
-import { ServerCapacityPanel } from './stream-merge/CapacityPanel';
 import {
   rowActionsClass,
   rowControlsClass,
@@ -332,7 +324,7 @@ const bucketSummary = (bucket: MergeBucket | undefined) => {
 };
 
 function hlsSummary(preset: StreamMergePreset): string {
-  if (preset.mode === 'client') return 'Client (audioUrl · PoC)';
+  if (preset.mode === 'client') return 'Direct (Client)';
   const hls = preset.hls ?? defaultHls();
   if (hls.profile === 'default') return 'Server HLS defaults';
   if (hls.profile === 'custom') {
@@ -387,8 +379,6 @@ const bucketValues = (
 };
 
 export function StreamMergeCard() {
-  const { user } = useSession();
-  const isAdmin = user?.isAdmin === true;
   const { userData, setUserData } = useUserData();
   const { status } = useStatus();
   const { pageTab, setPage, back } = useMenu();
@@ -411,26 +401,14 @@ export function StreamMergeCard() {
   const available = status?.settings?.streamMerge?.available !== false;
   const merge = userData.streamMerge ?? baseMerge();
   const presets = presetsFor(merge);
-  const capacityEnabled =
-    status?.settings?.streamMerge?.capacityEnabled === true;
   const parsedView = parseView(view);
   const activeViewPreset = parsedView
     ? presets.find((preset) => preset.id === parsedView.id)
     : undefined;
-  const {
-    data: capacity,
-    isLoading: capacityLoading,
-    isError: capacityError,
-    refetch: refetchCapacity,
-  } = useQuery(aiomuxCapacityQuery(capacityEnabled && !activeViewPreset));
   React.useEffect(() => {
     setNameDraft(null);
   }, [parsedView?.id]);
   const visibleCount = presets.filter((preset) => preset.enabled).length;
-  const capacityImpact = estimatePresetConfig(presets, {
-    bandwidthConfigured: capacity?.bandwidthConfigured === true,
-    budget: capacity?.budget,
-  });
 
   /**
    * Every handler starts from the previously saved object and only touches its
@@ -745,13 +723,13 @@ export function StreamMergeCard() {
                     [
                       {
                         key: 'hls' as const,
-                        label: 'HLS (server)',
+                        label: 'HLS (Server)',
                         description:
                           'Server-side follow-seek HLS VOD muxing. Works on any player.',
                       },
                       {
                         key: 'client' as const,
-                        label: 'Client (audioUrl · PoC)',
+                        label: 'Direct (Client)',
                         description:
                           'Sends direct video URL + behaviorHints.audioUrl to the player with zero server video bandwidth.',
                       },
@@ -1309,23 +1287,25 @@ export function StreamMergeCard() {
                   });
                 }}
               />
-              <div className="pt-2">
-                <Switch
-                  label="Include original audio track"
-                  help="Opt-in: keep a copy-compatible original-language audio track alongside the dub in the same MPEG-TS segment."
-                  side="right"
-                  value={preset.includeOriginalAudio === true}
-                  onValueChange={(next) => {
-                    updatePreset(preset.id, (draft) => {
-                      if (next) draft.includeOriginalAudio = true;
-                      else removeField(draft, 'includeOriginalAudio');
-                    });
-                  }}
-                />
-              </div>
+              {preset.mode !== 'client' && (
+                <div className="pt-2">
+                  <Switch
+                    label="Include original audio track"
+                    help="Opt-in: keep a copy-compatible original-language audio track alongside the dub in the same MPEG-TS segment."
+                    side="right"
+                    value={preset.includeOriginalAudio === true}
+                    onValueChange={(next) => {
+                      updatePreset(preset.id, (draft) => {
+                        if (next) draft.includeOriginalAudio = true;
+                        else removeField(draft, 'includeOriginalAudio');
+                      });
+                    }}
+                  />
+                </div>
+              )}
             </SettingsCard>
           </Group>
-          <Group title="HLS playback">
+          <Group title="Playback">
             <RowList rows={[hlsRow]} />
           </Group>
           <Group title="Video pool">
@@ -1398,46 +1378,6 @@ export function StreamMergeCard() {
           )}
         </SettingsCard>
       </Group>
-
-      {capacityEnabled && (
-        <Group title="Server capacity">
-          {capacity ? (
-            <>
-              <ServerCapacityPanel
-                capacity={capacity}
-                impact={capacityImpact}
-                presets={presets}
-                isAdmin={isAdmin}
-              />
-              {isAdmin && <GuardSettingsCard />}
-            </>
-          ) : (
-            <SettingsCard description="Estimated from the server's real container limits.">
-              {capacityLoading ? (
-                <p className="text-sm text-[--muted]">
-                  Loading server capacity...
-                </p>
-              ) : (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-sm text-[--muted]">
-                    {capacityError
-                      ? 'Could not load server capacity right now. Your configuration can still be edited and saved.'
-                      : 'Server capacity is not available right now. The configuration can still be edited and saved.'}
-                  </p>
-                  <Button
-                    size="sm"
-                    intent="primary"
-                    rounded
-                    onClick={() => refetchCapacity()}
-                  >
-                    Retry
-                  </Button>
-                </div>
-              )}
-            </SettingsCard>
-          )}
-        </Group>
-      )}
 
       <Group title="Presets" id="streamMerge">
         <div className="flex flex-wrap items-center justify-between gap-2 px-1">

@@ -50,6 +50,8 @@ interface PresetCeilingRow {
   safeScreens: number;
   rawScreens: number;
   bottleneck: CapacityResource | null;
+  isClient?: boolean;
+  clientUsersEstimate?: number;
 }
 
 function PresetCapacityRow({
@@ -61,6 +63,33 @@ function PresetCapacityRow({
   scaleMax: number;
   liveSessions: number;
 }) {
+  if (row.isClient) {
+    const users = row.clientUsersEstimate ?? 0;
+    const tooltip = `Direct (Client): zero server playback bandwidth; ~${users} active users estimated from probe CPU`;
+    return (
+      <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 py-2 sm:grid-cols-[minmax(0,10.5rem)_minmax(0,1fr)_auto]">
+        <div className="min-w-0">
+          <p className="truncate text-xs font-medium text-white/90">
+            {row.label}
+          </p>
+          <p className="truncate text-[10px] text-[--muted]">{row.detail}</p>
+        </div>
+
+        <div className="text-right text-[11px] tabular-nums sm:order-3">
+          <span className="font-semibold text-sky-300">~{users}</span>{' '}
+          <span className="text-[--muted]">active users</span>
+        </div>
+
+        <div
+          className="relative col-span-2 h-2 overflow-hidden rounded-full bg-white/[0.06] sm:order-2 sm:col-span-1"
+          title={tooltip}
+        >
+          <div className="absolute inset-0 rounded-full bg-sky-400/50" />
+        </div>
+      </li>
+    );
+  }
+
   const max = Math.max(1, scaleMax);
   const pct = (v: number) => Math.min(100, Math.max(0, (v / max) * 100));
   const safePct = pct(row.safeScreens);
@@ -124,12 +153,12 @@ function PresetCapacityRow({
 export function ServerCapacityPanel({
   capacity,
   impact,
-  presets,
+  presets = [],
   isAdmin,
 }: {
   capacity: AiomuxCapacitySnapshot;
-  impact: CapacityConfigImpact;
-  presets: readonly StreamMergePreset[];
+  impact?: CapacityConfigImpact;
+  presets?: readonly StreamMergePreset[];
   isAdmin: boolean;
 }) {
   const raw = capacity.budget.rawSessions;
@@ -140,59 +169,134 @@ export function ServerCapacityPanel({
   const includeBandwidth = capacity.bandwidthConfigured;
   const [showBandwidthField, setShowBandwidthField] = React.useState(false);
 
+  const cpuCores = capacity.hardware.cpuCores;
+  const safeClientUsers = Math.max(
+    25,
+    Math.round(cpuCores * (1 - capacity.effectiveReserve) * 150)
+  );
+
   const rows = React.useMemo<PresetCeilingRow[]>(() => {
     const baseOpts = {
       includeBandwidth,
       reserve: capacity.effectiveReserve,
       maxPlaybacks: capacity.guardMaxPlaybacks,
     };
-    return impact.presets.flatMap((entry) => {
-      if (!entry.enabled) return [];
-      const preset = presets[entry.index];
-      if (!preset) return [];
-      const tier = entry.qualityMax;
-      const estimate = estimateStaggeredCapacity(preset, capacity.budget, {
-        ...baseOpts,
-        qualityTier: tier,
+    if (impact && presets.length > 0) {
+      return impact.presets.flatMap((entry) => {
+        if (!entry.enabled) return [];
+        const preset = presets[entry.index];
+        if (!preset) return [];
+        if (preset.mode === 'client') {
+          return [
+            {
+              key: `preset-${entry.id}`,
+              label: entry.name,
+              detail: 'Direct (Client) · Zero playback load',
+              tier: entry.qualityMax,
+              safeScreens: 0,
+              rawScreens: 0,
+              bottleneck: 'cpu',
+              isClient: true,
+              clientUsersEstimate: safeClientUsers,
+            },
+          ];
+        }
+        const tier = entry.qualityMax;
+        const estimate = estimateStaggeredCapacity(preset, capacity.budget, {
+          ...baseOpts,
+          qualityTier: tier,
+        });
+        const tierLabel =
+          entry.qualityMax !== entry.quality
+            ? `Up to ${QUALITY_TIER_LABELS[tier]}`
+            : QUALITY_TIER_LABELS[tier];
+        return [
+          {
+            key: `preset-${entry.id}`,
+            label: entry.name,
+            detail: `${tierLabel} · ${formatProfileLabel(entry.profile)}`,
+            tier,
+            safeScreens: estimate.safeScreens,
+            rawScreens: estimate.rawScreens,
+            bottleneck: estimate.bottleneck,
+          },
+        ];
       });
-      const tierLabel =
-        entry.qualityMax !== entry.quality
-          ? `Up to ${QUALITY_TIER_LABELS[tier]}`
-          : QUALITY_TIER_LABELS[tier];
-      return [
+    }
+
+    const makeBaseline = (
+      id: string,
+      maxResolution: '1080p' | '2160p',
+      label: string
+    ): PresetCeilingRow => {
+      const syntheticPreset = {
+        id,
+        name: label,
+        enabled: true,
+        mode: 'hls' as const,
+        maxResolution,
+        hls: { profile: 'default' as const },
+      } as StreamMergePreset;
+      const estimate = estimateStaggeredCapacity(
+        syntheticPreset,
+        capacity.budget,
         {
-          key: `preset-${entry.id}`,
-          label: entry.name,
-          detail: `${tierLabel} · ${formatProfileLabel(entry.profile)}`,
-          tier,
-          safeScreens: estimate.safeScreens,
-          rawScreens: estimate.rawScreens,
-          bottleneck: estimate.bottleneck,
-        },
-      ];
-    });
+          ...baseOpts,
+          qualityTier: maxResolution,
+        }
+      );
+      return {
+        key: id,
+        label,
+        detail: `Default profile · ${QUALITY_TIER_LABELS[maxResolution]}`,
+        tier: maxResolution,
+        safeScreens: estimate.safeScreens,
+        rawScreens: estimate.rawScreens,
+        bottleneck: estimate.bottleneck,
+      };
+    };
+
+    return [
+      {
+        key: 'baseline-client',
+        label: 'Direct (Client)',
+        detail: 'Zero playback bandwidth · probe only',
+        tier: '2160p',
+        safeScreens: 0,
+        rawScreens: 0,
+        bottleneck: 'cpu',
+        isClient: true,
+        clientUsersEstimate: safeClientUsers,
+      },
+      makeBaseline('baseline-hls-1080p', '1080p', 'HLS (Server) · 1080p'),
+      makeBaseline('baseline-hls-4k', '2160p', 'HLS (Server) · 4K'),
+    ];
   }, [
     capacity.budget,
     capacity.effectiveReserve,
     capacity.guardMaxPlaybacks,
-    impact.presets,
+    impact,
     includeBandwidth,
     presets,
+    safeClientUsers,
   ]);
+
+  const hlsRows = rows.filter((row) => !row.isClient);
+  const hasClientRows = rows.some((row) => row.isClient);
+  const clientOnly = hlsRows.length === 0 && hasClientRows;
 
   const scaleMax = Math.max(
     1,
     liveSessions + 1,
-    ...rows.map((row) => Math.max(row.rawScreens, row.safeScreens))
+    ...hlsRows.map((row) => Math.max(row.rawScreens, row.safeScreens))
   );
   const minSafe =
-    rows.length > 0 ? Math.min(...rows.map((r) => r.safeScreens)) : 0;
+    hlsRows.length > 0 ? Math.min(...hlsRows.map((r) => r.safeScreens)) : 0;
   const maxSafe =
-    rows.length > 0 ? Math.max(...rows.map((r) => r.safeScreens)) : 0;
+    hlsRows.length > 0 ? Math.max(...hlsRows.map((r) => r.safeScreens)) : 0;
   const panelBottleneck =
-    rows.find((r) => r.bottleneck)?.bottleneck ?? capacity.budget.bottleneck;
+    hlsRows.find((r) => r.bottleneck)?.bottleneck ?? capacity.budget.bottleneck;
 
-  const cpuCores = capacity.hardware.cpuCores;
   const cpuPercent =
     cpuCores > 0
       ? Math.max(0, (capacity.hardware.cpuUsageCores / cpuCores) * 100)
@@ -236,6 +340,12 @@ export function ServerCapacityPanel({
             <p className="text-base font-semibold tracking-tight text-white tabular-nums">
               {rows.length === 0 ? (
                 'No active presets'
+              ) : clientOnly ? (
+                <>
+                  Direct (Client) ·{' '}
+                  <span className="text-sky-300">~{safeClientUsers}</span>{' '}
+                  active users
+                </>
               ) : maxSafe === 0 ? (
                 'No safe headroom'
               ) : minSafe === maxSafe ? (
@@ -254,14 +364,17 @@ export function ServerCapacityPanel({
               )}
             </p>
             <p className="text-[11px] text-[--muted]">
-              Estimate · varies by CPU speed &amp; bitrate · {reservePct}%
-              reserve
+              {clientOnly
+                ? `Zero playback bandwidth · probe-only CPU estimate · ${reservePct}% reserve`
+                : `Estimate · varies by CPU speed & bitrate · ${reservePct}% reserve`}
             </p>
           </div>
           <span className="text-[11px] tabular-nums text-[--muted]">
             Limit:{' '}
             <span className="font-medium text-white">
-              {bottleneckLabel(panelBottleneck)}
+              {clientOnly
+                ? 'Probe CPU / Upstream'
+                : bottleneckLabel(panelBottleneck)}
             </span>
           </span>
         </div>
@@ -283,7 +396,7 @@ export function ServerCapacityPanel({
           </p>
         )}
 
-        {!capacity.bandwidthConfigured && (
+        {!clientOnly && !capacity.bandwidthConfigured && (
           <div className="space-y-2 border-t border-white/5 pt-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="text-amber-300/90">

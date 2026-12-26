@@ -1,6 +1,10 @@
 import React from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Button } from '@aiostreams/ui/button';
 import { toast } from 'sonner';
+import { aiomuxCapacityQuery } from '@/lib/queries';
+import { ServerCapacityPanel } from '@/components/menu/miscellaneous/_components/stream-merge/CapacityPanel';
+import { GuardSettingsCard } from '@/components/menu/miscellaneous/_components/stream-merge/GuardSettingsCard';
 import {
   useAiomuxDashboard,
   useDeleteSyncOffset,
@@ -18,6 +22,12 @@ function formatSec(sec: number): string {
 
 export function AiomuxDashboardPage() {
   const { data, isLoading, isError, refetch } = useAiomuxDashboard();
+  const {
+    data: capacity,
+    isLoading: capacityLoading,
+    isError: capacityError,
+    refetch: refetchCapacity,
+  } = useQuery(aiomuxCapacityQuery(true));
   const resetCircuits = useResetProbeCircuits();
   const deleteOffset = useDeleteSyncOffset();
 
@@ -74,14 +84,44 @@ export function AiomuxDashboardPage() {
         <div>
           <h1 className="text-xl font-semibold text-white">AIOMux</h1>
           <p className="text-sm text-[--muted]">
-            Live HLS sessions, tripped probe circuits, sync-offset cache and
-            recent selections.
+            Server capacity, guard settings, live HLS sessions, tripped probe
+            circuits, sync-offset cache and recent selections.
           </p>
         </div>
         <Button size="sm" intent="gray-outline" rounded onClick={() => refetch()}>
           Refresh
         </Button>
       </div>
+
+      <section className="space-y-3">
+        <h2 className="text-sm font-semibold text-white">Server capacity</h2>
+        {capacity ? (
+          <>
+            <ServerCapacityPanel capacity={capacity} isAdmin={true} />
+            <GuardSettingsCard />
+          </>
+        ) : capacityLoading ? (
+          <p className="rounded-lg border border-white/10 bg-white/[0.02] p-4 text-xs text-[--muted]">
+            Loading server capacity...
+          </p>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.02] p-4">
+            <p className="text-xs text-[--muted]">
+              {capacityError
+                ? 'Could not load server capacity right now.'
+                : 'Server capacity is not available right now.'}
+            </p>
+            <Button
+              size="sm"
+              intent="primary"
+              rounded
+              onClick={() => refetchCapacity()}
+            >
+              Retry
+            </Button>
+          </div>
+        )}
+      </section>
 
       <section className="space-y-2 rounded-lg border border-white/10 bg-white/[0.02] p-4">
         <h2 className="text-sm font-semibold text-white">
