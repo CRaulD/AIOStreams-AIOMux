@@ -1,18 +1,21 @@
 import { Button } from '@aiostreams/ui/button';
 import { useNavigate } from '@tanstack/react-router';
+import { useStatus } from '@/context/status';
 
 export function IndexPage() {
   const navigate = useNavigate();
+  const { status } = useStatus();
+  const addonName = status?.settings?.addonName || 'AIOStreams';
 
   return (
     <main className="min-h-screen flex flex-col items-center justify-center gap-8 px-6 text-center">
       <div className="flex flex-col items-center gap-4">
         <img
           src="/logo.png"
-          alt="AIOStreams"
+          alt={addonName}
           className="max-h-[90px] object-contain"
         />
-        <h1 className="text-3xl font-semibold tracking-tight">AIOStreams</h1>
+        <h1 className="text-3xl font-semibold tracking-tight">{addonName}</h1>
         <p className="max-w-md text-[--muted]">
           The all-in-one addon for Stremio. Configure your addon or manage this
           instance from the dashboard.
