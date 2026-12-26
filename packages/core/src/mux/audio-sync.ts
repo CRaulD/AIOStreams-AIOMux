@@ -1290,19 +1290,55 @@ export async function detectReferenceAudioOffsetSec(
       () => null
     ),
   ]);
-  if (!videoProbe || !donorProbe || options.signal?.aborted) return null;
+  if (options.signal?.aborted) return null;
+  if (!videoProbe || !donorProbe) {
+    logger.info(
+      {
+        reason: 'probe_failed',
+        videoProbeOk: Boolean(videoProbe),
+        donorProbeOk: Boolean(donorProbe),
+        elapsedMs: Date.now() - started,
+      },
+      'A/V reference-audio auto-sync skipped'
+    );
+    return null;
+  }
 
   const target = donorProbe.streams.find(
     (s) => s.relativeAudioIndex === options.audioTrackIndex
   );
-  if (!target) return null;
+  if (!target) {
+    logger.info(
+      {
+        reason: 'target_track_missing',
+        audioTrackIndex: options.audioTrackIndex,
+        donorStreamCount: donorProbe.streams.length,
+        elapsedMs: Date.now() - started,
+      },
+      'A/V reference-audio auto-sync skipped'
+    );
+    return null;
+  }
 
   const shared = pickSharedReferenceStreams(
     videoProbe.streams,
     donorProbe.streams,
     target
   );
-  if (!shared) return null;
+  if (!shared) {
+    logger.info(
+      {
+        reason: 'no_shared_reference',
+        targetTrackIndex: options.audioTrackIndex,
+        targetLanguage: target.language,
+        videoLanguages: videoProbe.streams.map((s) => s.language ?? 'und'),
+        donorLanguages: donorProbe.streams.map((s) => s.language ?? 'und'),
+        elapsedMs: Date.now() - started,
+      },
+      'A/V reference-audio auto-sync skipped'
+    );
+    return null;
+  }
 
   const video = donorProbe.videoStartTime;
   const containerStartDeltaSec =
@@ -1321,6 +1357,14 @@ export async function detectReferenceAudioOffsetSec(
       : Infinity
   );
   if (!Number.isFinite(usableDuration) || usableDuration < REF_AUDIO_WINDOW_SEC + 2) {
+    logger.info(
+      {
+        reason: 'duration_too_short',
+        usableDuration,
+        elapsedMs: Date.now() - started,
+      },
+      'A/V reference-audio auto-sync skipped'
+    );
     return null;
   }
 
