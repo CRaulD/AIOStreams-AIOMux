@@ -125,6 +125,10 @@ export interface DetectReferenceAudioOffsetOptions {
   audioDurationSec: number;
   /** When true, fall back to cross-language matching (target dub vs video original) if no shared language exists. */
   allowCrossLanguageFallback?: boolean;
+  /** Optional window duration override (seconds) for reference-audio correlation. */
+  windowSec?: number;
+  /** Optional maximum lag search override (seconds) around each center. */
+  maxLagSec?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -1483,9 +1487,11 @@ export async function detectReferenceAudioOffsetSec(
       ? donorProbe.durationSec
       : Infinity
   );
+  const windowSec = options.windowSec ?? REF_AUDIO_WINDOW_SEC;
+  const maxLagSec = options.maxLagSec ?? REF_AUDIO_MAX_LAG_SEC;
   if (
     !Number.isFinite(usableDuration) ||
-    usableDuration < REF_AUDIO_WINDOW_SEC * 2
+    usableDuration < windowSec * 2
   ) {
     logger.info(
       {
@@ -1498,12 +1504,17 @@ export async function detectReferenceAudioOffsetSec(
     return null;
   }
 
-  const maxStart = Math.max(0, usableDuration - REF_AUDIO_WINDOW_SEC - 0.5);
+  const maxStart = Math.max(0, usableDuration - windowSec - 0.5);
   const expectedOffset = options.audioDurationSec - options.videoDurationSec;
   const centers =
     Math.abs(expectedOffset) <= 4.0 ? [expectedOffset / 2] : [expectedOffset, 0];
 
   const allCandidates: DubSyncWindowResult[] = [];
+  const failedWindows: Array<{
+    startSec: number;
+    elapsedMs: number;
+    reason: string;
+  }> = [];
   let bestAggregated: AggregatedResult | null = null;
 
   for (const center of centers) {
@@ -1517,23 +1528,38 @@ export async function detectReferenceAudioOffsetSec(
           if (index >= starts.length) return;
           const left = remainingMs();
           if (left <= 250 || options.signal?.aborted) return;
+          const windowStartedAt = Date.now();
           try {
             const result = await analyzeWindow(
               options.audioUrl,
               donorRef.relativeAudioIndex,
               videoRef.relativeAudioIndex,
               starts[index],
-              REF_AUDIO_WINDOW_SEC,
+              windowSec,
               Math.min(left, WINDOW_TIMEOUT_MS),
               options.signal,
               { referenceUrl: options.videoUrl, initialOffsetSec: center },
-              REF_AUDIO_MAX_LAG_SEC,
+              maxLagSec,
               !isCrossLanguage,
               isCrossLanguage
             );
             if (result.candidates.length > 0) windows.push(result);
-          } catch {
-            // Transient window failure: remaining windows still contribute.
+            else {
+              failedWindows.push({
+                startSec: starts[index],
+                elapsedMs: Date.now() - windowStartedAt,
+                reason: 'no_candidates',
+              });
+            }
+          } catch (error) {
+            failedWindows.push({
+              startSec: starts[index],
+              elapsedMs: Date.now() - windowStartedAt,
+              reason:
+                error instanceof Error
+                  ? error.message.slice(0, 80)
+                  : 'window_failed',
+            });
           }
         }
       };
@@ -1566,6 +1592,16 @@ export async function detectReferenceAudioOffsetSec(
 
   if (options.signal?.aborted) return null;
   const elapsedMs = Date.now() - started;
+  const failedLog =
+    failedWindows.length > 0
+      ? {
+          failedWindows: failedWindows.map((f) => ({
+            startSec: Math.round(f.startSec * 10) / 10,
+            elapsedMs: f.elapsedMs,
+            reason: f.reason,
+          })),
+        }
+      : {};
   if (!bestAggregated) {
     logger.info(
       {
@@ -1575,6 +1611,7 @@ export async function detectReferenceAudioOffsetSec(
         ...(isCrossLanguage ? { crossLanguage: true, targetLanguage: target.language } : {}),
         containerStartDeltaSec,
         windows: allCandidates.map(compactWindow),
+        ...failedLog,
         elapsedMs,
       },
       isCrossLanguage
@@ -1596,6 +1633,7 @@ export async function detectReferenceAudioOffsetSec(
       ...(isCrossLanguage ? { crossLanguage: true, targetLanguage: target.language } : {}),
       containerStartDeltaSec,
       windows: allCandidates.map(compactWindow),
+      ...failedLog,
       elapsedMs,
     },
     isCrossLanguage

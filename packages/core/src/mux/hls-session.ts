@@ -3574,7 +3574,8 @@ async function prepareContent(
             videoDurationSec: meta!.duration,
             audioDurationSec,
             allowCrossLanguageFallback: !smallGapRefAudioOnly,
-            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 5_000 : 8_000),
+            ...(smallGapRefAudioOnly ? { windowSec: 10, maxLagSec: 2.5 } : {}),
+            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 10_000 : 8_000),
             signal,
           }).catch(() => null);
           if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
