@@ -399,7 +399,9 @@ export function StreamMergeCard() {
 
   // The status field is optional for older servers: only an explicit `false` disables the feature.
   const available = status?.settings?.streamMerge?.available !== false;
-  const clientOnly = status?.settings?.streamMerge?.clientOnly === true;
+  const clientOnly =
+    status?.settings?.streamMerge?.clientOnly === true &&
+    userData.trusted !== true;
   const merge = userData.streamMerge ?? baseMerge();
   const presets = presetsFor(merge);
   const parsedView = parseView(view);

@@ -429,6 +429,8 @@ export function buildClientMergeStream(
 export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   /** Expose only the injected merge stream, not the donor candidates. */
   onlyMerged?: boolean;
+  /** Bypass AIOMUX_CLIENT_ONLY for trusted accounts. */
+  allowServerHls?: boolean;
   /** How long the listing may wait for a confirmed pair (HLS mode only). */
   waitBudgetMs?: number;
   /** Keep the caller's (Sorter) video order through selection. */
@@ -920,7 +922,7 @@ export async function injectStreamMergeStreams(
   mode: 'server' | 'client' | 'hls' = 'server',
   options: StreamMergeInjectionOptions = {}
 ): Promise<ParsedStream[]> {
-  mode = aiomuxClientOnly() ? 'client' : mode;
+  mode = aiomuxClientOnly() && !options.allowServerHls ? 'client' : mode;
   const preferred = language ? [language] : (languages?.filter(Boolean) ?? []);
   const isDonor = (stream: ParsedStream): boolean =>
     !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
@@ -1327,6 +1329,8 @@ export interface StreamMergePresetInjection {
 export interface StreamMergePresetInjectionOptions {
   presets: StreamMergePresetInjection[];
   onlyMerged?: boolean;
+  /** Bypass AIOMUX_CLIENT_ONLY for trusted accounts. */
+  allowServerHls?: boolean;
   pinToTop?: boolean;
   /** Direct-file cards when the winning video's own audio wins (default hls). */
   selfAudioDelivery?: StreamMergeSelfAudioDelivery;
@@ -1429,7 +1433,9 @@ export async function injectStreamMergePresetStreams(
     const preferred = preset.language ? [preset.language] : fallbackPreferred;
     const label = preset.language ?? preferred[0] ?? 'Portuguese';
     const mode: 'client' | 'hls' =
-      aiomuxClientOnly() || preset.mode === 'client' ? 'client' : 'hls';
+      (aiomuxClientOnly() && !options.allowServerHls) || preset.mode === 'client'
+        ? 'client'
+        : 'hls';
     const poolOptions: StreamMergePoolOptions = {
       minResolution: preset.minResolution,
       maxResolution: preset.maxResolution,
