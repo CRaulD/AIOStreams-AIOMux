@@ -1126,6 +1126,7 @@ export async function injectStreamMergeStreams(
             timeoutMs: workTimeoutMs,
             waitBudgetMs: options.waitBudgetMs,
             parallelAudioPrewarm: true,
+            preferSmallestDonor: true,
           });
         const startedAt = Date.now();
         let pair = await selectFrom(refreshedCandidates);
@@ -1705,6 +1706,7 @@ export async function injectStreamMergePresetStreams(
                   timeoutMs: workTimeoutMs,
                   waitBudgetMs: options.waitBudgetMs,
                   parallelAudioPrewarm: true,
+                  preferSmallestDonor: true,
                 });
               const startedAt = Date.now();
               let pair = await selectFrom(refreshedCandidates);

@@ -87,8 +87,8 @@ export interface DubOffsetResult {
 /** Cross-file matching compares two different encodes, so it needs stronger evidence. */
 export const CROSS_FILE_SYNC_MIN_CONFIDENCE = 0.35;
 
-const REF_AUDIO_WINDOW_SEC = 18;
-const REF_AUDIO_MAX_LAG_SEC = 6.0;
+const REF_AUDIO_WINDOW_SEC = 10;
+const REF_AUDIO_MAX_LAG_SEC = 2.5;
 const REF_AUDIO_MIN_CONFIDENCE = 0.35;
 const REF_AUDIO_CONFLICT_SPREAD_SEC = 0.05;
 const REF_AUDIO_CONFLICT_MIN_SCORE = 0.35;
@@ -1491,7 +1491,7 @@ export async function detectReferenceAudioOffsetSec(
   const maxLagSec = options.maxLagSec ?? REF_AUDIO_MAX_LAG_SEC;
   if (
     !Number.isFinite(usableDuration) ||
-    usableDuration < windowSec * 2
+    usableDuration < Math.max(36, windowSec * 2)
   ) {
     logger.info(
       {
@@ -1507,7 +1507,7 @@ export async function detectReferenceAudioOffsetSec(
   const maxStart = Math.max(0, usableDuration - windowSec - 0.5);
   const expectedOffset = options.audioDurationSec - options.videoDurationSec;
   const centers =
-    Math.abs(expectedOffset) <= 4.0 ? [expectedOffset / 2] : [expectedOffset, 0];
+    Math.abs(expectedOffset) <= 2.0 ? [expectedOffset / 2] : [expectedOffset, 0];
 
   const allCandidates: DubSyncWindowResult[] = [];
   const failedWindows: Array<{
