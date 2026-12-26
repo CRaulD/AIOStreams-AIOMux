@@ -2,6 +2,7 @@
 import {
   Env,
   aiomuxCapacityEnabled,
+  aiomuxClientOnly,
   aiomuxGuardEnabled,
   config as appConfig,
   getEnvironmentServiceDetails,
@@ -139,6 +140,7 @@ const statusInfo = async (): Promise<StatusResponse> => {
         available: process.env.STREAM_MERGE_ENABLED === '1',
         capacityEnabled: aiomuxCapacityEnabled(),
         guardEnabled: aiomuxGuardEnabled(),
+        clientOnly: aiomuxClientOnly(),
       },
       forced: {
         proxy: {

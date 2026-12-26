@@ -399,6 +399,7 @@ export function StreamMergeCard() {
 
   // The status field is optional for older servers: only an explicit `false` disables the feature.
   const available = status?.settings?.streamMerge?.available !== false;
+  const clientOnly = status?.settings?.streamMerge?.clientOnly === true;
   const merge = userData.streamMerge ?? baseMerge();
   const presets = presetsFor(merge);
   const parsedView = parseView(view);
@@ -423,9 +424,11 @@ export function StreamMergeCard() {
         next.presets = [legacyPresetFrom(next)];
       }
       mutate(next);
-      // Upgrade only legacy server mode; keep explicit client (audioUrl) mode.
+      // Upgrade only legacy server mode; force client when server is client-only.
       for (const preset of next.presets) {
-        if (preset.mode !== 'hls' && preset.mode !== 'client') {
+        if (clientOnly) {
+          preset.mode = 'client';
+        } else if (preset.mode !== 'hls' && preset.mode !== 'client') {
           preset.mode = 'hls';
         }
       }
@@ -724,8 +727,9 @@ export function StreamMergeCard() {
                       {
                         key: 'hls' as const,
                         label: 'HLS (Server)',
-                        description:
-                          'Server-side follow-seek HLS VOD muxing. Works on any player.',
+                        description: clientOnly
+                          ? 'Disabled on this server (Direct Client mode only).'
+                          : 'Server-side follow-seek HLS VOD muxing. Works on any player.',
                       },
                       {
                         key: 'client' as const,
@@ -735,22 +739,30 @@ export function StreamMergeCard() {
                       },
                     ] as const
                   ).map((option) => {
-                    const active = (preset.mode ?? 'hls') === option.key;
+                    const effectiveMode = clientOnly
+                      ? 'client'
+                      : (preset.mode ?? 'hls');
+                    const active = effectiveMode === option.key;
+                    const disabled = clientOnly && option.key === 'hls';
                     return (
                       <button
                         key={option.key}
                         type="button"
+                        disabled={disabled}
                         aria-pressed={active}
-                        onClick={() =>
+                        onClick={() => {
+                          if (disabled) return;
                           updatePreset(preset.id, (draft) => {
                             draft.mode = option.key;
-                          })
-                        }
+                          });
+                        }}
                         className={cn(
                           'flex flex-col gap-1 rounded-[--radius-md] border p-3 text-left transition-colors',
-                          active
-                            ? 'border-[--brand] bg-brand-500/10'
-                            : 'border-[--border] bg-gray-950/30 hover:border-[--muted]'
+                          disabled
+                            ? 'cursor-not-allowed border-[--border] bg-gray-950/20 opacity-50'
+                            : active
+                              ? 'border-[--brand] bg-brand-500/10'
+                              : 'border-[--border] bg-gray-950/30 hover:border-[--muted]'
                         )}
                       >
                         <span
@@ -768,6 +780,32 @@ export function StreamMergeCard() {
                     );
                   })}
                 </div>
+                {(clientOnly || preset.mode === 'client') && (
+                  <Alert
+                    intent="info"
+                    title="Compatible player required"
+                    isClosable={false}
+                    description={
+                      <>
+                        Direct (Client) requires a player that supports{' '}
+                        <code className="text-[--muted]">
+                          behaviorHints.audioUrl
+                        </code>
+                        . Use the fork at{' '}
+                        <a
+                          href="https://github.com/CRaulD/Nuvio-DirectMux"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-medium text-[--brand] underline underline-offset-2 hover:opacity-80"
+                        >
+                          github.com/CRaulD/Nuvio-DirectMux
+                        </a>
+                        . Players without support will play only the embedded
+                        audio track.
+                      </>
+                    }
+                  />
+                )}
               </SettingsCard>
 
               {preset.mode !== 'client' && (

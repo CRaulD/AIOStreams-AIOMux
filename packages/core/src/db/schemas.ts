@@ -2349,6 +2349,7 @@ const StatusResponseSchema = z.object({
       available: z.boolean(),
       capacityEnabled: z.boolean().optional(),
       guardEnabled: z.boolean().optional(),
+      clientOnly: z.boolean().optional(),
     }),
     forced: z.object({
       proxy: z.object({

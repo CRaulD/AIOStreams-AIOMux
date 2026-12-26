@@ -50,6 +50,7 @@ const logger = createLogger('mux');
 import {
   AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
   DEFAULT_HLS_CACHE_MAX_BYTES,
+  aiomuxClientOnly,
   envPositiveMs,
   muxHlsBackgroundReadRate,
   muxHlsCacheDir,
@@ -66,6 +67,7 @@ import {
 export {
   AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
   DEFAULT_HLS_CACHE_MAX_BYTES,
+  aiomuxClientOnly,
   envPositiveMs,
   muxHlsBackgroundReadRate,
   muxHlsCacheDir,

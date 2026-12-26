@@ -19,6 +19,7 @@ import {
   type StreamMergePoolOptions,
 } from './index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from './hls-session.js';
+import { aiomuxClientOnly } from './env.js';
 import {
   detectDubOffsetSec,
   hasStrictCrossFileConsensus,
@@ -919,6 +920,7 @@ export async function injectStreamMergeStreams(
   mode: 'server' | 'client' | 'hls' = 'server',
   options: StreamMergeInjectionOptions = {}
 ): Promise<ParsedStream[]> {
+  mode = aiomuxClientOnly() ? 'client' : mode;
   const preferred = language ? [language] : (languages?.filter(Boolean) ?? []);
   const isDonor = (stream: ParsedStream): boolean =>
     !['streammerge', 'streammux'].includes(stream.addon.preset.type) &&
@@ -1426,7 +1428,8 @@ export async function injectStreamMergePresetStreams(
   }: StreamMergePresetInjection): Promise<PresetInjectionOutcome> => {
     const preferred = preset.language ? [preset.language] : fallbackPreferred;
     const label = preset.language ?? preferred[0] ?? 'Portuguese';
-    const mode: 'client' | 'hls' = preset.mode === 'client' ? 'client' : 'hls';
+    const mode: 'client' | 'hls' =
+      aiomuxClientOnly() || preset.mode === 'client' ? 'client' : 'hls';
     const poolOptions: StreamMergePoolOptions = {
       minResolution: preset.minResolution,
       maxResolution: preset.maxResolution,

@@ -41,6 +41,17 @@ export function muxHlsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.MUX_HLS_ENABLED === '1';
 }
 
+/**
+ * When enabled (`AIOMUX_CLIENT_ONLY=1` or `true`), forces all AIOMux presets
+ * to Direct (Client) mode and blocks server-side HLS routes (`/mux/*`).
+ */
+export function aiomuxClientOnly(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const value = env.AIOMUX_CLIENT_ONLY?.trim().toLowerCase();
+  return value === '1' || value === 'true';
+}
+
 export function muxHlsPrefetch(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.MUX_HLS_PREFETCH === '1';
 }
