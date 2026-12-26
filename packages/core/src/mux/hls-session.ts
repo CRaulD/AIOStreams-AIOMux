@@ -3467,9 +3467,16 @@ async function prepareContent(
           Math.abs(ctx.audioTranscode.tempoRatio - 1) > 0.0005
             ? ctx.audioTranscode.tempoRatio
             : 1;
-        if (tempoRatio !== 1) return true;
         const gap = Math.abs(meta.duration - ctx.audioDurationSec);
-        return gap > 1.0 && gap <= maxSyncGapSec(meta.duration);
+        const fullSyncEligible =
+          tempoRatio !== 1 || (gap > 1.0 && gap <= maxSyncGapSec(meta.duration));
+        const smallGapRefAudioOnly =
+          !fullSyncEligible &&
+          gap <= 1.0 &&
+          !ctx.hlsVideoSegments &&
+          meta.duration >= 22 &&
+          ctx.audioDurationSec >= 22;
+        return fullSyncEligible || smallGapRefAudioOnly;
       })()
     ) {
       const tempoRatio =
@@ -3477,6 +3484,10 @@ async function prepareContent(
         Math.abs(ctx.audioTranscode.tempoRatio - 1) > 0.0005
           ? ctx.audioTranscode.tempoRatio
           : 1;
+      const gap = Math.abs(meta.duration - ctx.audioDurationSec);
+      const fullSyncEligible =
+        tempoRatio !== 1 || (gap > 1.0 && gap <= maxSyncGapSec(meta.duration));
+      const smallGapRefAudioOnly = !fullSyncEligible;
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
       const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
@@ -3554,7 +3565,7 @@ async function prepareContent(
         const dubSignal = combineAbortSignals(signal, dubController.signal);
         const dubPromise = runDubDetection(dubSignal);
         // Fast path: match a shared original-language reference track (e.g. English <-> English)
-        // before decoding video frames. Falls back cleanly to av-sync when unavailable or inconclusive.
+        // before decoding video frames. On small-gap (<=1.0s) pairs, never fall back to av-sync.
         if (!ctx.hlsVideoSegments && tempoRatio === 1) {
           const refAudio = await detectReferenceAudioOffsetSec({
             videoUrl: videoLoopback,
@@ -3562,7 +3573,7 @@ async function prepareContent(
             audioTrackIndex: ctx.audioTrackIndex,
             videoDurationSec: meta!.duration,
             audioDurationSec,
-            timeoutMs: Math.min(detectionLimitMs, 8_000),
+            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 5_000 : 8_000),
             signal,
           }).catch(() => null);
           if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
@@ -3582,8 +3593,10 @@ async function prepareContent(
             const dubOffsetSec = dub
               ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
               : 0;
-            const total =
+            const rawTotal =
               Math.round((refAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
+            const total =
+              smallGapRefAudioOnly && Math.abs(rawTotal) < 0.08 ? 0 : rawTotal;
             return {
               offsetSec: total,
               confidence: refAudio.confidence,
@@ -3597,9 +3610,13 @@ async function prepareContent(
                 : { dubVerified: false }),
             };
           }
+          if (smallGapRefAudioOnly) {
+            dubController.abort();
+            return null;
+          }
         }
         const videoTimeoutMs = Math.max(
-          2_000,
+          1,
           detectionLimitMs - (Date.now() - detectionStartedAt)
         );
         const videoPromise = runVideoDetection(signal, videoTimeoutMs).then(

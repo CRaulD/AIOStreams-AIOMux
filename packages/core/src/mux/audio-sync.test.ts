@@ -988,4 +988,98 @@ describe('dubbed audio track auto-sync', () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('reference-audio: runs on small-gap (gap === 0) dual-audio HLS session and persists offset', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-ref-smallgap-'));
+    const cacheRoot = join(tmp, 'cache');
+    mkdirSync(cacheRoot, { recursive: true });
+    const durationSec = 40;
+    const shiftSec = 0.5;
+    const engA = makeMusicBed(durationSec, 1501);
+    addCenterDialogue(engA, durationSec, 1502, 130);
+    const engB = shiftTracks(engA, shiftSec);
+    const itaBase = makeMusicBed(durationSec, 1501);
+    addCenterDialogue(itaBase, durationSec, 1503, 210);
+    const itaB = shiftTracks(itaBase, shiftSec);
+
+    const engAWav = join(tmp, 'engA.wav');
+    const engBWav = join(tmp, 'engB.wav');
+    const itaBWav = join(tmp, 'itaB.wav');
+    const releaseA = join(tmp, 'releaseA.mkv');
+    const releaseB = join(tmp, 'releaseB.mkv');
+    writeStereoWav(engAWav, engA);
+    writeStereoWav(engBWav, engB);
+    writeStereoWav(itaBWav, itaB);
+
+    execFileSync('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', `color=black:s=64x64:r=2:d=${durationSec}`,
+      '-i', engAWav,
+      '-map', '0:v:0', '-map', '1:a:0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '4', '-pix_fmt', 'yuv420p',
+      '-c:a', 'pcm_s16le',
+      '-metadata:s:a:0', 'language=eng',
+      '-t', String(durationSec),
+      releaseA,
+    ]);
+    execFileSync('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', engBWav, '-i', itaBWav,
+      '-map', '0:a:0', '-map', '1:a:0',
+      '-c:a', 'pcm_s16le',
+      '-metadata:s:a:0', 'language=eng',
+      '-metadata:s:a:1', 'language=ita',
+      '-t', String(durationSec),
+      releaseB,
+    ]);
+
+    const files: Record<string, Buffer> = {
+      '/releaseA.mkv': padForMinFile(readFileSync(releaseA)),
+      '/releaseB.mkv': padForMinFile(readFileSync(releaseB)),
+    };
+    const fileServer = createServer((req, res) => {
+      const target = files[req.url ?? ''];
+      if (!target) {
+        res.writeHead(404).end();
+        return;
+      }
+      serveRangedBuffer(req, res, target, 'video/x-matroska');
+    });
+    await new Promise<void>((resolve) => fileServer.listen(0, '127.0.0.1', resolve));
+    const { port } = fileServer.address() as AddressInfo;
+    const localBase = `http://127.0.0.1:${port}`;
+    try {
+      const session = await createHlsSession({
+        videoUrl: `${localBase}/releaseA.mkv`,
+        audioUrl: `${localBase}/releaseB.mkv`,
+        audioTrackIndex: 1,
+        audioDurationSec: durationSec,
+        syncCacheKey: 'release-smallgap-ref-audio',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: false,
+        deferBackground: true,
+        autoSyncWaitMs: 12_000,
+        autoSyncTimeoutMs: 12_000,
+      });
+      try {
+        const rows = JSON.parse(
+          readFileSync(join(cacheRoot, 'sync-offsets.json'), 'utf8')
+        ) as Array<[string, { offsetSec: number; videoOffsetSec?: number; state?: string }]>;
+        const cached = rows.find(([key]) => key === 'release-smallgap-ref-audio')?.[1];
+        assert.ok(cached, 'expected persisted small-gap ref-audio sync entry');
+        assert.equal(cached.state, 'ok');
+        assert.ok(
+          Math.abs(cached.offsetSec - shiftSec) <= 0.03,
+          `expected ~${shiftSec}s, got ${cached.offsetSec}`
+        );
+      } finally {
+        await session.close();
+      }
+    } finally {
+      fileServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => fileServer.close(() => resolve()));
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
