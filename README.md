@@ -28,6 +28,13 @@
 > Upstream public instances and hosted apps do not include AIOMux — self-host this fork's
 > Docker image to use it.
 
+> [!WARNING]
+> **Single-IP debrid risk (Real-Debrid, AllDebrid):** AIOMux's HLS engine and probing
+> access streams from your server's IP, which can trigger warnings or bans if mixed with
+> playback from your home/mobile IP. I've used **TorBox** throughout development without
+> issues since it allows multiple concurrent IPs. Always check your provider's ToS —
+> [full details below](#-disclaimer).
+
 ---
 
 ## 🎬 AIOMux (fork feature)
@@ -256,8 +263,9 @@ configuration UI, built-in addons, dashboard and companion apps.
 >   network/IP or behind a proxy) and check your debrid provider's Terms of Service before
 >   enabling AIOMux.
 > - Providers that allow concurrent access from multiple IPs (such as **TorBox**, depending
->   on plan) are generally unaffected by this restriction — still, always verify your
->   provider's current Terms of Service.
+>   on plan) are generally unaffected by this restriction — I've used TorBox throughout
+>   development without issues. Still, always verify your provider's current Terms of
+>   Service.
 
 AIOStreams-AIOMux does not host, store or distribute any content. It connects to the sources
 you configure (addons, debrid services and Usenet providers) and plays what they return.
