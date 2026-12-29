@@ -28,6 +28,7 @@ import {
 } from '../../../../app/configure/pages/rows';
 import { Group } from '../../../shared/group';
 import { SettingsCard } from '../../../shared/settings-card';
+import { SortCriteriaListEditor } from '../../sorting';
 import {
   rowActionsClass,
   rowControlsClass,
@@ -42,9 +43,10 @@ import {
   LANGUAGES,
   QUALITIES,
   RESOLUTIONS,
-  STREAM_TYPES,
   VISUAL_TAGS,
 } from '../../../../../../core/src/utils/constants';
+
+const MUXABLE_STREAM_TYPES = ['debrid', 'http', 'usenet'] as const;
 import {
   STREAM_MERGE_HLS_CUSTOM_DEFAULTS,
   STREAM_MERGE_HLS_CUSTOM_LIMITS,
@@ -80,8 +82,8 @@ const FILTER_CATEGORIES = [
   },
   {
     id: 'videoCodecs',
-    label: 'Video codecs',
-    singular: 'video codec',
+    label: 'Encodes',
+    singular: 'encode',
     values: ENCODES,
   },
   {
@@ -92,8 +94,8 @@ const FILTER_CATEGORIES = [
   },
   {
     id: 'audioCodecs',
-    label: 'Audio codecs',
-    singular: 'audio codec',
+    label: 'Audio tags',
+    singular: 'audio tag',
     values: AUDIO_TAGS,
   },
   {
@@ -177,15 +179,42 @@ const HLS_PROFILE_CARDS: {
   },
 ];
 
+const VIDEO_SORT_MODE_CARDS: {
+  key: 'aiomux' | 'global' | 'custom';
+  label: string;
+  description: string;
+}[] = [
+  {
+    key: 'aiomux',
+    label: 'AIOMux default',
+    description:
+      'Built-in best-of-both ranking: preferred filters → real probed resolution & bitrate → source/HDR quality.',
+  },
+  {
+    key: 'global',
+    label: 'Results → Sort Order',
+    description:
+      'Inherits your global Sort Order (ignoring Language and pin position on video so best-of-both still pairs top video with your target audio).',
+  },
+  {
+    key: 'custom',
+    label: 'Custom',
+    description:
+      'Define a custom criterion order for this preset, including Stream Expressions and regex scores.',
+  },
+];
+
 const VIEW_TITLES: Record<string, string> = {
-  resolution: 'Resolution bounds',
+  resolution: 'Resolution',
+  sort: 'Sort order',
+  limits: 'Size & bitrate limits',
   'video-addons': 'Video addons',
   'stream-types': 'Stream Type',
   'audio-addons': 'Audio addons & trusted',
   qualities: 'Quality',
-  videoCodecs: 'Video codecs',
+  videoCodecs: 'Encodes',
   visualTags: 'Visual tags',
-  audioCodecs: 'Audio codecs',
+  audioCodecs: 'Audio tags',
   audioChannels: 'Audio channels',
   hls: 'Playback',
 };
@@ -237,9 +266,14 @@ const MIRROR_FIELDS = [
   'trustedAudioAddons',
   'minResolution',
   'maxResolution',
+  'preferredResolutions',
+  'maxSizeGb',
+  'maxBitrateMbps',
   'videoAddons',
   'audioAddons',
   'streamTypes',
+  'sortMode',
+  'sortCriteria',
 ] as const;
 
 /** Keep the top-level legacy fields in step with the first visible preset. */
@@ -342,7 +376,7 @@ function hlsSummary(preset: StreamMergePreset, clientOnly = false): string {
 function presetSummary(preset: StreamMergePreset): string {
   const language = preset.language
     ? capitaliseLanguage(preset.language)
-    : 'Preferred languages';
+    : 'No language selected';
   const resolution =
     preset.minResolution || preset.maxResolution
       ? `${preset.minResolution ?? 'Any'} – ${preset.maxResolution ?? 'Any'}`
@@ -976,46 +1010,231 @@ export function StreamMergeCard() {
             </>
           )}
 
+          {parsed.sub === 'sort' && (() => {
+            const sortMode = preset.sortMode ?? 'aiomux';
+            const sortCriteria = preset.sortCriteria ?? [];
+            const globalCriteria = (userData.sortCriteria?.global ?? []).filter(
+              (criterion) => criterion.key !== 'language'
+            );
+            return (
+              <>
+                <SettingsCard
+                  title="Video sort order"
+                  description="Choose how AIOMux ranks eligible video donors before and after ffprobe. Language and pin position are ignored on video so best-of-both keeps pairing the best video with your preset's audio language."
+                >
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {VIDEO_SORT_MODE_CARDS.map((card) => {
+                      const active = sortMode === card.key;
+                      return (
+                        <button
+                          key={card.key}
+                          type="button"
+                          onClick={() =>
+                            updatePreset(preset.id, (next) => {
+                              next.sortMode = card.key;
+                            })
+                          }
+                          className={cn(
+                            'rounded-[--radius-md] border p-3 text-left transition-colors',
+                            active
+                              ? 'border-[--brand] bg-[--brand]/10'
+                              : 'border-[--border] bg-[var(--background)] hover:bg-[--subtle]'
+                          )}
+                        >
+                          <div className="text-sm font-medium">
+                            {card.label}
+                          </div>
+                          <p className="mt-1 text-xs text-[--muted]">
+                            {card.description}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </SettingsCard>
+
+                {sortMode === 'custom' && (
+                  <SettingsCard
+                    title="Custom criteria"
+                    description="First criterion wins ties down the list. Stream Expressions and regex scores reuse your global definitions. Language is managed by this preset's audio language."
+                  >
+                    <div className="mb-3 flex justify-end">
+                      <Button
+                        size="sm"
+                        intent="primary-subtle"
+                        leftIcon={<FiCopy />}
+                        disabled={globalCriteria.length === 0}
+                        onClick={() => {
+                          updatePreset(preset.id, (next) => {
+                            next.sortCriteria = structuredClone(globalCriteria);
+                          });
+                          toast.success('Copied criteria from Results → Sort Order');
+                        }}
+                      >
+                        Copy from Results → Sort Order
+                      </Button>
+                    </div>
+                    <SortCriteriaListEditor
+                      items={sortCriteria}
+                      excludedKeys={['language']}
+                      onChange={(nextItems) =>
+                        updatePreset(preset.id, (next) => {
+                          next.sortCriteria = nextItems;
+                        })
+                      }
+                      emptyMessage="Empty — falling back to AIOMux default ranking. Add criteria below to customize."
+                    />
+                  </SettingsCard>
+                )}
+              </>
+            );
+          })()}
+
           {parsed.sub === 'resolution' && (
-            <SettingsCard
-              title="Resolution bounds"
-              description="Limits which candidates may donate the video. Candidates without parsed resolution are never restricted."
-            >
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <>
+              <SettingsCard
+                title="Resolution bounds"
+                description="Limits which candidates may donate the video. Candidates without parsed resolution are never restricted."
+              >
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Combobox
+                    multiple={false}
+                    label="Minimum resolution"
+                    placeholder="No minimum"
+                    emptyMessage="No resolution found."
+                    value={preset.minResolution ? [preset.minResolution] : []}
+                    options={RESOLUTIONS.map((resolution) => ({
+                      label: resolution,
+                      value: resolution,
+                    }))}
+                    onValueChange={(values) =>
+                      changeResolution(
+                        preset.id,
+                        'minResolution',
+                        values[0] ?? ''
+                      )
+                    }
+                  />
+                  <Combobox
+                    multiple={false}
+                    label="Maximum resolution"
+                    placeholder="No maximum"
+                    emptyMessage="No resolution found."
+                    value={preset.maxResolution ? [preset.maxResolution] : []}
+                    options={RESOLUTIONS.map((resolution) => ({
+                      label: resolution,
+                      value: resolution,
+                    }))}
+                    onValueChange={(values) =>
+                      changeResolution(
+                        preset.id,
+                        'maxResolution',
+                        values[0] ?? ''
+                      )
+                    }
+                  />
+                </div>
+              </SettingsCard>
+              <SettingsCard
+                title="Preferred resolutions"
+                description="Ranks matching resolutions in the order below without excluding others. Empty means highest resolution wins in AIOMux sort; in Results → Sort Order or Custom mode it inherits your global preferred resolutions."
+              >
                 <Combobox
-                  multiple={false}
-                  label="Minimum resolution"
-                  placeholder="No minimum"
+                  multiple
+                  label="Preferred resolutions"
+                  placeholder="Highest resolution first..."
                   emptyMessage="No resolution found."
-                  value={preset.minResolution ? [preset.minResolution] : []}
+                  value={preset.preferredResolutions ?? []}
                   options={RESOLUTIONS.map((resolution) => ({
                     label: resolution,
                     value: resolution,
                   }))}
                   onValueChange={(values) =>
-                    changeResolution(
-                      preset.id,
-                      'minResolution',
-                      values[0] ?? ''
-                    )
+                    updatePreset(preset.id, (next) => {
+                      if (values.length > 0) {
+                        const prev = next.preferredResolutions ?? [];
+                        const kept = prev.filter((item) =>
+                          values.includes(item)
+                        );
+                        const added = values.filter(
+                          (item) =>
+                            !prev.includes(
+                              item as NonNullable<
+                                StreamMergePreset['preferredResolutions']
+                              >[number]
+                            )
+                        );
+                        next.preferredResolutions = [
+                          ...kept,
+                          ...added,
+                        ] as NonNullable<
+                          StreamMergePreset['preferredResolutions']
+                        >;
+                      } else {
+                        removeField(next, 'preferredResolutions');
+                      }
+                    })
                   }
                 />
-                <Combobox
-                  multiple={false}
-                  label="Maximum resolution"
-                  placeholder="No maximum"
-                  emptyMessage="No resolution found."
-                  value={preset.maxResolution ? [preset.maxResolution] : []}
-                  options={RESOLUTIONS.map((resolution) => ({
-                    label: resolution,
-                    value: resolution,
-                  }))}
-                  onValueChange={(values) =>
-                    changeResolution(
-                      preset.id,
-                      'maxResolution',
-                      values[0] ?? ''
-                    )
+              </SettingsCard>
+              {(preset.preferredResolutions?.length ?? 0) > 0 && (
+                <PreferenceOrderCard
+                  label="Resolutions"
+                  values={preset.preferredResolutions ?? []}
+                  onChange={(nextValues) =>
+                    updatePreset(preset.id, (next) => {
+                      if (nextValues.length > 0) {
+                        next.preferredResolutions = nextValues as NonNullable<
+                          StreamMergePreset['preferredResolutions']
+                        >;
+                      } else {
+                        removeField(next, 'preferredResolutions');
+                      }
+                    })
+                  }
+                />
+              )}
+            </>
+          )}
+
+          {parsed.sub === 'limits' && (
+            <SettingsCard
+              title="Size & bitrate limits"
+              description="Optional upper bounds for video donors (checked before and after ffprobe). Leave at 0 or empty for no limit."
+            >
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <NumberInput
+                  label="Max file size (GB)"
+                  help="Reject video donors larger than this size. 0 means unlimited."
+                  value={preset.maxSizeGb ?? 0}
+                  min={0}
+                  max={500}
+                  step={1}
+                  onValueChange={(value) =>
+                    updatePreset(preset.id, (next) => {
+                      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+                        next.maxSizeGb = Math.min(500, value);
+                      } else {
+                        removeField(next, 'maxSizeGb');
+                      }
+                    })
+                  }
+                />
+                <NumberInput
+                  label="Max bitrate (Mbps)"
+                  help="Reject video donors above this bitrate. 0 means unlimited."
+                  value={preset.maxBitrateMbps ?? 0}
+                  min={0}
+                  max={500}
+                  step={1}
+                  onValueChange={(value) =>
+                    updatePreset(preset.id, (next) => {
+                      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+                        next.maxBitrateMbps = Math.min(500, value);
+                      } else {
+                        removeField(next, 'maxBitrateMbps');
+                      }
+                    })
                   }
                 />
               </div>
@@ -1116,7 +1335,9 @@ export function StreamMergeCard() {
                     onValueChange={(values) =>
                       changeStreamTypes(preset.id, values)
                     }
-                    options={STREAM_TYPES.map((streamType) => ({
+                    options={[
+                      ...new Set([...MUXABLE_STREAM_TYPES, ...streamTypeValues]),
+                    ].map((streamType) => ({
                       value: streamType,
                       label: streamType,
                       textValue: streamType,
@@ -1180,10 +1401,23 @@ export function StreamMergeCard() {
       );
     }
 
-    const resolutionSummary =
+    const resolutionRange =
       preset.minResolution || preset.maxResolution
         ? `${preset.minResolution ?? 'Any'} – ${preset.maxResolution ?? 'Any'}`
         : 'Any';
+    const resolutionSummary =
+      (preset.preferredResolutions?.length ?? 0) > 0
+        ? `${resolutionRange} · ${preset.preferredResolutions!.length} preferred`
+        : resolutionRange;
+
+    const limitParts: string[] = [];
+    if (preset.maxSizeGb && preset.maxSizeGb > 0) {
+      limitParts.push(`Max ${preset.maxSizeGb} GB`);
+    }
+    if (preset.maxBitrateMbps && preset.maxBitrateMbps > 0) {
+      limitParts.push(`Max ${preset.maxBitrateMbps} Mbps`);
+    }
+    const limitsSummary = limitParts.length > 0 ? limitParts.join(' · ') : 'No limit';
 
     const filterSummary = (category: FilterCategory) =>
       bucketSummary(
@@ -1193,12 +1427,31 @@ export function StreamMergeCard() {
         )?.[category.id]
       );
 
+    const sortSummary =
+      (preset.sortMode ?? 'aiomux') === 'global'
+        ? 'Global (Results)'
+        : preset.sortMode === 'custom'
+          ? `Custom (${preset.sortCriteria?.length ?? 0} criteria)`
+          : 'AIOMux default';
+
     const videoRows: Row[] = [
       {
         id: 'resolution',
-        label: 'Resolution bounds',
+        label: 'Resolution',
         summary: resolutionSummary,
         onOpen: () => setView(subView(preset.id, 'resolution')),
+      },
+      {
+        id: 'sort',
+        label: 'Sort order',
+        summary: sortSummary,
+        onOpen: () => setView(subView(preset.id, 'sort')),
+      },
+      {
+        id: 'limits',
+        label: 'Size & bitrate limits',
+        summary: limitsSummary,
+        onOpen: () => setView(subView(preset.id, 'limits')),
       },
       ...FILTER_CATEGORIES.filter((category) =>
         ['qualities', 'videoCodecs', 'visualTags'].includes(category.id)
@@ -1269,6 +1522,14 @@ export function StreamMergeCard() {
               isClosable={false}
             />
           )}
+          {merge.enabled && preset.enabled && !preset.language && (
+            <Alert
+              intent="warning"
+              title="Language required"
+              description="Select a target audio language before saving your configuration."
+              isClosable={false}
+            />
+          )}
           <Group title="General">
             <SettingsCard description="Name this preset and choose what it selects. Each shown preset becomes its own AIOMux card in Stremio, in the order set on the previous page.">
               <TextInput
@@ -1306,8 +1567,8 @@ export function StreamMergeCard() {
               <Combobox
                 multiple={false}
                 label="Language"
-                help="Target audio language. Leave empty to use the Preferred Languages order."
-                placeholder="Preferred languages (default)"
+                help="Target audio language for this preset. Required when AIOMux and this preset are enabled."
+                placeholder="Select a language (required)"
                 emptyMessage="No language found."
                 value={preset.language ? [preset.language] : []}
                 options={LANGUAGES.map((language) => ({

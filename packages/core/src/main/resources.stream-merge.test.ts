@@ -362,7 +362,7 @@ describe('Stream Merge pipeline', () => {
         injectStreamMergeStreams(
           [video, audio, synthetic],
           'http://localhost:3000',
-          undefined,
+          'Portuguese',
           undefined,
           true
         ),
@@ -624,15 +624,13 @@ describe('Stream Merge pipeline', () => {
       assert.match(fallbackMerged.originalDescription!, /Audio Spanish/);
       assert.match(fallbackMerged.originalDescription!, /pending/);
       const fallbackReady = await resolveMerge(fallbackMerged);
-      assert.ok(fallbackReady);
-      assert.equal(fallbackReady.audioUrl, audio.url);
-      assert.equal(fallbackReady.audioTrackIndex, 0);
+      assert.equal(fallbackReady, null);
 
       audio.parsedFile!.languages = ['Portuguese'];
       audio.parsedFile!.audioTracks = [{ lang: 'por', channels: '2.0' }];
       const { result, sortedStreams } = await runPipeline(
         [video, audio],
-        { enabled: true },
+        { enabled: true, language: 'Portuguese' },
         {
           userData: { externalDownloads: true },
           sort: (streams) =>
@@ -1204,7 +1202,7 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
       result = await injectStreamMergeStreams(
         [video, audio],
         'http://localhost:3000',
-        undefined,
+        'Portuguese',
         undefined,
         false,
         undefined,

@@ -441,6 +441,10 @@ export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   titles?: string[];
   /** Caller/tenant scope so selectionReuseCache never leaks sessions across users. */
   userScope?: string;
+  /** User data used when preset sortMode is 'global' or 'custom'. */
+  userData?: UserData;
+  /** Content type used to pick global movies/series/anime sort criteria. */
+  mediaType?: 'movie' | 'series' | 'anime';
   /** Override the background selection deadline (tests only). */
   selectionTimeoutMs?: number;
 }
@@ -930,10 +934,20 @@ export async function injectStreamMergeStreams(
   const poolOptions: StreamMergePoolOptions = {
     minResolution: options.minResolution,
     maxResolution: options.maxResolution,
+    preferredResolutions: options.preferredResolutions,
+    maxSizeGb: options.maxSizeGb,
+    maxBitrateMbps: options.maxBitrateMbps,
     videoAddons: options.videoAddons,
     audioAddons: options.audioAddons,
     streamTypes: options.streamTypes,
     filters: options.filters,
+    videoSort: options.videoSort
+      ? {
+          ...options.videoSort,
+          userData: options.videoSort.userData ?? options.userData,
+          mediaType: options.videoSort.mediaType ?? options.mediaType,
+        }
+      : undefined,
   };
   const selectionOptions = {
     language,
@@ -955,7 +969,14 @@ export async function injectStreamMergeStreams(
   };
   const hiddenCandidates = options.hiddenDonors ?? [];
   const candidates = combineDonors(streams.filter(isDonor), hiddenCandidates);
-  const label = language ?? preferred[0] ?? 'Portuguese';
+  if (preferred.length === 0) {
+    logger.info(
+      { mode, reason: 'no_target_language' },
+      'Stream Merge skipped: no target audio language configured'
+    );
+    return streams;
+  }
+  const label = language ?? preferred[0]!;
   const video = bestMuxVideo(
     candidates,
     poolOptions,
@@ -1342,8 +1363,10 @@ export interface StreamMergePresetInjectionOptions {
   titles?: string[];
   /** Caller/tenant scope so selectionReuseCache never leaks sessions across users. */
   userScope?: string;
-  /** Language fallback used by presets that leave language empty. */
-  preferredLanguages?: string[];
+  /** User data used when preset sortMode is 'global' or 'custom'. */
+  userData?: UserData;
+  /** Content type used to pick global movies/series/anime sort criteria. */
+  mediaType?: 'movie' | 'series' | 'anime';
   refreshStreams?: () => Promise<ParsedStream[]>;
   /** Override the background selection deadline (tests only). */
   selectionTimeoutMs?: number;
@@ -1403,7 +1426,6 @@ export async function injectStreamMergePresetStreams(
     streams.filter(isDonor),
     hiddenCandidates
   );
-  const fallbackPreferred = (options.preferredLanguages ?? []).filter(Boolean);
 
   // One refresh per list request, shared by every preset selection.
   let refreshPromise: Promise<ParsedStream[]> | undefined;
@@ -1431,8 +1453,19 @@ export async function injectStreamMergePresetStreams(
     preset,
     index,
   }: StreamMergePresetInjection): Promise<PresetInjectionOutcome> => {
-    const preferred = preset.language ? [preset.language] : fallbackPreferred;
-    const label = preset.language ?? preferred[0] ?? 'Portuguese';
+    const preferred = preset.language ? [preset.language] : [];
+    if (preferred.length === 0) {
+      logger.info(
+        {
+          presetId: preset.id,
+          presetName: preset.name,
+          reason: 'no_target_language',
+        },
+        'Stream Merge preset skipped: no target audio language configured'
+      );
+      return null;
+    }
+    const label = preset.language!;
     const mode: 'client' | 'hls' =
       (aiomuxClientOnly() && !options.allowServerHls) || preset.mode === 'client'
         ? 'client'
@@ -1440,10 +1473,22 @@ export async function injectStreamMergePresetStreams(
     const poolOptions: StreamMergePoolOptions = {
       minResolution: preset.minResolution,
       maxResolution: preset.maxResolution,
+      preferredResolutions: preset.preferredResolutions,
+      maxSizeGb: preset.maxSizeGb,
+      maxBitrateMbps: preset.maxBitrateMbps,
       videoAddons: preset.videoAddons,
       audioAddons: preset.audioAddons,
       streamTypes: preset.streamTypes,
       filters: preset.filters,
+      videoSort:
+        preset.sortMode && preset.sortMode !== 'aiomux'
+          ? {
+              mode: preset.sortMode,
+              criteria: preset.sortCriteria,
+              userData: options.userData,
+              mediaType: options.mediaType,
+            }
+          : undefined,
     };
     const selectionOptions = {
       language: preset.language,

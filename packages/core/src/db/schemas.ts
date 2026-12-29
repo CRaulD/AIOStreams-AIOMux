@@ -814,6 +814,9 @@ export const StreamMergeHlsConfigSchema = z.object({
   })),
 });
 
+export const StreamMergeSortModeSchema = z.enum(['aiomux', 'global', 'custom']);
+export type StreamMergeSortMode = z.infer<typeof StreamMergeSortModeSchema>;
+
 /** Everything one AIOMux card owns. Global enabled/pinToTop/onlyMerged stay outside. */
 const streamMergeSelectionShape = {
   mode: z.enum(['server', 'client', 'hls']).default('server'),
@@ -821,11 +824,16 @@ const streamMergeSelectionShape = {
   trustedAudioAddons: z.array(z.string().min(1)).max(20).optional(),
   minResolution: Resolutions.optional(),
   maxResolution: Resolutions.optional(),
+  preferredResolutions: z.array(Resolutions).optional(),
+  maxSizeGb: z.number().positive().max(500).optional(),
+  maxBitrateMbps: z.number().positive().max(500).optional(),
   /** Allow-list of video addons (`instanceId`) eligible for merging. */
   videoAddons: z.array(z.string().min(1)).max(20).optional(),
   /** Allow-list of audio addons (`instanceId`) eligible for merging. */
   audioAddons: z.array(z.string().min(1)).max(20).optional(),
   streamTypes: z.array(StreamTypes).optional(),
+  sortMode: StreamMergeSortModeSchema.optional(),
+  sortCriteria: z.array(SortCriterion).optional(),
   filters: StreamMergeFiltersSchema,
   /** Opt-in: keep a copy-compatible original-language audio track alongside the dub in the same MPEG-TS segment. */
   includeOriginalAudio: z.boolean().optional(),
@@ -907,11 +915,35 @@ const StreamMergeRawSchema = z.object({
   trustedAudioAddons: z.array(z.string().min(1)).max(20).optional(),
   minResolution: Resolutions.optional(),
   maxResolution: Resolutions.optional(),
+  preferredResolutions: z.array(Resolutions).optional(),
+  maxSizeGb: z.number().positive().max(500).optional(),
+  maxBitrateMbps: z.number().positive().max(500).optional(),
   videoAddons: z.array(z.string().min(1)).max(20).optional(),
   audioAddons: z.array(z.string().min(1)).max(20).optional(),
   streamTypes: z.array(StreamTypes).optional(),
+  sortMode: StreamMergeSortModeSchema.optional(),
+  sortCriteria: z.array(SortCriterion).optional(),
   filters: StreamMergeFiltersSchema,
   presets: StreamMergePresetsSchema.optional(),
+}).superRefine((raw, ctx) => {
+  if (!raw.enabled) return;
+  if (raw.presets && raw.presets.length > 0) {
+    raw.presets.forEach((preset, idx) => {
+      if (preset.enabled !== false && !preset.language) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['presets', idx, 'language'],
+          message: `AIOMux preset "${preset.name}" requires a target audio language.`,
+        });
+      }
+    });
+  } else if (!raw.language) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['language'],
+      message: 'AIOMux requires a target audio language.',
+    });
+  }
 });
 
 /**
@@ -939,6 +971,15 @@ export const StreamMergeSchema = StreamMergeRawSchema.transform((raw) => {
             ...(raw.maxResolution !== undefined
               ? { maxResolution: raw.maxResolution }
               : {}),
+            ...(raw.preferredResolutions !== undefined
+              ? { preferredResolutions: raw.preferredResolutions }
+              : {}),
+            ...(raw.maxSizeGb !== undefined
+              ? { maxSizeGb: raw.maxSizeGb }
+              : {}),
+            ...(raw.maxBitrateMbps !== undefined
+              ? { maxBitrateMbps: raw.maxBitrateMbps }
+              : {}),
             ...(raw.videoAddons !== undefined
               ? { videoAddons: raw.videoAddons }
               : {}),
@@ -947,6 +988,10 @@ export const StreamMergeSchema = StreamMergeRawSchema.transform((raw) => {
               : {}),
             ...(raw.streamTypes !== undefined
               ? { streamTypes: raw.streamTypes }
+              : {}),
+            ...(raw.sortMode !== undefined ? { sortMode: raw.sortMode } : {}),
+            ...(raw.sortCriteria !== undefined
+              ? { sortCriteria: raw.sortCriteria }
               : {}),
             filters: raw.filters,
             hls: {
@@ -973,6 +1018,13 @@ export const StreamMergeSchema = StreamMergeRawSchema.transform((raw) => {
     ...(mirror.maxResolution !== undefined
       ? { maxResolution: mirror.maxResolution }
       : {}),
+    ...(mirror.preferredResolutions !== undefined
+      ? { preferredResolutions: mirror.preferredResolutions }
+      : {}),
+    ...(mirror.maxSizeGb !== undefined ? { maxSizeGb: mirror.maxSizeGb } : {}),
+    ...(mirror.maxBitrateMbps !== undefined
+      ? { maxBitrateMbps: mirror.maxBitrateMbps }
+      : {}),
     ...(mirror.videoAddons !== undefined
       ? { videoAddons: mirror.videoAddons }
       : {}),
@@ -981,6 +1033,10 @@ export const StreamMergeSchema = StreamMergeRawSchema.transform((raw) => {
       : {}),
     ...(mirror.streamTypes !== undefined
       ? { streamTypes: mirror.streamTypes }
+      : {}),
+    ...(mirror.sortMode !== undefined ? { sortMode: mirror.sortMode } : {}),
+    ...(mirror.sortCriteria !== undefined
+      ? { sortCriteria: mirror.sortCriteria }
       : {}),
     filters: mirror.filters,
   };

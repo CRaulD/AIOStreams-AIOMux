@@ -1,7 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import type { ParsedStream } from '../db/schemas.js';
+import type {
+  ParsedStream,
+  SortCriterion,
+  StreamMergeSortMode,
+  UserData,
+} from '../db/schemas.js';
+import StreamSorter from '../streams/sorter.js';
 import { capacityQualityTierForHeight } from '../utils/capacity-model.js';
 import type { StreamMergeSessionSnapshot } from './presets.js';
 import {
@@ -12,6 +18,7 @@ import {
 } from './pair-guards.js';
 import { SUSPICIOUS_SYNC_GAP_S, maxSyncGapSec } from './sync-limits.js';
 import {
+  constants,
   createLogger,
   makeUrlLogSafe,
   normaliseLanguage,
@@ -891,14 +898,25 @@ export interface StreamMergeBucketFilters {
   audioChannels?: StreamMergeFilterBucket;
 }
 
+export interface StreamMergeVideoSortConfig {
+  mode: StreamMergeSortMode;
+  criteria?: SortCriterion[];
+  userData?: UserData;
+  mediaType?: 'movie' | 'series' | 'anime';
+}
+
 /** Merge-scoped pool eligibility shared by injection and selection. */
 export interface StreamMergePoolOptions {
   minResolution?: string;
   maxResolution?: string;
+  preferredResolutions?: string[];
+  maxSizeGb?: number;
+  maxBitrateMbps?: number;
   videoAddons?: string[];
   audioAddons?: string[];
   streamTypes?: string[];
   filters?: StreamMergeBucketFilters;
+  videoSort?: StreamMergeVideoSortConfig;
 }
 
 type StreamMergeBucketCategory =
@@ -1095,6 +1113,33 @@ export function isMergeVideoSafeCandidate(stream: ParsedStream): boolean {
   return true;
 }
 
+/** Size/bitrate caps in GB/Mbps; unknown or zero values fail open. */
+function withinMergeSizeAndBitrateBounds(
+  stream: ParsedStream,
+  maxSizeGb: number | undefined,
+  maxBitrateMbps: number | undefined
+): boolean {
+  if (
+    maxSizeGb &&
+    maxSizeGb > 0 &&
+    stream.size &&
+    stream.size > 0 &&
+    stream.size > maxSizeGb * 1e9
+  ) {
+    return false;
+  }
+  if (
+    maxBitrateMbps &&
+    maxBitrateMbps > 0 &&
+    stream.bitrate &&
+    stream.bitrate > 0 &&
+    stream.bitrate > maxBitrateMbps * 1e6
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Eligibility of a stream as a video donor for the merge. */
 export function isMergeVideoCandidate(
   stream: ParsedStream,
@@ -1107,6 +1152,11 @@ export function isMergeVideoCandidate(
       stream,
       options.minResolution,
       options.maxResolution
+    ) &&
+    withinMergeSizeAndBitrateBounds(
+      stream,
+      options.maxSizeGb,
+      options.maxBitrateMbps
     ) &&
     matchesMergeAddonAllowList(stream, options.videoAddons) &&
     passesMergeBuckets(stream, options.filters, VIDEO_MERGE_BUCKETS)
@@ -1253,6 +1303,14 @@ function realVideoBitrate(stream: ParsedStream): number {
   return Math.round((size * 8) / duration);
 }
 
+function preferredResolutionScore(
+  resolutionName: string | undefined,
+  preferredResolutions: string[] | undefined
+): number {
+  if (!resolutionName || !preferredResolutions?.length) return 0;
+  return preferredListScore([resolutionName], preferredResolutions);
+}
+
 /**
  * Best-of-both video metadata order: resolution, preferred tier, source
  * quality, HDR/DV, encode and seeders (tie-break). The probed batch re-ranks
@@ -1261,12 +1319,17 @@ function realVideoBitrate(stream: ParsedStream): number {
 function bestOfBothVideoScore(
   stream: ParsedStream,
   filters?: StreamMergeBucketFilters,
-  streamTypes?: string[]
+  streamTypes?: string[],
+  preferredResolutions?: string[]
 ): number[] {
   // Preferred filters are the priority tier, ahead of resolution/bitrate.
   return [
     ...preferredMergeScores(stream, VIDEO_MERGE_BUCKETS, filters),
     preferredStreamTypeScore(stream, streamTypes),
+    preferredResolutionScore(
+      stream.parsedFile?.resolution,
+      preferredResolutions
+    ),
     namedResolution(stream),
     -rankOf(stream.parsedFile?.quality, BEST_OF_BOTH_QUALITY_ORDER),
     visualFormatScore(stream),
@@ -1279,11 +1342,17 @@ function bestOfBothVideoActualScore(
   stream: ParsedStream,
   realHeight: number,
   filters?: StreamMergeBucketFilters,
-  streamTypes?: string[]
+  streamTypes?: string[],
+  preferredResolutions?: string[],
+  realWidth?: number
 ): number[] {
   return [
     ...preferredMergeScores(stream, VIDEO_MERGE_BUCKETS, filters),
     preferredStreamTypeScore(stream, streamTypes),
+    preferredResolutionScore(
+      probedResolutionBucket(realHeight, realWidth),
+      preferredResolutions
+    ),
     realHeight,
     realVideoBitrate(stream),
     -rankOf(stream.parsedFile?.quality, BEST_OF_BOTH_QUALITY_ORDER),
@@ -1373,18 +1442,124 @@ function rankMuxCandidates(
   );
 }
 
+const VIDEO_SORT_IGNORED_KEYS = new Set<string>(['language']);
+
+function buildMuxSortUserData(
+  base: UserData | undefined,
+  filters?: StreamMergeBucketFilters,
+  streamTypes?: string[],
+  preferredResolutions?: string[]
+): UserData {
+  const effective: UserData = {
+    ...(base ?? ({} as UserData)),
+  };
+  if (filters?.qualities?.preferred?.length) {
+    effective.preferredQualities = filters.qualities
+      .preferred as UserData['preferredQualities'];
+  }
+  if (filters?.videoCodecs?.preferred?.length) {
+    effective.preferredEncodes = filters.videoCodecs
+      .preferred as UserData['preferredEncodes'];
+  }
+  if (filters?.visualTags?.preferred?.length) {
+    effective.preferredVisualTags = filters.visualTags
+      .preferred as UserData['preferredVisualTags'];
+  }
+  if (filters?.audioCodecs?.preferred?.length) {
+    effective.preferredAudioTags = filters.audioCodecs
+      .preferred as UserData['preferredAudioTags'];
+  }
+  if (filters?.audioChannels?.preferred?.length) {
+    effective.preferredAudioChannels = filters.audioChannels
+      .preferred as UserData['preferredAudioChannels'];
+  }
+  if (streamTypes?.length) {
+    effective.preferredStreamTypes =
+      streamTypes as UserData['preferredStreamTypes'];
+  }
+  if (preferredResolutions?.length) {
+    effective.preferredResolutions =
+      preferredResolutions as UserData['preferredResolutions'];
+  } else if (!effective.preferredResolutions?.length) {
+    effective.preferredResolutions = [
+      ...constants.RESOLUTIONS,
+    ] as UserData['preferredResolutions'];
+  }
+  if (!effective.sortCriteria) {
+    effective.sortCriteria = { global: [] };
+  }
+  return effective;
+}
+
+export function probedResolutionBucket(height: number, width?: number): string {
+  const effective =
+    width && width > 0 ? Math.max(height, Math.round((width * 9) / 16)) : height;
+  if (effective >= 2000) return '2160p';
+  if (effective >= 1350) return '1440p';
+  if (effective >= 1000) return '1080p';
+  if (effective >= 680) return '720p';
+  if (effective >= 540) return '576p';
+  if (effective >= 440) return '480p';
+  if (effective >= 320) return '360p';
+  if (effective >= 200) return '240p';
+  return '144p';
+}
+
+function resolveMuxVideoSort(
+  videoSort: StreamMergeVideoSortConfig | undefined,
+  filters?: StreamMergeBucketFilters,
+  streamTypes?: string[],
+  preferredResolutions?: string[]
+): { sorter: StreamSorter; criteria: SortCriterion[] } | null {
+  if (!videoSort || videoSort.mode === 'aiomux') return null;
+  const sorter = new StreamSorter(
+    buildMuxSortUserData(
+      videoSort.userData,
+      filters,
+      streamTypes,
+      preferredResolutions
+    )
+  );
+  const rawCriteria =
+    videoSort.mode === 'global'
+      ? sorter.resolvePrimaryCriteria(videoSort.mediaType ?? 'movie')
+      : videoSort.criteria ?? [];
+  const criteria = rawCriteria.filter(
+    (criterion) => !VIDEO_SORT_IGNORED_KEYS.has(criterion.key)
+  );
+  if (criteria.length === 0) return null;
+  return { sorter, criteria };
+}
+
 function rankVideoBestOfBoth(
   streams: ParsedStream[],
   filters?: StreamMergeBucketFilters,
-  streamTypes?: string[]
+  streamTypes?: string[],
+  videoSort?: StreamMergeVideoSortConfig,
+  preferredResolutions?: string[]
 ): ParsedStream[] {
   const usable = streams.filter(
     (stream) => stream.url || stream.torrent?.infoHash
   );
+  const resolved = resolveMuxVideoSort(
+    videoSort,
+    filters,
+    streamTypes,
+    preferredResolutions
+  );
+  if (resolved) {
+    return resolved.sorter.sortByCriteria(usable, resolved.criteria, {
+      tieBreaker: (a, b) =>
+        compareScores(
+          bestOfBothVideoScore(a, filters, streamTypes, preferredResolutions),
+          bestOfBothVideoScore(b, filters, streamTypes, preferredResolutions)
+        ),
+    });
+  }
   return usable.sort((a, b) =>
     compareScores(
-      bestOfBothVideoScore(a, filters, streamTypes),
-      bestOfBothVideoScore(b, filters, streamTypes)
+      bestOfBothVideoScore(a, filters, streamTypes, preferredResolutions),
+      bestOfBothVideoScore(b, filters, streamTypes, preferredResolutions)
     )
   );
 }
@@ -1418,9 +1593,13 @@ export function bestMuxVideo(
         isMergeVideoCandidate(stream, options)
     );
     return (
-      rankVideoBestOfBoth(strict, options.filters, options.streamTypes).find(
-        (stream) => !!stream.url
-      ) ?? null
+      rankVideoBestOfBoth(
+        strict,
+        options.filters,
+        options.streamTypes,
+        options.videoSort,
+        options.preferredResolutions
+      ).find((stream) => !!stream.url) ?? null
     );
   }
   const pool = streams.filter((stream) =>
@@ -2427,7 +2606,11 @@ async function selectVideoWithProbeBestOfBoth(
   resolutionBounds?: {
     minResolution?: string;
     maxResolution?: string;
+    preferredResolutions?: string[];
+    maxSizeGb?: number;
+    maxBitrateMbps?: number;
     streamTypes?: string[];
+    videoSort?: StreamMergeVideoSortConfig;
   }
 ): Promise<{
   video: ParsedStream | undefined;
@@ -2531,7 +2714,7 @@ async function selectVideoWithProbeBestOfBoth(
             : 'no_video_track';
       const probedInfo = s.url ? probeMediaInfoCache.get(s.url) : undefined;
       const probedTrack = probedInfo ? pickVideoTrack(probedInfo) : undefined;
-      const outOfBounds =
+      const resOutOfBounds =
         real !== null &&
         real > 0 &&
         !probedResolutionWithinBounds(
@@ -2540,11 +2723,31 @@ async function selectVideoWithProbeBestOfBoth(
           resolutionBounds?.minResolution,
           resolutionBounds?.maxResolution
         );
-      const reason = outOfBounds
+      const realSize = s.url ? probeFileSizeCache.get(s.url) : undefined;
+      const sizeOutOfBounds = Boolean(
+        resolutionBounds?.maxSizeGb &&
+          resolutionBounds.maxSizeGb > 0 &&
+          realSize &&
+          realSize > 0 &&
+          realSize > resolutionBounds.maxSizeGb * 1e9
+      );
+      const realBitrate = realVideoBitrate(s);
+      const bitrateOutOfBounds = Boolean(
+        resolutionBounds?.maxBitrateMbps &&
+          resolutionBounds.maxBitrateMbps > 0 &&
+          realBitrate > 0 &&
+          realBitrate > resolutionBounds.maxBitrateMbps * 1e6
+      );
+      const outOfBounds = resOutOfBounds || sizeOutOfBounds || bitrateOutOfBounds;
+      const reason = resOutOfBounds
         ? 'resolution_out_of_bounds'
-        : real !== null && real > 0
-          ? null
-          : kind;
+        : sizeOutOfBounds
+          ? 'size_out_of_bounds'
+          : bitrateOutOfBounds
+            ? 'bitrate_out_of_bounds'
+            : real !== null && real > 0
+              ? null
+              : kind;
       circuit.record(s, outOfBounds ? null : reason);
       if (reason) {
         failures.push({
@@ -2573,22 +2776,94 @@ async function selectVideoWithProbeBestOfBoth(
       }
     }
     if (confirmed.length > 0) {
-      confirmed.sort((a, b) =>
-        compareScores(
-          bestOfBothVideoActualScore(
-            a.stream,
-            a.real,
-            filters,
-            resolutionBounds?.streamTypes
-          ),
-          bestOfBothVideoActualScore(
-            b.stream,
-            b.real,
-            filters,
-            resolutionBounds?.streamTypes
-          )
-        )
+      const resolvedSort = resolveMuxVideoSort(
+        resolutionBounds?.videoSort,
+        filters,
+        resolutionBounds?.streamTypes,
+        resolutionBounds?.preferredResolutions
       );
+      if (resolvedSort) {
+        const cloned = confirmed.map((entry) => {
+          const probedInfo = entry.stream.url
+            ? probeMediaInfoCache.get(entry.stream.url)
+            : undefined;
+          const probedTrack = probedInfo
+            ? pickVideoTrack(probedInfo)
+            : undefined;
+          const realBitrate = realVideoBitrate(entry.stream);
+          const realSize = entry.stream.url
+            ? probeFileSizeCache.get(entry.stream.url)
+            : undefined;
+          const probedStream: ParsedStream = {
+            ...entry.stream,
+            parsedFile: {
+              ...(entry.stream.parsedFile ?? {}),
+              resolution: probedResolutionBucket(entry.real, probedTrack?.width),
+            } as ParsedStream['parsedFile'],
+            bitrate: realBitrate > 0 ? realBitrate : entry.stream.bitrate,
+            ...(realSize && realSize > 0 ? { size: realSize } : {}),
+          };
+          return { ...entry, probedStream, probedWidth: probedTrack?.width };
+        });
+        cloned.sort(
+          (a, b) =>
+            resolvedSort.sorter.compareStreamsByCriteria(
+              a.probedStream,
+              b.probedStream,
+              resolvedSort.criteria
+            ) ||
+            compareScores(
+              bestOfBothVideoActualScore(
+                a.stream,
+                a.real,
+                filters,
+                resolutionBounds?.streamTypes,
+                resolutionBounds?.preferredResolutions,
+                a.probedWidth
+              ),
+              bestOfBothVideoActualScore(
+                b.stream,
+                b.real,
+                filters,
+                resolutionBounds?.streamTypes,
+                resolutionBounds?.preferredResolutions,
+                b.probedWidth
+              )
+            )
+        );
+        confirmed.splice(
+          0,
+          confirmed.length,
+          ...cloned.map(({ stream, real }) => ({ stream, real }))
+        );
+      } else {
+        confirmed.sort((a, b) => {
+          const aTrack = a.stream.url
+            ? probeMediaInfoCache.get(a.stream.url)
+            : undefined;
+          const bTrack = b.stream.url
+            ? probeMediaInfoCache.get(b.stream.url)
+            : undefined;
+          return compareScores(
+            bestOfBothVideoActualScore(
+              a.stream,
+              a.real,
+              filters,
+              resolutionBounds?.streamTypes,
+              resolutionBounds?.preferredResolutions,
+              aTrack ? pickVideoTrack(aTrack)?.width : undefined
+            ),
+            bestOfBothVideoActualScore(
+              b.stream,
+              b.real,
+              filters,
+              resolutionBounds?.streamTypes,
+              resolutionBounds?.preferredResolutions,
+              bTrack ? pickVideoTrack(bTrack)?.width : undefined
+            )
+          );
+        });
+      }
       const winner = confirmed[0]!;
       logger.debug(
         {
@@ -3372,6 +3647,14 @@ async function probeAudioTrackIndex(
         mergeSnapshot(url, { openMs: Date.now() - openStarted });
       });
     mergeSnapshot(url, { resolvedUrl: input.file.resolvedUrl });
+    if (Number.isFinite(input.file.size) && input.file.size > 0) {
+      rememberBounded(
+        probeFileSizeCache,
+        url,
+        input.file.size,
+        MAX_PROBE_SNAPSHOTS
+      );
+    }
     if (input.file.hlsUrl) {
       rememberBounded(
         probeHlsUrlCache,
@@ -3574,7 +3857,9 @@ interface CandidateFailure {
     | 'probe_failed'
     | 'probe_timeout'
     | 'no_video_track'
-    | 'resolution_out_of_bounds';
+    | 'resolution_out_of_bounds'
+    | 'size_out_of_bounds'
+    | 'bitrate_out_of_bounds';
 }
 
 /**
@@ -3899,7 +4184,13 @@ async function selectMuxPairWithProbe(
   }
 
   let ranked = bestOfBoth
-    ? rankVideoBestOfBoth(strictVideoPool, options.filters, options.streamTypes)
+    ? rankVideoBestOfBoth(
+        strictVideoPool,
+        options.filters,
+        options.streamTypes,
+        options.videoSort,
+        options.preferredResolutions
+      )
     : rankMuxCandidates(
         strictVideoPool,
         options.filters,
@@ -4154,7 +4445,11 @@ async function selectMuxPairWithProbe(
       {
         minResolution: options.minResolution,
         maxResolution: options.maxResolution,
+        preferredResolutions: options.preferredResolutions,
+        maxSizeGb: options.maxSizeGb,
+        maxBitrateMbps: options.maxBitrateMbps,
         streamTypes: options.streamTypes,
+        videoSort: options.videoSort,
       }
     );
   } else {

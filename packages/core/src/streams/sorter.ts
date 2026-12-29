@@ -11,6 +11,105 @@ class StreamSorter {
     this.userData = userData;
   }
 
+  public resolvePrimaryCriteria(
+    type: 'movie' | 'series' | 'anime'
+  ): SortCriterion[] {
+    let primarySortCriteria = this.userData.sortCriteria?.global ?? [];
+    let cachedSortCriteria = this.userData.sortCriteria?.cached;
+    let uncachedSortCriteria = this.userData.sortCriteria?.uncached;
+
+    if (type === 'movie') {
+      if (this.userData.sortCriteria?.movies?.length) {
+        primarySortCriteria = this.userData.sortCriteria.movies;
+      }
+      if (this.userData.sortCriteria?.cachedMovies?.length) {
+        cachedSortCriteria = this.userData.sortCriteria.cachedMovies;
+      }
+      if (this.userData.sortCriteria?.uncachedMovies?.length) {
+        uncachedSortCriteria = this.userData.sortCriteria.uncachedMovies;
+      }
+    }
+
+    if (type === 'series') {
+      if (this.userData.sortCriteria?.series?.length) {
+        primarySortCriteria = this.userData.sortCriteria.series;
+      }
+      if (this.userData.sortCriteria?.cachedSeries?.length) {
+        cachedSortCriteria = this.userData.sortCriteria.cachedSeries;
+      }
+      if (this.userData.sortCriteria?.uncachedSeries?.length) {
+        uncachedSortCriteria = this.userData.sortCriteria.uncachedSeries;
+      }
+    }
+
+    if (type === 'anime') {
+      if (this.userData.sortCriteria?.anime?.length) {
+        primarySortCriteria = this.userData.sortCriteria.anime;
+      }
+      if (this.userData.sortCriteria?.cachedAnime?.length) {
+        cachedSortCriteria = this.userData.sortCriteria.cachedAnime;
+      }
+      if (this.userData.sortCriteria?.uncachedAnime?.length) {
+        uncachedSortCriteria = this.userData.sortCriteria.uncachedAnime;
+      }
+    }
+
+    if (
+      cachedSortCriteria?.length &&
+      uncachedSortCriteria?.length &&
+      primarySortCriteria.length > 0 &&
+      primarySortCriteria[0].key === 'cached'
+    ) {
+      return cachedSortCriteria;
+    }
+
+    return primarySortCriteria;
+  }
+
+  public compareStreamsByCriteria(
+    a: ParsedStream,
+    b: ParsedStream,
+    criteria: SortCriterion[],
+    ignoreKeys?: ReadonlySet<string>
+  ): number {
+    const effective = ignoreKeys?.size
+      ? criteria.filter((criterion) => !ignoreKeys.has(criterion.key))
+      : criteria;
+    if (effective.length === 0) return 0;
+
+    const aKey = this.dynamicSortKey(a, effective, '');
+    const bKey = this.dynamicSortKey(b, effective, '');
+    for (let i = 0; i < aKey.length; i++) {
+      if (aKey[i] < bKey[i]) return -1;
+      if (aKey[i] > bKey[i]) return 1;
+    }
+    return 0;
+  }
+
+  public sortByCriteria(
+    streams: ParsedStream[],
+    criteria: SortCriterion[],
+    options?: {
+      ignoreKeys?: ReadonlySet<string>;
+      tieBreaker?: (a: ParsedStream, b: ParsedStream) => number;
+    }
+  ): ParsedStream[] {
+    const effective = options?.ignoreKeys?.size
+      ? criteria.filter((criterion) => !options.ignoreKeys!.has(criterion.key))
+      : criteria;
+    if (effective.length === 0 && !options?.tieBreaker) {
+      return streams.slice();
+    }
+    return streams.slice().sort((a, b) => {
+      const cmp =
+        effective.length > 0
+          ? this.compareStreamsByCriteria(a, b, effective)
+          : 0;
+      if (cmp !== 0) return cmp;
+      return options?.tieBreaker ? options.tieBreaker(a, b) : 0;
+    });
+  }
+
   public async sort(
     allStreams: ParsedStream[],
     context: StreamContext

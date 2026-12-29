@@ -504,6 +504,11 @@ export async function processStreams(
         : undefined;
       // The Sorter decides the donor order; selection must not re-score it.
       const preSorted = await ctx.sorter.sort(processedStreams, context);
+      const mergeMediaType = context.isAnime
+        ? 'anime'
+        : context.type === 'series'
+          ? 'series'
+          : 'movie';
       if (useMultiPreset) {
         processedStreams = await injectStreamMergePresetStreams(
           preSorted,
@@ -522,9 +527,8 @@ export async function processStreams(
             hiddenDonors,
             titles: mergeTitles,
             userScope: userScopeKey(ctx.userData),
-            preferredLanguages: [
-              ...new Set([...preferredLanguages, 'Portuguese' as const]),
-            ],
+            userData: ctx.userData,
+            mediaType: mergeMediaType,
             refreshStreams,
           }
         );
@@ -537,9 +541,7 @@ export async function processStreams(
           preSorted,
           appConfig.bootstrap.baseUrl,
           streamMerge.language,
-          streamMerge.language !== undefined
-            ? undefined
-            : [...new Set([...preferredLanguages, 'Portuguese' as const])],
+          streamMerge.language !== undefined ? undefined : preferredLanguages,
           streamMerge.pinToTop === true,
           streamMerge.trustedAudioAddons,
           refreshStreams,
@@ -551,13 +553,27 @@ export async function processStreams(
             preserveVideoOrder: true,
             minResolution: streamMerge.minResolution,
             maxResolution: streamMerge.maxResolution,
+            preferredResolutions: streamMerge.preferredResolutions,
+            maxSizeGb: streamMerge.maxSizeGb,
+            maxBitrateMbps: streamMerge.maxBitrateMbps,
             videoAddons: streamMerge.videoAddons,
             audioAddons: streamMerge.audioAddons,
             streamTypes: streamMerge.streamTypes,
+            videoSort:
+              streamMerge.sortMode && streamMerge.sortMode !== 'aiomux'
+                ? {
+                    mode: streamMerge.sortMode,
+                    criteria: streamMerge.sortCriteria,
+                    userData: ctx.userData,
+                    mediaType: mergeMediaType,
+                  }
+                : undefined,
             filters: streamMerge.filters,
             hiddenDonors: bestOfBoth ? hiddenDonors : undefined,
             titles: mergeTitles,
             userScope: userScopeKey(ctx.userData),
+            userData: ctx.userData,
+            mediaType: mergeMediaType,
           }
         );
       }

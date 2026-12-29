@@ -190,17 +190,18 @@ function SortableItem({
   );
 }
 
-function SortOrderEditor({
-  sortKey,
-  inheritedFrom,
+export function SortCriteriaListEditor({
+  items,
+  onChange,
+  excludedKeys,
+  emptyMessage,
 }: {
-  sortKey: SortKey;
-  inheritedFrom?: string;
+  items: SortCriteriaItem[];
+  onChange: (next: SortCriteriaItem[]) => void;
+  excludedKeys?: readonly (typeof SORT_CRITERIA)[number][];
+  emptyMessage?: React.ReactNode;
 }) {
-  const { userData, setUserData } = useUserData();
   const [isDragging, setIsDragging] = useState(false);
-
-  const items = getSortItems(userData, sortKey);
 
   const sensors = useSensors(
     useSensor(PointerSensor),
@@ -224,12 +225,9 @@ function SortOrderEditor({
       document.body.removeEventListener('touchmove', preventTouchMove);
   }, [isDragging]);
 
-  function update(newItems: SortCriteriaItem[]) {
-    setUserData((prev) => ({
-      ...prev,
-      sortCriteria: { ...(prev.sortCriteria || {}), [sortKey]: newItems },
-    }));
-  }
+  const availableCriteria = excludedKeys?.length
+    ? SORT_CRITERIA.filter((c) => !excludedKeys.includes(c))
+    : SORT_CRITERIA;
 
   function handleDragEnd(event: any) {
     const { active, over } = event;
@@ -240,25 +238,16 @@ function SortOrderEditor({
       const newIdx = items.findIndex(
         (i) => `${i.key}-${i.direction}` === over.id
       );
-      update(arrayMove(items, oldIdx, newIdx));
+      onChange(arrayMove(items, oldIdx, newIdx));
     }
     setIsDragging(false);
   }
 
   return (
     <div className="space-y-2">
-      {items.length === 0 && inheritedFrom && (
+      {items.length === 0 && (
         <p className="text-xs text-[--muted] italic">
-          Empty — using{' '}
-          <span className="not-italic text-[--foreground]">
-            {inheritedFrom}
-          </span>{' '}
-          as fallback. Add criteria below to override.
-        </p>
-      )}
-      {items.length === 0 && !inheritedFrom && (
-        <p className="text-xs text-[--muted] italic">
-          No criteria defined yet.
+          {emptyMessage ?? 'No criteria defined yet.'}
         </p>
       )}
 
@@ -268,7 +257,7 @@ function SortOrderEditor({
         emptyMessage="No sort criteria available"
         onValueChange={(value) => {
           const keys = value as (typeof SORT_CRITERIA)[number][];
-          update(
+          onChange(
             keys.map(
               (key) =>
                 items.find((i) => i.key === key) ?? {
@@ -278,7 +267,7 @@ function SortOrderEditor({
             )
           );
         }}
-        options={SORT_CRITERIA.map((c) => ({
+        options={availableCriteria.map((c) => ({
           label: SORT_CRITERIA_DETAILS[c].name,
           textValue: SORT_CRITERIA_DETAILS[c].name,
           value: c,
@@ -313,7 +302,7 @@ function SortOrderEditor({
                       item.direction === 'asc'
                         ? ('desc' as const)
                         : ('asc' as const);
-                    update(
+                    onChange(
                       items.map((i) =>
                         i.key === item.key ? { ...i, direction: dir } : i
                       )
@@ -326,6 +315,44 @@ function SortOrderEditor({
         </DndContext>
       )}
     </div>
+  );
+}
+
+function SortOrderEditor({
+  sortKey,
+  inheritedFrom,
+}: {
+  sortKey: SortKey;
+  inheritedFrom?: string;
+}) {
+  const { userData, setUserData } = useUserData();
+  const items = getSortItems(userData, sortKey);
+
+  function update(newItems: SortCriteriaItem[]) {
+    setUserData((prev) => ({
+      ...prev,
+      sortCriteria: { ...(prev.sortCriteria || {}), [sortKey]: newItems },
+    }));
+  }
+
+  return (
+    <SortCriteriaListEditor
+      items={items}
+      onChange={update}
+      emptyMessage={
+        inheritedFrom ? (
+          <>
+            Empty — using{' '}
+            <span className="not-italic text-[--foreground]">
+              {inheritedFrom}
+            </span>{' '}
+            as fallback. Add criteria below to override.
+          </>
+        ) : (
+          'No criteria defined yet.'
+        )
+      }
+    />
   );
 }
 

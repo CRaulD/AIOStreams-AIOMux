@@ -81,9 +81,14 @@ const LEGACY_STREAM_MERGE_FIELDS = [
   'trustedAudioAddons',
   'minResolution',
   'maxResolution',
+  'preferredResolutions',
+  'maxSizeGb',
+  'maxBitrateMbps',
   'videoAddons',
   'audioAddons',
   'streamTypes',
+  'sortMode',
+  'sortCriteria',
 ] as const;
 
 /**
