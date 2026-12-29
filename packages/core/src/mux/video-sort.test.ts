@@ -1,12 +1,17 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
 import {
   bestMuxVideo,
   isMergeVideoCandidate,
+  muxProbe,
   probedResolutionBucket,
+  resetMuxProbeState,
+  selectMuxPairAsync,
 } from './index.js';
 import { StreamMergeSchema, type ParsedStream, type UserData } from '../db/schemas.js';
 import StreamSorter from '../streams/sorter.js';
+import { migrateStreamMergePresets } from '../utils/stream-merge-hls.js';
 
 function makeStream(overrides: Partial<ParsedStream>): ParsedStream {
   return {
@@ -453,5 +458,313 @@ describe('AIOMux video sort order', () => {
     );
 
     assert.equal(bestMuxVideo([bigFile, smallFile], { maxSizeGb: 15 })?.id, 'small');
+  });
+
+  it('re-ranks post-probe with real size and ultrawide resolution in custom mode', async (t) => {
+    resetMuxProbeState();
+    const urlA = 'https://postprobe-sort.test/a.mkv';
+    const urlB = 'https://postprobe-sort.test/b.mkv';
+    const audioUrl = 'https://postprobe-sort.test/audio.mkv';
+
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size: url === urlA ? 2e9 : url === urlB ? 12e9 : 5e8,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url) => {
+      if (url === urlA) {
+        return {
+          chapters: false,
+          duration: 3600,
+          tracks: [{ type: 'video', index: 0, width: 3840, height: 1600 }],
+        };
+      }
+      if (url === urlB) {
+        return {
+          chapters: false,
+          duration: 3600,
+          tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+        };
+      }
+      return {
+        chapters: false,
+        duration: 3600,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'aac',
+            channels: 2,
+          },
+        ],
+      };
+    });
+
+    const streamA = makeStream({
+      id: 'a',
+      url: urlA,
+      filename: 'Movie.2160p.A.mkv',
+      size: 80e9, // season-pack size metadata (should be overridden by real 2e9)
+      parsedFile: {
+        resolution: '2160p',
+        quality: 'WEB-DL',
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+        languages: ['English'],
+        subtitles: [],
+      },
+    });
+    const streamB = makeStream({
+      id: 'b',
+      url: urlB,
+      filename: 'Movie.2160p.B.mkv',
+      size: 10e9,
+      parsedFile: {
+        resolution: '2160p',
+        quality: 'WEB-DL',
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+        languages: ['English'],
+        subtitles: [],
+      },
+    });
+    const audio = makeStream({
+      id: 'audio-pt',
+      url: audioUrl,
+      filename: 'Movie.PT.mkv',
+      parsedFile: {
+        resolution: '1080p',
+        languages: ['Portuguese'],
+        visualTags: [],
+        audioTags: ['AAC'],
+        audioChannels: ['2.0'],
+        subtitles: [],
+      },
+    });
+
+    const sizePair = await selectMuxPairAsync([streamA, streamB, audio], {
+      language: 'Portuguese',
+      videoSort: {
+        mode: 'custom',
+        criteria: [{ key: 'size', direction: 'asc' }],
+      },
+    });
+    assert.ok(sizePair);
+    assert.equal(sizePair.video.url, urlA);
+
+    const resPair = await selectMuxPairAsync([streamA, streamB, audio], {
+      language: 'Portuguese',
+      videoSort: {
+        mode: 'custom',
+        criteria: [{ key: 'resolution', direction: 'desc' }],
+      },
+    });
+    assert.ok(resPair);
+    assert.equal(resPair.video.url, urlA);
+  });
+
+  it('rejects post-probe candidates exceeding maxSizeGb or maxBitrateMbps', async (t) => {
+    resetMuxProbeState();
+    const urlBig = 'https://postprobe-limits.test/big.mkv';
+    const urlSmall = 'https://postprobe-limits.test/small.mkv';
+    const audioUrl = 'https://postprobe-limits.test/audio.mkv';
+
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size: url === urlBig ? 20e9 : url === urlSmall ? 4e9 : 5e8,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url) => {
+      if (url === audioUrl) {
+        return {
+          chapters: false,
+          duration: 3600,
+          tracks: [
+            {
+              type: 'audio',
+              index: 0,
+              language: 'por',
+              codec: 'aac',
+              channels: 2,
+            },
+          ],
+        };
+      }
+      return {
+        chapters: false,
+        duration: 3600,
+        tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+      };
+    });
+
+    const bigVideo = makeStream({
+      id: 'big',
+      url: urlBig,
+      filename: 'Movie.1080p.Big.mkv',
+      parsedFile: {
+        resolution: '1080p',
+        quality: 'BluRay REMUX',
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+        languages: ['English'],
+        subtitles: [],
+      },
+    });
+    const smallVideo = makeStream({
+      id: 'small',
+      url: urlSmall,
+      filename: 'Movie.1080p.Small.mkv',
+      parsedFile: {
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+        languages: ['English'],
+        subtitles: [],
+      },
+    });
+    const audio = makeStream({
+      id: 'audio-pt',
+      url: audioUrl,
+      filename: 'Movie.PT.mkv',
+      parsedFile: {
+        resolution: '1080p',
+        languages: ['Portuguese'],
+        visualTags: [],
+        audioTags: ['AAC'],
+        audioChannels: ['2.0'],
+        subtitles: [],
+      },
+    });
+
+    const sizeLimited = await selectMuxPairAsync([bigVideo, smallVideo, audio], {
+      language: 'Portuguese',
+      maxSizeGb: 10,
+    });
+    assert.ok(sizeLimited);
+    assert.equal(sizeLimited.video.url, urlSmall);
+
+    const bitrateLimited = await selectMuxPairAsync([bigVideo, smallVideo, audio], {
+      language: 'Portuguese',
+      maxBitrateMbps: 15,
+    });
+    assert.ok(bitrateLimited);
+    assert.equal(bitrateLimited.video.url, urlSmall);
+  });
+
+  it('enforces maxSizeGb even when audio prewarm opens the shared URL first', async (t) => {
+    resetMuxProbeState();
+    const sharedBigUrl = 'https://shared-prewarm.test/big.mkv';
+    const smallVideoUrl = 'https://shared-prewarm.test/small.mkv';
+
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size: url === sharedBigUrl ? 20e9 : 4e9,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url) => {
+      if (url === sharedBigUrl) {
+        return {
+          chapters: false,
+          duration: 3600,
+          tracks: [
+            { type: 'video', index: 0, width: 3840, height: 2160 },
+            {
+              type: 'audio',
+              index: 0,
+              language: 'por',
+              codec: 'aac',
+              channels: 2,
+            },
+          ],
+        };
+      }
+      return {
+        chapters: false,
+        duration: 3600,
+        tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+      };
+    });
+
+    const sharedBig = makeStream({
+      id: 'shared-big',
+      url: sharedBigUrl,
+      filename: 'Movie.2160p.PT.Big.mkv',
+      parsedFile: {
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        languages: ['Portuguese'],
+        visualTags: [],
+        audioTags: ['AAC'],
+        audioChannels: ['2.0'],
+        subtitles: [],
+      },
+    });
+    const smallVideo = makeStream({
+      id: 'small-video',
+      url: smallVideoUrl,
+      filename: 'Movie.1080p.Small.mkv',
+      parsedFile: {
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        languages: ['English'],
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+        subtitles: [],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([sharedBig, smallVideo], {
+      language: 'Portuguese',
+      maxSizeGb: 10,
+      parallelAudioPrewarm: true,
+    });
+    assert.ok(pair);
+    assert.equal(pair.video.url, smallVideoUrl);
+    assert.equal(pair.audio.url, sharedBigUrl);
+  });
+
+  it('migrates all 5 new fields from flat legacy configs', () => {
+    const config: any = {
+      streamMerge: {
+        enabled: true,
+        mode: 'hls',
+        language: 'Portuguese',
+        preferredResolutions: ['1080p', '2160p'],
+        maxSizeGb: 15,
+        maxBitrateMbps: 25,
+        sortMode: 'custom',
+        sortCriteria: [
+          { key: 'visualTag', direction: 'desc' },
+          { key: 'resolution', direction: 'desc' },
+        ],
+      },
+    };
+    assert.equal(migrateStreamMergePresets(config), true);
+    const preset = config.streamMerge.presets[0];
+    assert.equal(preset.language, 'Portuguese');
+    assert.deepEqual(preset.preferredResolutions, ['1080p', '2160p']);
+    assert.equal(preset.maxSizeGb, 15);
+    assert.equal(preset.maxBitrateMbps, 25);
+    assert.equal(preset.sortMode, 'custom');
+    assert.deepEqual(preset.sortCriteria, [
+      { key: 'visualTag', direction: 'desc' },
+      { key: 'resolution', direction: 'desc' },
+    ]);
   });
 });
