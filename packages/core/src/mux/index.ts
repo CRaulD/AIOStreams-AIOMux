@@ -1531,6 +1531,29 @@ function resolveMuxVideoSort(
   return { sorter, criteria };
 }
 
+/**
+ * StreamSorter treats missing size/bitrate as 0, which lets unknown values win
+ * `asc` sorts. Apply this only to ephemeral sort views so `stream.size`/bitrate
+ * are never mutated outside comparison.
+ */
+function withAscUnknownFloor(
+  stream: ParsedStream,
+  criteria: SortCriterion[]
+): ParsedStream {
+  const ascSize = criteria.some((c) => c.key === 'size' && c.direction === 'asc');
+  const ascBitrate = criteria.some(
+    (c) => c.key === 'bitrate' && c.direction === 'asc'
+  );
+  const needSize = ascSize && !(stream.size && stream.size > 0);
+  const needBitrate = ascBitrate && !(stream.bitrate && stream.bitrate > 0);
+  if (!needSize && !needBitrate) return stream;
+  return {
+    ...stream,
+    ...(needSize ? { size: Number.MAX_SAFE_INTEGER } : {}),
+    ...(needBitrate ? { bitrate: Number.MAX_SAFE_INTEGER } : {}),
+  };
+}
+
 function rankVideoBestOfBoth(
   streams: ParsedStream[],
   filters?: StreamMergeBucketFilters,
@@ -1548,13 +1571,24 @@ function rankVideoBestOfBoth(
     preferredResolutions
   );
   if (resolved) {
-    return resolved.sorter.sortByCriteria(usable, resolved.criteria, {
-      tieBreaker: (a, b) =>
-        compareScores(
-          bestOfBothVideoScore(a, filters, streamTypes, preferredResolutions),
-          bestOfBothVideoScore(b, filters, streamTypes, preferredResolutions)
-        ),
-    });
+    return usable
+      .map((stream) => ({
+        stream,
+        sortView: withAscUnknownFloor(stream, resolved.criteria),
+      }))
+      .sort(
+        (a, b) =>
+          resolved.sorter.compareStreamsByCriteria(
+            a.sortView,
+            b.sortView,
+            resolved.criteria
+          ) ||
+          compareScores(
+            bestOfBothVideoScore(a.stream, filters, streamTypes, preferredResolutions),
+            bestOfBothVideoScore(b.stream, filters, streamTypes, preferredResolutions)
+          )
+      )
+      .map((entry) => entry.stream);
   }
   return usable.sort((a, b) =>
     compareScores(
@@ -2794,15 +2828,18 @@ async function selectVideoWithProbeBestOfBoth(
           const realSize = entry.stream.url
             ? probeFileSizeCache.get(entry.stream.url)
             : undefined;
-          const probedStream: ParsedStream = {
-            ...entry.stream,
-            parsedFile: {
-              ...(entry.stream.parsedFile ?? {}),
-              resolution: probedResolutionBucket(entry.real, probedTrack?.width),
-            } as ParsedStream['parsedFile'],
-            bitrate: realBitrate > 0 ? realBitrate : entry.stream.bitrate,
-            ...(realSize && realSize > 0 ? { size: realSize } : {}),
-          };
+          const probedStream: ParsedStream = withAscUnknownFloor(
+            {
+              ...entry.stream,
+              parsedFile: {
+                ...(entry.stream.parsedFile ?? {}),
+                resolution: probedResolutionBucket(entry.real, probedTrack?.width),
+              } as ParsedStream['parsedFile'],
+              bitrate: realBitrate > 0 ? realBitrate : entry.stream.bitrate,
+              ...(realSize && realSize > 0 ? { size: realSize } : {}),
+            },
+            resolvedSort.criteria
+          );
           return { ...entry, probedStream, probedWidth: probedTrack?.width };
         });
         cloned.sort(
@@ -5142,6 +5179,12 @@ async function selectMuxPairWithProbe(
     if (!selectedResolution || selectedResolution <= 0) return;
     const selectedIndex = ranked.indexOf(selectedVideo);
     let swapped = false;
+    const resolvedFallbackSort = resolveMuxVideoSort(
+      options.videoSort,
+      options.filters,
+      options.streamTypes,
+      options.preferredResolutions
+    );
     const alternates = ranked
       .map((stream, index) => ({ stream, index }))
       .filter(
@@ -5155,7 +5198,45 @@ async function selectMuxPairWithProbe(
       )
       .map(({ stream, index }) => {
         const durationSec = streamDurationSeconds(stream)!;
-        return { stream, index, durationSec, diff: Math.abs(durationSec - audioSec) };
+        const sortView = resolvedFallbackSort
+          ? (() => {
+              const probedInfo = stream.url
+                ? probeMediaInfoCache.get(stream.url)
+                : undefined;
+              const probedTrack = probedInfo
+                ? pickVideoTrack(probedInfo)
+                : undefined;
+              const realBitrate = realVideoBitrate(stream);
+              const realSize = stream.url
+                ? probeFileSizeCache.get(stream.url)
+                : undefined;
+              const realHeight =
+                (stream.url ? probeResolutionCache.get(stream.url) : undefined) ??
+                resolutionOf(stream);
+              return withAscUnknownFloor(
+                {
+                  ...stream,
+                  parsedFile: {
+                    ...(stream.parsedFile ?? {}),
+                    resolution: probedResolutionBucket(
+                      realHeight,
+                      probedTrack?.width
+                    ),
+                  } as ParsedStream['parsedFile'],
+                  bitrate: realBitrate > 0 ? realBitrate : stream.bitrate,
+                  ...(realSize && realSize > 0 ? { size: realSize } : {}),
+                },
+                resolvedFallbackSort.criteria
+              );
+            })()
+          : stream;
+        return {
+          stream,
+          sortView,
+          index,
+          durationSec,
+          diff: Math.abs(durationSec - audioSec),
+        };
       })
       .filter(({ durationSec, diff }) =>
         softMismatch
@@ -5173,6 +5254,13 @@ async function selectMuxPairWithProbe(
           );
         return (
           a.diff - b.diff ||
+          (resolvedFallbackSort
+            ? resolvedFallbackSort.sorter.compareStreamsByCriteria(
+                a.sortView,
+                b.sortView,
+                resolvedFallbackSort.criteria
+              )
+            : 0) ||
           (bestOfBoth
             ? compareScores(realScore(a.stream), realScore(b.stream))
             : 0) ||

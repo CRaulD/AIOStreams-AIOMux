@@ -767,4 +767,163 @@ describe('AIOMux video sort order', () => {
       { key: 'resolution', direction: 'desc' },
     ]);
   });
+
+  it('demotes unknown size and bitrate to the end in asc video sort without mutating streams', async (t) => {
+    resetMuxProbeState();
+    const unknownUrl = 'https://sort-asc.test/unknown.mkv';
+    const smallUrl = 'https://sort-asc.test/small.mkv';
+    const bigUrl = 'https://sort-asc.test/big.mkv';
+    const audioUrl = 'https://sort-asc.test/audio.mkv';
+
+    t.mock.method(muxProbe, 'open', async (url: string) => ({
+      file: {
+        size:
+          url === smallUrl
+            ? 2e9
+            : url === bigUrl
+              ? 10e9
+              : url === audioUrl
+                ? 5e8
+                : 0,
+        hlsUrl: url,
+        open: async () => Readable.from([]),
+      },
+      sequential: false,
+    }));
+    t.mock.method(muxProbe, 'mediaInfo', async (_path, url: string) => {
+      if (url === audioUrl) {
+        return {
+          reportedBy: 'ffprobe',
+          chapters: false,
+          duration: 6000,
+          tracks: [{ index: 0, type: 'audio', codec: 'aac', language: 'por' }],
+        };
+      }
+      const bitrate =
+        url === smallUrl ? 3_000_000 : url === bigUrl ? 12_000_000 : undefined;
+      return {
+        reportedBy: 'ffprobe',
+        chapters: false,
+        duration: 6000,
+        tracks: [
+          {
+            index: 0,
+            type: 'video',
+            codec: 'hevc',
+            width: 1920,
+            height: 1080,
+            ...(bitrate !== undefined ? { bitrate } : {}),
+          },
+          { index: 1, type: 'audio', codec: 'eac3', language: 'eng' },
+        ],
+      };
+    });
+
+    const unknownStream = makeStream({
+      id: 'asc-unknown',
+      url: unknownUrl,
+      filename: 'Movie.1080p.Unknown.mkv',
+      size: undefined,
+      bitrate: undefined,
+      parsedFile: {
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        languages: ['English'],
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+        subtitles: [],
+      },
+    });
+    const smallStream = makeStream({
+      id: 'asc-small',
+      url: smallUrl,
+      filename: 'Movie.1080p.Small.mkv',
+      size: 2e9,
+      bitrate: 3_000_000,
+      parsedFile: {
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        languages: ['English'],
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+        subtitles: [],
+      },
+    });
+    const bigStream = makeStream({
+      id: 'asc-big',
+      url: bigUrl,
+      filename: 'Movie.1080p.Big.mkv',
+      size: 10e9,
+      bitrate: 12_000_000,
+      parsedFile: {
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        languages: ['English'],
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+        subtitles: [],
+      },
+    });
+    const audioStream = makeStream({
+      id: 'asc-audio',
+      url: audioUrl,
+      filename: 'Movie.1080p.PTBR.mkv',
+      size: 5e8,
+      parsedFile: {
+        resolution: '1080p',
+        quality: 'WEB-DL',
+        languages: ['Portuguese'],
+        visualTags: [],
+        audioTags: ['AAC'],
+        audioChannels: ['2.0'],
+        subtitles: [],
+      },
+    });
+
+    const sizeAscBest = bestMuxVideo([unknownStream, bigStream, smallStream], {
+      videoSort: {
+        mode: 'custom',
+        criteria: [{ key: 'size', direction: 'asc' }],
+      },
+    });
+    assert.equal(sizeAscBest?.url, smallUrl);
+    assert.equal(unknownStream.size, undefined);
+
+    const bitrateAscBest = bestMuxVideo(
+      [unknownStream, bigStream, smallStream],
+      {
+        videoSort: {
+          mode: 'custom',
+          criteria: [{ key: 'bitrate', direction: 'asc' }],
+        },
+      }
+    );
+    assert.equal(bitrateAscBest?.url, smallUrl);
+    assert.equal(unknownStream.bitrate, undefined);
+
+    const sizeDescBest = bestMuxVideo([unknownStream, smallStream, bigStream], {
+      videoSort: {
+        mode: 'custom',
+        criteria: [{ key: 'size', direction: 'desc' }],
+      },
+    });
+    assert.equal(sizeDescBest?.url, bigUrl);
+
+    const postProbePair = await selectMuxPairAsync(
+      [unknownStream, bigStream, smallStream, audioStream],
+      {
+        language: 'Portuguese',
+        videoSort: {
+          mode: 'custom',
+          criteria: [{ key: 'size', direction: 'asc' }],
+        },
+      }
+    );
+    assert.ok(postProbePair);
+    assert.equal(postProbePair.video.url, smallUrl);
+    assert.equal(unknownStream.size, undefined);
+  });
 });

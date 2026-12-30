@@ -1013,7 +1013,13 @@ export function StreamMergeCard() {
           {parsed.sub === 'sort' && (() => {
             const sortMode = preset.sortMode ?? 'aiomux';
             const sortCriteria = preset.sortCriteria ?? [];
-            const globalCriteria = (userData.sortCriteria?.global ?? []).filter(
+            const baseGlobalCriteria =
+              userData.sortCriteria?.global?.[0]?.key === 'cached' &&
+              userData.sortCriteria?.cached?.length &&
+              userData.sortCriteria?.uncached?.length
+                ? userData.sortCriteria.cached
+                : (userData.sortCriteria?.global ?? []);
+            const globalCriteria = baseGlobalCriteria.filter(
               (criterion) => criterion.key !== 'language'
             );
             return (
