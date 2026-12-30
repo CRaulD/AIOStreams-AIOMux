@@ -21,7 +21,13 @@ import {
 import { createFormatter, FormatterContext } from '../formatters/index.js';
 import { formatStreamForDisplay } from '../mux/merge-card.js';
 import { AIOStreamsError, AIOStreamsResponse } from '../main/types.js';
-import { Cache, createLogger, getTimeTakenSincePoint } from '../utils/index.js';
+import {
+  Cache,
+  createLogger,
+  getTimeTakenSincePoint,
+  nextTurn,
+  turnSpent,
+} from '../utils/index.js';
 import { generateBingeGroup } from './utils.js';
 
 type ErrorOptions = {
@@ -170,18 +176,19 @@ export class StremioTransformer {
     } = response;
     const { provideStreamData, disableAutoplay } = options ?? {};
 
-    let transformedStreams: AIOStream[] = [];
+    const transformedStreams: AIOStream[] = [];
 
     const start = Date.now();
 
-    transformedStreams = await Promise.all(
-      streams.map((stream: ParsedStream, index: number) =>
-        this.convertParsedStreamToStream(stream, formatter, index, {
+    for (const [index, stream] of streams.entries()) {
+      if (turnSpent()) await nextTurn();
+      transformedStreams.push(
+        await this.convertParsedStreamToStream(stream, formatter, index, {
           disableAutoplay: disableAutoplay ?? false,
           provideStreamData: provideStreamData ?? false,
         })
-      )
-    );
+      );
+    }
 
     logger.info(
       `Transformed ${streams.length} streams using ${this.userData.formatter.id} formatter in ${getTimeTakenSincePoint(start)}`
