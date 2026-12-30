@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.39.4--aiomux.1-blue?style=for-the-badge&logo=github" alt="Version 2.39.4-aiomux.1"></a>
+  <a href="https://github.com/CRaulD/AIOStreams-AIOMux/releases"><img src="https://img.shields.io/badge/version-2.39.4--aiomux.2-blue?style=for-the-badge&logo=github" alt="Version 2.39.4-aiomux.2"></a>
   <a href="https://github.com/CRaulD/AIOStreams-AIOMux/pkgs/container/aiostreams-aiomux"><img src="https://img.shields.io/badge/registry-ghcr.io-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker image on GHCR"></a>
   <a href="https://github.com/Viren070/AIOStreams"><img src="https://img.shields.io/badge/fork%20of-AIOStreams-181717?style=for-the-badge&logo=github" alt="Fork of AIOStreams"></a>
 </p>
@@ -111,7 +111,7 @@ See [docs/AIOMux.md](docs/AIOMux.md) for screenshots, behavior details and tunin
 The published image already contains everything AIOMux needs (`ffmpeg` and `ffprobe`
 included) and is built for `linux/amd64` and `linux/arm64`.
 
-The sample `compose.yaml` tracks the latest stable release (`:latest`, currently `v2.39.4-aiomux.1`).
+The sample `compose.yaml` tracks the latest stable release (`:latest`, currently `v2.39.4-aiomux.2`).
 Changes on the `aiomux` branch that have not been tagged yet are not part of the quick start.
 
 **Requirements**
@@ -188,7 +188,7 @@ docker compose up -d
 | Tag | Meaning |
 | --- | --- |
 | `ghcr.io/crauld/aiostreams-aiomux:latest` | Latest stable release (default in the sample `compose.yaml`). |
-| `ghcr.io/crauld/aiostreams-aiomux:v2.39.4-aiomux.1` | Current pinned stable release. |
+| `ghcr.io/crauld/aiostreams-aiomux:v2.39.4-aiomux.2` | Current pinned stable release. |
 
 Use the versioned tag above for installation. For rollback or debugging, a specific commit build is available as `ghcr.io/crauld/aiostreams-aiomux:sha-<short>`.
 
