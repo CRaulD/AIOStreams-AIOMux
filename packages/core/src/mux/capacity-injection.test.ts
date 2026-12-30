@@ -87,6 +87,7 @@ function preset(raw: Record<string, unknown> = {}): StreamMergePreset {
         name: 'Balanced',
         enabled: true,
         mode: 'hls',
+        language: 'Portuguese',
         filters: {},
         hls: { profile: 'balanced' },
         ...raw,

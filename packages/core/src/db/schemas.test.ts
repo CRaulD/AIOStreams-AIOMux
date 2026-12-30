@@ -84,7 +84,7 @@ describe('UserDataSchema streamMerge', () => {
   it('applies neutral defaults to a legacy streamMerge config', () => {
     const parsed = UserDataSchema.parse({
       ...BASE,
-      streamMerge: { enabled: true },
+      streamMerge: { enabled: true, language: 'Portuguese' },
     });
     const merge = parsed.streamMerge;
     assert.equal(merge?.onlyMerged, false);
