@@ -1020,7 +1020,8 @@ export function StreamMergeCard() {
                 ? userData.sortCriteria.cached
                 : (userData.sortCriteria?.global ?? []);
             const globalCriteria = baseGlobalCriteria.filter(
-              (criterion) => criterion.key !== 'language'
+              (criterion) =>
+                criterion.key !== 'language' && criterion.key !== 'cached'
             );
             return (
               <>
@@ -1082,7 +1083,7 @@ export function StreamMergeCard() {
                     </div>
                     <SortCriteriaListEditor
                       items={sortCriteria}
-                      excludedKeys={['language']}
+                      excludedKeys={['language', 'cached']}
                       onChange={(nextItems) =>
                         updatePreset(preset.id, (next) => {
                           next.sortCriteria = nextItems;

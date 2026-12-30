@@ -1442,7 +1442,7 @@ function rankMuxCandidates(
   );
 }
 
-const VIDEO_SORT_IGNORED_KEYS = new Set<string>(['language']);
+const VIDEO_SORT_IGNORED_KEYS = new Set<string>(['language', 'cached']);
 
 function buildMuxSortUserData(
   base: UserData | undefined,

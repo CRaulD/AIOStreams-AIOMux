@@ -926,4 +926,43 @@ describe('AIOMux video sort order', () => {
     assert.equal(postProbePair.video.url, smallUrl);
     assert.equal(unknownStream.size, undefined);
   });
+
+  it('ignores cached criterion in custom video sort while keeping global split', () => {
+    const small = makeStream({
+      id: 'cached-small',
+      url: 'https://cached-sort.test/small.mkv',
+      size: 2e9,
+      service: { id: 'realdebrid', cached: true },
+    });
+    const big = makeStream({
+      id: 'cached-big',
+      url: 'https://cached-sort.test/big.mkv',
+      size: 10e9,
+      service: { id: 'realdebrid', cached: true },
+    });
+    const best = bestMuxVideo([small, big], {
+      videoSort: {
+        mode: 'custom',
+        criteria: [
+          { key: 'cached', direction: 'asc' },
+          { key: 'size', direction: 'desc' },
+        ],
+      },
+    });
+    assert.equal(best?.url, big.url);
+
+    const sorter = new StreamSorter({
+      sortCriteria: {
+        global: [
+          { key: 'cached', direction: 'desc' },
+          { key: 'resolution', direction: 'desc' },
+        ],
+        cached: [{ key: 'size', direction: 'desc' }],
+        uncached: [{ key: 'bitrate', direction: 'desc' }],
+      },
+    } as any);
+    assert.deepEqual(sorter.resolvePrimaryCriteria('movie'), [
+      { key: 'size', direction: 'desc' },
+    ]);
+  });
 });
