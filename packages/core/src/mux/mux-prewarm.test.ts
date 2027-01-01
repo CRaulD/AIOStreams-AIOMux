@@ -76,10 +76,30 @@ function mockProbes(
   return { opened, info };
 }
 
+/** Audio-addon donor: excluded from the video pool via options.videoAddons. */
+function audioAddon(stream: ParsedStream): ParsedStream {
+  return {
+    ...stream,
+    addon: {
+      name: 'AudioAddon',
+      preset: { id: 'audio', type: 'audio', options: {} },
+      enabled: true,
+      timeout: 60,
+      formatPassthrough: true,
+    },
+  } as unknown as ParsedStream;
+}
+
 beforeEach(() => resetMuxProbeState());
 
 describe('mux prewarm', () => {
   it('prewarms priority audio before video confirms and reuses the opened audio without reopening', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
     const v1 = stream('https://v.prewarm.test/v1.mkv', '2160p');
     const v2 = stream('https://v.prewarm.test/v2.mkv', '1440p');
     const v3 = stream('https://v.prewarm.test/v3.mkv', '1080p');
@@ -197,6 +217,12 @@ describe('mux prewarm', () => {
   });
 
   it('does not stall pool when reused prewarm hangs and candidate timeout aborts the wait', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
     const v1 = stream('https://v.timeout.test/v1.mkv', '2160p');
     const v2 = stream('https://v.timeout.test/v2.mkv', '1440p');
     const v3 = stream('https://v.timeout.test/v3.mkv', '1080p');
@@ -266,6 +292,12 @@ describe('mux prewarm', () => {
   });
 
   it('does not demote a prewarm-confirmed donor with >2s duration diff below unprobed candidates', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
     const v1 = stream('https://v.softdiff.test/v1.mkv', '2160p');
     const aConfirmed = stream('https://a.softdiff-good.test/pt.mp4', '480p', true);
     const foreignFail = Array.from({ length: 10 }, (_, i) =>
@@ -314,5 +346,103 @@ describe('mux prewarm', () => {
     assert.ok(pair);
     assert.equal(pair.audio.url, a1.url);
     assert.ok(elapsed < 1200, `expected early settle inside waitBudgetMs, got ${elapsed}ms`);
+  });
+
+  it('defaults to sequential probing (concurrency=1) without audio prewarm', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    delete process.env.AIOMUX_PROBE_CONCURRENCY;
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
+    const v1 = stream('https://v.seq.test/v1.mkv', '2160p');
+    const v2 = stream('https://v.seq.test/v2.mkv', '1440p');
+    const v3 = stream('https://v.seq.test/v3.mkv', '1080p');
+    const a1 = stream('https://a.seq.test/a1.mkv', '480p', true);
+
+    const events: string[] = [];
+    const { opened } = mockProbes(t, async (url) => {
+      events.push(url);
+      if (url === v1.url) return media(true);
+      if (url === a1.url) return media(false, 'por');
+      return media(false);
+    });
+
+    const pair = await selectMuxPairAsync([v1, v2, v3, a1], {
+      parallelAudioPrewarm: true,
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.video.url, v1.url);
+    assert.equal(pair.audio.url, a1.url);
+    assert.deepEqual(
+      opened,
+      [v1.url!, a1.url!],
+      `expected only v1 then a1 to be opened sequentially, got ${JSON.stringify(opened)}`
+    );
+  });
+
+  it('caps parallel audio prewarm by AIOMUX_MAX_PROBE_CANDIDATES', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    const prevMax = process.env.AIOMUX_MAX_PROBE_CANDIDATES;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    process.env.AIOMUX_MAX_PROBE_CANDIDATES = '2';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+      if (prevMax === undefined) delete process.env.AIOMUX_MAX_PROBE_CANDIDATES;
+      else process.env.AIOMUX_MAX_PROBE_CANDIDATES = prevMax;
+    });
+    const v1 = stream('https://v.cap.test/v1.mkv', '2160p');
+    const a1 = audioAddon(stream('https://a1.cap.test/a1.mkv', '1080p', true));
+    const a2 = audioAddon(stream('https://a2.cap.test/a2.mkv', '1080p', true));
+    const a3 = audioAddon(stream('https://a3.cap.test/a3.mkv', '1080p', true));
+    const a4 = audioAddon(stream('https://a4.cap.test/a4.mkv', '1080p', true));
+
+    const { opened } = mockProbes(t, async (url) => {
+      if (url === v1.url) {
+        await new Promise((r) => setTimeout(r, 30));
+        return media(true);
+      }
+      return media(false, 'por');
+    });
+
+    const pair = await selectMuxPairAsync([v1, a1, a2, a3, a4], {
+      parallelAudioPrewarm: true,
+      videoAddons: ['Test'],
+      audioAddons: ['AudioAddon'],
+    });
+    assert.ok(pair);
+    const audioOpens = new Set(opened.filter((u) => u.includes('.cap.test/a')));
+    assert.ok(
+      audioOpens.size <= 2,
+      `expected at most 2 audio opens under cap=2, got ${audioOpens.size}: ${JSON.stringify([...audioOpens])}`
+    );
+  });
+
+  it('skips audio prewarm when the top video already advertises the target language', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
+    const v1 = stream('https://v.dual.test/v1.mkv', '2160p', true);
+    const a1 = audioAddon(stream('https://a.dual.test/a1.mkv', '1080p', true));
+
+    const { opened } = mockProbes(t, async (url) => {
+      if (url === v1.url) return media(true, 'por');
+      return media(false, 'por');
+    });
+
+    const pair = await selectMuxPairAsync([v1, a1], {
+      parallelAudioPrewarm: true,
+      videoAddons: ['Test'],
+      audioAddons: ['AudioAddon'],
+    });
+    assert.ok(pair);
+    assert.equal(pair.video.url, v1.url);
+    assert.equal(pair.audio.url, v1.url);
+    assert.deepEqual(opened, [v1.url!]);
   });
 });

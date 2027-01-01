@@ -1,6 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { getAiomuxMaxUsers, isAiomuxOneConfigPerAccount } from './env.js';
+import {
+  getAiomuxMaxUsers,
+  isAiomuxOneConfigPerAccount,
+  muxLazyProbeEnabled,
+  muxProbeConcurrency,
+  muxSkipOpenOnCachedMediaInfo,
+} from './env.js';
 
 describe('AIOMux signup limit env helpers', () => {
   it('parses AIOMUX_MAX_USERS strictly as a positive integer', () => {
@@ -30,5 +36,53 @@ describe('AIOMux signup limit env helpers', () => {
       isAiomuxOneConfigPerAccount({ AIOMUX_ONE_CONFIG_PER_ACCOUNT: ' TRUE ' }),
       true
     );
+  });
+
+  it('clamps AIOMUX_PROBE_CONCURRENCY to [1, 3] with default 1', () => {
+    assert.equal(muxProbeConcurrency({}), 1);
+    assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '0' }), 1);
+    assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '-2' }), 1);
+    assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '1' }), 1);
+    assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '2' }), 2);
+    assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '3' }), 3);
+    assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '9' }), 3);
+    assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: 'abc' }), 1);
+    assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '1.5' }), 1);
+  });
+
+  it('parses AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO defaulting to true', () => {
+    assert.equal(muxSkipOpenOnCachedMediaInfo({}), true);
+    assert.equal(
+      muxSkipOpenOnCachedMediaInfo({
+        AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO: '1',
+      }),
+      true
+    );
+    assert.equal(
+      muxSkipOpenOnCachedMediaInfo({
+        AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO: '0',
+      }),
+      false
+    );
+    assert.equal(
+      muxSkipOpenOnCachedMediaInfo({
+        AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO: 'false',
+      }),
+      false
+    );
+    assert.equal(
+      muxSkipOpenOnCachedMediaInfo({
+        AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO: ' FALSE ',
+      }),
+      false
+    );
+  });
+
+  it('parses AIOMUX_LAZY_PROBE defaulting to false', () => {
+    assert.equal(muxLazyProbeEnabled({}), false);
+    assert.equal(muxLazyProbeEnabled({ AIOMUX_LAZY_PROBE: '0' }), false);
+    assert.equal(muxLazyProbeEnabled({ AIOMUX_LAZY_PROBE: '1' }), true);
+    assert.equal(muxLazyProbeEnabled({ AIOMUX_LAZY_PROBE: 'true' }), true);
+    assert.equal(muxLazyProbeEnabled({ AIOMUX_LAZY_PROBE: ' TRUE ' }), true);
   });
 });

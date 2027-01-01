@@ -1160,6 +1160,12 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
   }
 
   it('skips injecting a pending card after the wait budget and continues the same probes', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;

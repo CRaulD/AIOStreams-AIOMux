@@ -153,4 +153,12 @@ With `STREAM_MERGE_BEST_OF_BOTH` unset/`0`, the legacy selection, card, wait and
 | `AIOMUX_GUARD_MAX_PLAYBACKS` | `0` | Optional hard cap on simultaneous playbacks (`0` disables the extra cap; max 64). |
 | `AIOMUX_UPLINK_MBPS` | unset | Optional uplink ceiling in Mbps. |
 | `AIOMUX_OOM_COOLDOWN_MS` | `600000` | Tightened-reserve/half-cap cooldown after a detected OOM. |
+| `AIOMUX_PROBE_CONCURRENCY` | `1` | Per-role concurrent probe count (`1–3`). Default `1` probes sequentially to avoid adding unnecessary torrents to debrid accounts like TorBox; set `2` or `3` for faster parallel fallback. |
+| `AIOMUX_MAX_PROBE_CANDIDATES` | `9` | Maximum candidates probed per role (`1–12`). Also bounds parallel audio prewarm. |
+| `AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO` | `1` | Skip HTTP `open()` on listing when a cached torrent (`infoHash` + filename) already has a trusted local `ffprobe` MediaInfo record. Set `0` to always revalidate via `open()`. |
+| `AIOMUX_LAZY_PROBE` | `0` | Opt-in lazy/on-click probing (`1` enables). Emits pending cards with zero listing-time probes and runs selection only when playback starts (trade-off: cards appear without pre-confirmed audio/codec metadata and the first click is slower). |
+| `MUX_VIDEO_BEST_OF_BOTH_BATCH_WAIT_MS` | `2500` | Wait for remaining parallel video probes in the same batch after the first confirmation (only applies when `AIOMUX_PROBE_CONCURRENCY > 1`). |
+| `MUX_OPEN_TIMEOUT_MS` | `4000` | Timeout in milliseconds for opening a candidate origin URL before probing. |
+| `MUX_VIDEO_PROBE_TIMEOUT_MS` | `4000` | Timeout in milliseconds for probing a video candidate. |
+| `MUX_AUDIO_PROBE_TIMEOUT_MS` | `5000` | Timeout in milliseconds for probing an audio candidate. |
 | `AIOMUX_OOM_STATE_FILE` | `<HLS cache dir>/capacity-oom-state.json` | Persisted OOM counter state. |

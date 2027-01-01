@@ -1371,6 +1371,12 @@ describe('selectMuxPairAsync', () => {
   });
 
   it('tries at most nine video candidates and leaves the tenth alone', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
     resetMuxProbeState();
     const { server, base, requests } = await startSelectionProbeServer(
       new Map(),
@@ -4242,6 +4248,12 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
   });
 
   it('picks the best video by probed resolution and real file bitrate', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
     enableBestOfBoth(t);
     const sizes = {
       '/v-small.mkv': 4 * 1024 ** 3,

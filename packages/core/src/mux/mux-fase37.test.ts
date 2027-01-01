@@ -1,4 +1,10 @@
-import { beforeEach, describe, it, type TestContext } from 'node:test';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+  type TestContext,
+} from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import {
@@ -144,7 +150,17 @@ function circuitEvents(t: TestContext) {
   return logLines(t, 'probe_circuit_');
 }
 
-beforeEach(() => resetMuxProbeState());
+const previousProbeConcurrency = process.env.AIOMUX_PROBE_CONCURRENCY;
+beforeEach(() => {
+  resetMuxProbeState();
+  // These suites exercise the legacy 3-wide parallel batches.
+  process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+});
+afterEach(() => {
+  if (previousProbeConcurrency === undefined)
+    delete process.env.AIOMUX_PROBE_CONCURRENCY;
+  else process.env.AIOMUX_PROBE_CONCURRENCY = previousProbeConcurrency;
+});
 
 describe('Stream Merge Fase 37', () => {
   it('defers an origin after three video failures and tests the next origin', async (t) => {

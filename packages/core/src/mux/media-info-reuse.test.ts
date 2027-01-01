@@ -525,4 +525,95 @@ describe('AIOMux stored MediaInfo reuse', () => {
     );
     assert.ok(opened.length >= opensBefore + 2);
   });
+
+  it('skips open() on cached torrents with infoHash, filename and trusted local MediaInfo', async (t) => {
+    const prev = process.env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO;
+    delete process.env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO;
+    t.after(() => {
+      if (prev === undefined)
+        delete process.env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO;
+      else process.env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO = prev;
+    });
+    const video: ParsedStream = {
+      ...makeUsenetStream(
+        'https://cached-skip.video.test/video.mkv',
+        'Cached.Skip.S01E01.1080p.mkv',
+        'video'
+      ),
+      service: { id: 'torbox', cached: true },
+      torrent: { infoHash: '0123456789abcdef0123456789abcdef01234567' },
+    };
+    const audio: ParsedStream = {
+      ...makeUsenetStream(
+        'https://cached-skip.audio.test/audio.mkv',
+        'Cached.Skip.S01E01.PT.mkv',
+        'audio'
+      ),
+      service: { id: 'torbox', cached: true },
+      torrent: { infoHash: 'fedcba9876543210fedcba9876543210fedcba98' },
+    };
+    await seedStoredRecord(video, completeRecord('video'));
+    await seedStoredRecord(audio, completeRecord('audio'));
+    const opened = mockOpen(t);
+    const mediaInfo = t.mock.method(muxProbe, 'mediaInfo', async () => {
+      throw new Error('ffprobe must not run on a trusted stored probe');
+    });
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+
+    assert.ok(pair);
+    assert.equal(pair.video, video);
+    assert.equal(pair.audio, audio);
+    assert.equal(mediaInfo.mock.callCount(), 0);
+    assert.deepEqual(
+      opened,
+      [],
+      'expected zero opens for cached torrents with stored ffprobe'
+    );
+  });
+
+  it('revalidates via open() when AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO=0', async (t) => {
+    const prev = process.env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO;
+    process.env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO = '0';
+    t.after(() => {
+      if (prev === undefined)
+        delete process.env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO;
+      else process.env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO = prev;
+    });
+    const video: ParsedStream = {
+      ...makeUsenetStream(
+        'https://cached-open.video.test/video.mkv',
+        'Cached.Open.S01E01.1080p.mkv',
+        'video'
+      ),
+      service: { id: 'torbox', cached: true },
+      torrent: { infoHash: '1111111111111111111111111111111111111111' },
+    };
+    const audio: ParsedStream = {
+      ...makeUsenetStream(
+        'https://cached-open.audio.test/audio.mkv',
+        'Cached.Open.S01E01.PT.mkv',
+        'audio'
+      ),
+      service: { id: 'torbox', cached: true },
+      torrent: { infoHash: '2222222222222222222222222222222222222222' },
+    };
+    await seedStoredRecord(video, completeRecord('video'));
+    await seedStoredRecord(audio, completeRecord('audio'));
+    const opened = mockOpen(t);
+    const mediaInfo = t.mock.method(muxProbe, 'mediaInfo', async () => {
+      throw new Error('ffprobe must not run on a trusted stored probe');
+    });
+
+    const pair = await selectMuxPairAsync([video, audio], {
+      language: 'Portuguese',
+    });
+
+    assert.ok(pair);
+    assert.equal(mediaInfo.mock.callCount(), 0);
+    assert.ok(opened.includes(video.url!));
+    assert.ok(opened.includes(audio.url!));
+  });
 });

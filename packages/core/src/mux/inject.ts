@@ -19,7 +19,7 @@ import {
   type StreamMergePoolOptions,
 } from './index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from './hls-session.js';
-import { aiomuxClientOnly } from './env.js';
+import { aiomuxClientOnly, muxLazyProbeEnabled } from './env.js';
 import {
   detectDubOffsetSec,
   hasStrictCrossFileConsensus,
@@ -1108,6 +1108,8 @@ export async function injectStreamMergeStreams(
           { userScope: options.userScope, titles: options.titles }
         )
       : undefined;
+  const lazyProbe =
+    muxLazyProbeEnabled() && (mode === 'hls' || mode === 'server');
   let reuseEntry = reuseKey ? getReusableSelection(reuseKey) : undefined;
   let sessionId: string;
   if (reuseEntry) {
@@ -1123,9 +1125,10 @@ export async function injectStreamMergeStreams(
       selectedPair: null,
     };
     const useFreshListDirectly =
-      mode === 'hls' &&
-      options.waitBudgetMs !== undefined &&
-      options.waitBudgetMs > 0;
+      lazyProbe ||
+      (mode === 'hls' &&
+        options.waitBudgetMs !== undefined &&
+        options.waitBudgetMs > 0);
     sessionId = muxRegistry.createPending(async () => {
       try {
         // When HLS list-wait starts selection immediately, `streams` was just
@@ -1191,6 +1194,7 @@ export async function injectStreamMergeStreams(
     if (reuseKey) rememberSelection(reuseKey, entry);
     if (
       mode === 'hls' &&
+      !lazyProbe &&
       !(options.waitBudgetMs !== undefined && options.waitBudgetMs > 0)
     ) {
       // Prewarm: start probes as soon as the pending card exists so the first
@@ -1198,6 +1202,51 @@ export async function injectStreamMergeStreams(
       // probing. The wait-budget path below starts the same single-flight work.
       void muxRegistry.resolve(sessionId).catch(() => undefined);
     }
+  }
+
+  if (lazyProbe) {
+    const resolvedPair = reuseEntry.selectedPair;
+    if (resolvedPair) {
+      if (resolvedPair.video.url === resolvedPair.audio.url) {
+        if (!pinToTop) return streams;
+        return streams.map((stream) =>
+          stream.id === resolvedPair.video.id
+            ? {
+                ...stream,
+                addon: { ...stream.addon, pinPosition: 'top' as const },
+              }
+            : stream
+        );
+      }
+      const confirmed = buildServerOrHlsMergeStream(
+        resolvedPair.video,
+        sessionId,
+        baseUrl,
+        label,
+        mode,
+        pinToTop,
+        resolvedPair.audio,
+        resolvedPair.audioTrack
+      );
+      return options.onlyMerged ? [confirmed] : [...streams, confirmed];
+    }
+    logger.info(
+      {
+        sessionId,
+        language: label,
+        videoFilename: video.filename,
+      },
+      'injecting lazy pending Stream Merge stream (probes deferred until playback)'
+    );
+    const pendingCard = buildServerOrHlsMergeStream(
+      video,
+      sessionId,
+      baseUrl,
+      label,
+      mode,
+      pinToTop
+    );
+    return options.onlyMerged ? [pendingCard] : [...streams, pendingCard];
   }
 
   if (
@@ -1696,6 +1745,7 @@ export async function injectStreamMergePresetStreams(
         ),
       };
     }
+    const lazyProbe = muxLazyProbeEnabled() && mode === 'hls';
     let sessionId: string;
     if (reuseEntry) {
       sessionId = reuseEntry.sessionId;
@@ -1715,7 +1765,8 @@ export async function injectStreamMergePresetStreams(
         selectedPair: null,
       };
       const useFreshListDirectly =
-        options.waitBudgetMs !== undefined && options.waitBudgetMs > 0;
+        lazyProbe ||
+        (options.waitBudgetMs !== undefined && options.waitBudgetMs > 0);
       const snapshot: StreamMergeSessionSnapshot = {
         presetId: preset.id,
         presetName: preset.name,
@@ -1726,12 +1777,26 @@ export async function injectStreamMergePresetStreams(
         preset: snapshotStreamMergePreset(preset),
         hls,
       };
-      const blocked = admitSelection(true);
-      if (blocked) return blocked;
-      const selectionLeaseForWork = selectionLease;
+      if (!lazyProbe) {
+        const blocked = admitSelection(true);
+        if (blocked) return blocked;
+      }
+      const selectionLeaseForWork = lazyProbe ? undefined : selectionLease;
       try {
         sessionId = muxRegistry.createPending(
           async () => {
+            let lazyLease: CapacityLease | undefined;
+            if (lazyProbe) {
+              const blocked = admitSelection(true);
+              if (blocked) {
+                if (reuseKey && selectionReuseCache.get(reuseKey) === entry) {
+                  selectionReuseCache.delete(reuseKey);
+                }
+                return null;
+              }
+              lazyLease = selectionLease;
+              selectionLease = undefined;
+            }
             try {
               // The candidate list was just fetched when the wait-budget path
               // starts selection; refreshing here would only burn the budget.
@@ -1795,7 +1860,9 @@ export async function injectStreamMergePresetStreams(
             } finally {
               // Keep the reservation for the whole background selection, even
               // after the listing wait budget returns a diagnostic card.
-              capacityGuard.release(selectionLeaseForWork);
+              capacityGuard.release(
+                lazyProbe ? lazyLease : selectionLeaseForWork
+              );
             }
           },
           true,
@@ -1809,9 +1876,78 @@ export async function injectStreamMergePresetStreams(
       entry.sessionId = sessionId;
       reuseEntry = entry;
       if (reuseKey) rememberSelection(reuseKey, entry);
-      if (!(options.waitBudgetMs !== undefined && options.waitBudgetMs > 0)) {
+      if (
+        !lazyProbe &&
+        !(options.waitBudgetMs !== undefined && options.waitBudgetMs > 0)
+      ) {
         void muxRegistry.resolve(sessionId).catch(() => undefined);
       }
+    }
+
+    if (lazyProbe) {
+      const resolvedPair = reuseEntry.selectedPair;
+      if (resolvedPair) {
+        const selfAudio =
+          resolvedPair.video.url !== undefined &&
+          resolvedPair.video.url === resolvedPair.audio.url;
+        if (directSelfAudio && selfAudio) {
+          const directCard = buildDirectMergeStream(
+            resolvedPair.video,
+            label,
+            pinToTop,
+            resolvedPair.audioTrack,
+            card
+          );
+          reuseEntry.directOnly = true;
+          muxRegistry.discard(sessionId);
+          return {
+            kind: 'direct',
+            key: resolvedPair.video.url!,
+            index,
+            card: directCard,
+          };
+        }
+        return {
+          kind: 'card',
+          card: buildServerOrHlsMergeStream(
+            resolvedPair.video,
+            sessionId,
+            baseUrl,
+            label,
+            mode,
+            pinToTop,
+            resolvedPair.audio,
+            resolvedPair.audioTrack,
+            card
+          ),
+          index,
+        };
+      }
+      logger.info(
+        {
+          sessionId,
+          presetId: preset.id,
+          presetName: preset.name,
+          language: label,
+          videoFilename: video.filename,
+        },
+        'injecting lazy pending Stream Merge preset stream (probes deferred until playback)'
+      );
+      return {
+        kind: 'card',
+        card: buildServerOrHlsMergeStream(
+          video,
+          sessionId,
+          baseUrl,
+          label,
+          mode,
+          pinToTop,
+          undefined,
+          undefined,
+          card
+        ),
+        index,
+      };
     }
 
     if (options.waitBudgetMs !== undefined && options.waitBudgetMs > 0) {

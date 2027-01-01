@@ -5,9 +5,11 @@ import '../index.js';
 import {
   clearStreamMergeSelectionCache,
   injectStreamMergePresetStreams,
+  injectStreamMergeStreams,
   orderStreamMergeCards,
 } from './inject.js';
 import { muxProbe, muxRegistry } from './index.js';
+import { capacityGuard } from './capacity-guard.js';
 import {
   StreamMergeSchema,
   type ParsedStream,
@@ -850,6 +852,106 @@ describe('injectStreamMergePresetStreams', () => {
     );
     assert.ok(resolved.every((session) => session !== null));
     assert.equal(refreshes, 1, 'refresh is shared across visible presets');
+  });
+
+  it('defers single-card probes until playback when AIOMUX_LAZY_PROBE=1', async (t) => {
+    const prev = process.env.AIOMUX_LAZY_PROBE;
+    process.env.AIOMUX_LAZY_PROBE = '1';
+    t.after(() => {
+      if (prev === undefined) delete process.env.AIOMUX_LAZY_PROBE;
+      else process.env.AIOMUX_LAZY_PROBE = prev;
+    });
+    const opened = mockProbe(t);
+    const base = 'https://lazy-single.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const ptAudio = audioStream(`${base}/audio-pt.mkv`, 'Portuguese', 'por');
+    const before = new Set(sessionIds());
+
+    const result = await injectStreamMergeStreams(
+      [video, ptAudio],
+      'http://127.0.0.1:9',
+      'Portuguese',
+      undefined,
+      false,
+      undefined,
+      undefined,
+      'hls',
+      { waitBudgetMs: 1_000, selectionTimeoutMs: 5_000 }
+    );
+
+    const created = sessionIds().filter((id) => !before.has(id));
+    assert.equal(created.length, 1);
+    const card = result.find((s) => s.id === `stream-merge-${created[0]}`);
+    assert.ok(card);
+    assert.equal(card.streamMergeOrigin?.mode, 'pending');
+    assert.deepEqual(opened, [], 'listing must not open any candidate URL');
+
+    const resolved = await muxRegistry.resolve(created[0]!);
+    assert.ok(resolved);
+    assert.equal(resolved.videoUrl, video.url);
+    assert.equal(resolved.audioUrl, ptAudio.url);
+    assert.ok(opened.includes(video.url!));
+    assert.ok(opened.includes(ptAudio.url!));
+  });
+
+  it('defers preset probes and capacity lease until playback when AIOMUX_LAZY_PROBE=1', async (t) => {
+    const prev = process.env.AIOMUX_LAZY_PROBE;
+    process.env.AIOMUX_LAZY_PROBE = '1';
+    t.after(() => {
+      if (prev === undefined) delete process.env.AIOMUX_LAZY_PROBE;
+      else process.env.AIOMUX_LAZY_PROBE = prev;
+    });
+    const opened = mockProbe(t);
+    const base = 'https://lazy-preset.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const ptAudio = audioStream(`${base}/audio-pt.mkv`, 'Portuguese', 'por');
+    const before = new Set(sessionIds());
+    const leasesBefore = capacityGuard.snapshot().activeSelections;
+
+    const result = await injectStreamMergePresetStreams(
+      [video, ptAudio],
+      'http://127.0.0.1:9',
+      {
+        presets: [
+          {
+            preset: preset({
+              id: 'pt',
+              name: 'Portuguese',
+              language: 'Portuguese',
+            }),
+            index: 0,
+          },
+        ],
+        preserveVideoOrder: true,
+        waitBudgetMs: 1_000,
+        selectionTimeoutMs: 5_000,
+      }
+    );
+
+    const created = sessionIds().filter((id) => !before.has(id));
+    assert.equal(created.length, 1);
+    const card = result.find((s) => s.id === `stream-merge-${created[0]}`);
+    assert.ok(card);
+    assert.equal(card.streamMergeOrigin?.mode, 'pending');
+    assert.equal(card.streamMergeOrigin?.presetId, 'pt');
+    assert.deepEqual(opened, [], 'listing must not open any candidate URL');
+    assert.equal(
+      capacityGuard.snapshot().activeSelections,
+      leasesBefore,
+      'lazy listing must not hold a capacityGuard selection lease'
+    );
+
+    const resolved = await muxRegistry.resolve(created[0]!);
+    assert.ok(resolved);
+    assert.equal(resolved.videoUrl, video.url);
+    assert.equal(resolved.audioUrl, ptAudio.url);
+    assert.ok(opened.includes(video.url!));
+    assert.ok(opened.includes(ptAudio.url!));
+    assert.equal(
+      capacityGuard.snapshot().activeSelections,
+      leasesBefore,
+      'selection lease must be released after lazy resolve completes'
+    );
   });
 });
 

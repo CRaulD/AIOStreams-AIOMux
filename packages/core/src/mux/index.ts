@@ -56,6 +56,7 @@ const logger = createLogger('mux');
 
 import {
   AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
+  AIOMUX_PROBE_CONCURRENCY_DEFAULT,
   DEFAULT_HLS_CACHE_MAX_BYTES,
   aiomuxClientOnly,
   envPositiveMs,
@@ -69,12 +70,16 @@ import {
   muxHlsPrefetch,
   muxHlsPrefetchAhead,
   muxHlsSyncWaitMs,
+  muxLazyProbeEnabled,
   muxMaxProbeCandidates,
+  muxProbeConcurrency,
+  muxSkipOpenOnCachedMediaInfo,
   streamMergeBestOfBothEnabled,
 } from './env.js';
 
 export {
   AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
+  AIOMUX_PROBE_CONCURRENCY_DEFAULT,
   DEFAULT_HLS_CACHE_MAX_BYTES,
   aiomuxClientOnly,
   envPositiveMs,
@@ -88,7 +93,10 @@ export {
   muxHlsPrefetch,
   muxHlsPrefetchAhead,
   muxHlsSyncWaitMs,
+  muxLazyProbeEnabled,
   muxMaxProbeCandidates,
+  muxProbeConcurrency,
+  muxSkipOpenOnCachedMediaInfo,
   streamMergeBestOfBothEnabled,
 };
 
@@ -103,7 +111,6 @@ const AUDIO_PROBE_TIMEOUT_MS = envPositiveMs('MUX_AUDIO_PROBE_TIMEOUT_MS', 5_000
 const OPEN_TIMEOUT_MS = envPositiveMs('MUX_OPEN_TIMEOUT_MS', 4_000);
 /** First video batch must finish well inside the ~15s selection deadline so Batch 2 can still confirm. */
 const FIRST_VIDEO_OPEN_TIMEOUT_MS = envPositiveMs('MUX_OPEN_TIMEOUT_MS', 4_000);
-const PROBE_CANDIDATES = 3;
 const MAX_AUDIO_INFLIGHT_PER_ORIGIN = 2;
 const VIDEO_PROBE_TIMEOUT_MS = envPositiveMs('MUX_VIDEO_PROBE_TIMEOUT_MS', 4_000);
 /** Grace for a better-ranked video candidate before a faster SDR sibling wins. */
@@ -142,7 +149,7 @@ const AUDIO_BEST_OF_BOTH_GRACE_MS = envPositiveMs(
 /** Best-of-both only: wait for the rest of a video batch after the first confirmation. */
 const VIDEO_BEST_OF_BOTH_BATCH_WAIT_MS = envPositiveMs(
   'MUX_VIDEO_BEST_OF_BOTH_BATCH_WAIT_MS',
-  600
+  2_500
 );
 
 /** The candidate's terminal state in a selection summary; naming it never re-ranks. */
@@ -1892,6 +1899,17 @@ async function probeOpenedFileMediaInfo(
  * probe caches instead of opening it again. Only a positive probed height
  * confirms a video and failures are never cached.
  */
+function canSkipOpenOnCachedMediaInfo(stream: ParsedStream): boolean {
+  return (
+    muxSkipOpenOnCachedMediaInfo() &&
+    stream.service?.cached === true &&
+    Boolean(stream.torrent?.infoHash?.trim()) &&
+    Boolean(stream.filename?.trim()) &&
+    Boolean(stream.url) &&
+    !/\.m3u8(\?|#|$)/i.test(stream.url!)
+  );
+}
+
 async function probeRealResolution(
   stream: ParsedStream,
   parentSignal?: AbortSignal,
@@ -1909,6 +1927,37 @@ async function probeRealResolution(
   let known = probeMediaInfoCache.get(url);
   const reuseCache =
     opened?.has(url) === true && (cached !== undefined || known !== undefined);
+  if (!reuseCache && canSkipOpenOnCachedMediaInfo(stream)) {
+    const cachedInfo =
+      known ??
+      (await storedProbeMediaInfo(stream, undefined, prefetchedMediaInfo));
+    if (cachedInfo) {
+      rememberBounded(
+        probeMediaInfoCache,
+        url,
+        cachedInfo,
+        MAX_PROBE_SNAPSHOTS
+      );
+      if (Number.isFinite(stream.size) && (stream.size ?? 0) > 0) {
+        rememberBounded(
+          probeFileSizeCache,
+          url,
+          stream.size!,
+          MAX_PROBE_SNAPSHOTS
+        );
+      }
+      const track = pickVideoTrack(cachedInfo);
+      const height = track ? track.height || null : 0;
+      if (height !== null && height > 0) {
+        rememberBounded(probeResolutionCache, url, height, MAX_PROBE_SNAPSHOTS);
+      }
+      mergeSnapshot(url, {
+        videoTracks: cachedInfo.tracks.filter((t) => t.type === 'video').length,
+        cached: true,
+      });
+      return height;
+    }
+  }
   const controller = new AbortController();
   const signal = parentSignal
     ? AbortSignal.any([controller.signal, parentSignal])
@@ -2413,11 +2462,12 @@ async function selectVideoWithProbe(
   const failures: CandidateFailure[] = [];
   const circuit = new ProbeOriginCircuit('video');
   const maxProbeCandidates = muxMaxProbeCandidates();
+  const probeConcurrency = muxProbeConcurrency();
   while (remaining.length > 0 && attempted < maxProbeCandidates) {
     throwIfSelectionAborted(signal, diag);
     const batch = circuit.take(
       remaining,
-      Math.min(PROBE_CANDIDATES, maxProbeCandidates - attempted)
+      Math.min(probeConcurrency, maxProbeCandidates - attempted)
     );
     const selected = new Set(batch);
     remaining = remaining.filter((stream) => !selected.has(stream));
@@ -2602,7 +2652,7 @@ async function selectVideoWithProbe(
         failures,
       };
     }
-    if (!reprioritized && (!preserveOrder || attempted >= PROBE_CANDIDATES * 2)) {
+    if (!reprioritized && (!preserveOrder || attempted >= probeConcurrency * 2)) {
       reprioritized = true;
       // Only 720/1080p triggers this stable partition of known <=1080p files.
       const shouldReprioritize = remaining.some((stream) => {
@@ -2660,11 +2710,12 @@ async function selectVideoWithProbeBestOfBoth(
   const failures: CandidateFailure[] = [];
   const circuit = new ProbeOriginCircuit('video');
   const maxProbeCandidates = muxMaxProbeCandidates();
+  const probeConcurrency = muxProbeConcurrency();
   while (remaining.length > 0 && attempted < maxProbeCandidates) {
     throwIfSelectionAborted(signal, diag);
     const batch = circuit.take(
       remaining,
-      Math.min(PROBE_CANDIDATES, maxProbeCandidates - attempted)
+      Math.min(probeConcurrency, maxProbeCandidates - attempted)
     );
     const selected = new Set(batch);
     for (let i = remaining.length - 1; i >= 0; i--) {
@@ -3650,6 +3701,38 @@ async function probeAudioTrackIndex(
   const reuseCache =
     opened?.has(url) === true &&
     (mediaInfo !== undefined || cached !== undefined);
+  if (!reuseCache && canSkipOpenOnCachedMediaInfo(stream)) {
+    const cachedInfo =
+      mediaInfo ??
+      (await storedProbeMediaInfo(stream, undefined, prefetchedMediaInfo));
+    if (cachedInfo) {
+      rememberBounded(
+        probeMediaInfoCache,
+        url,
+        cachedInfo,
+        MAX_PROBE_SNAPSHOTS
+      );
+      const selection = selectAudioTrack(
+        cachedInfo,
+        preferred,
+        trusted,
+        bestOfBoth,
+        filters,
+        stream
+      );
+      mergeAudioSnapshot(url, selection, { cached: true });
+      const result = selection.result;
+      if (result.hasAudio && result.index !== null) {
+        rememberBounded(
+          probeAudioTrackCache,
+          cacheKey,
+          result,
+          MAX_PROBE_SNAPSHOTS
+        );
+      }
+      return result;
+    }
+  }
   let input!: Awaited<ReturnType<typeof openProbedInput>>;
   const controller = new AbortController();
   const signal = parentSignal
@@ -4298,9 +4381,16 @@ async function selectMuxPairWithProbe(
       options.timeoutMs > VIDEO_PREFERENCE_GRACE_MS * 2)
       ? VIDEO_PREFERENCE_GRACE_MS
       : 0;
-  const prewarmController = options.parallelAudioPrewarm
-    ? new AbortController()
-    : undefined;
+  const probeConcurrency = muxProbeConcurrency();
+  const maxProbeCandidates = muxMaxProbeCandidates();
+  const topVideoHasTargetLang = Boolean(
+    ranked[0] &&
+      preferred.some((language) => hasTargetLanguage(ranked[0]!, language))
+  );
+  const prewarmController =
+    options.parallelAudioPrewarm && probeConcurrency > 1 && !topVideoHasTargetLang
+      ? new AbortController()
+      : undefined;
   const prewarmSignal =
     prewarmController && options.signal
       ? AbortSignal.any([prewarmController.signal, options.signal])
@@ -4310,7 +4400,7 @@ async function selectMuxPairWithProbe(
   if (prewarmController && audioRanked.length > 0) {
     const firstVideoUrls = new Set(
       ranked
-        .slice(0, PROBE_CANDIDATES)
+        .slice(0, probeConcurrency)
         .map((s) => s.url)
         .filter((u): u is string => Boolean(u))
     );
@@ -4371,9 +4461,9 @@ async function selectMuxPairWithProbe(
       const origin = candidate.url ? probeOrigin(candidate.url) : null;
       return origin !== null && isProbeOriginDeferred('audio', origin);
     };
-    // Prefer up to 4 distinct non-deferred origins (e.g. FenixFlix, FastCine, BestCine, ...)
-    // so reliable audio donors are already confirmed by the time video probing finishes.
-    const prewarmLimit = 4;
+    // Respect both probe concurrency and max probe candidates so prewarm never
+    // opens more audio donors than the configured cap.
+    const prewarmLimit = Math.min(probeConcurrency, maxProbeCandidates);
     for (const deferredPass of [false, true] as const) {
       if (prewarmCandidates.length >= prewarmLimit) break;
       for (const candidate of prewarmPool) {
@@ -4833,8 +4923,9 @@ async function selectMuxPairWithProbe(
 
   const audioChannelQuality = (s: ParsedStream): number => audioChannelsRank(s);
 
-  // Sliding-window audio pool: keep up to PROBE_CANDIDATES in flight, never more than
-  // MAX_AUDIO_INFLIGHT_PER_ORIGIN per origin. When a candidate fails, advance immediately.
+  // Sliding-window audio pool: keep up to AIOMUX_PROBE_CONCURRENCY in flight, never
+  // more than MAX_AUDIO_INFLIGHT_PER_ORIGIN per origin. When a candidate fails,
+  // advance immediately.
   const inFlight = new Map<ParsedStream, Promise<void>>();
   const inFlightOrigins = new Map<string, number>();
   const inFlightControllers = new Map<ParsedStream, AbortController>();
@@ -5089,7 +5180,8 @@ async function selectMuxPairWithProbe(
 
   const tryFill = () => {
     const maxProbeCandidates = muxMaxProbeCandidates();
-    while (inFlight.size < PROBE_CANDIDATES && audioCandidatesAttempted < maxProbeCandidates) {
+    const probeConcurrency = muxProbeConcurrency();
+    while (inFlight.size < probeConcurrency && audioCandidatesAttempted < maxProbeCandidates) {
       const isDeferredAudio = (s: ParsedStream) => {
         const o = s.url ? probeOrigin(s.url) : null;
         return o !== null && isProbeOriginDeferred('audio', o);

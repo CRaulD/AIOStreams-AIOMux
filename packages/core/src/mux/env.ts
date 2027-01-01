@@ -13,6 +13,9 @@ export const STREAM_MERGE_HLS_BACKGROUND_READRATE_BEST_OF_BOTH = 4;
 export const AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT = 9;
 const AIOMUX_MAX_PROBE_CANDIDATES_MIN = 1;
 const AIOMUX_MAX_PROBE_CANDIDATES_MAX = 12;
+export const AIOMUX_PROBE_CONCURRENCY_DEFAULT = 1;
+const AIOMUX_PROBE_CONCURRENCY_MIN = 1;
+const AIOMUX_PROBE_CONCURRENCY_MAX = 3;
 
 export function envPositiveMs(
   name: string,
@@ -197,4 +200,58 @@ export function muxMaxProbeCandidates(
     AIOMUX_MAX_PROBE_CANDIDATES_MAX,
     Math.max(AIOMUX_MAX_PROBE_CANDIDATES_MIN, value)
   );
+}
+
+/**
+ * Per-role probe concurrency (`AIOMUX_PROBE_CONCURRENCY`), clamped to `[1, 3]`
+ * with default `1` (sequential probing to avoid flooding debrid accounts).
+ */
+export function muxProbeConcurrency(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.AIOMUX_PROBE_CONCURRENCY?.trim();
+  if (!raw) return AIOMUX_PROBE_CONCURRENCY_DEFAULT;
+  if (!/^-?\d+$/.test(raw)) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid AIOMUX_PROBE_CONCURRENCY; using default'
+    );
+    return AIOMUX_PROBE_CONCURRENCY_DEFAULT;
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    logger.warn(
+      { value: '<invalid>' },
+      'invalid AIOMUX_PROBE_CONCURRENCY; using default'
+    );
+    return AIOMUX_PROBE_CONCURRENCY_DEFAULT;
+  }
+  return Math.min(
+    AIOMUX_PROBE_CONCURRENCY_MAX,
+    Math.max(AIOMUX_PROBE_CONCURRENCY_MIN, value)
+  );
+}
+
+/**
+ * Skip opening a cached torrent URL on listing when a trusted local ffprobe
+ * MediaInfo record already exists (`AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO`).
+ * Enabled by default; set to `0` or `false` to always revalidate via open().
+ */
+export function muxSkipOpenOnCachedMediaInfo(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const value = env.AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO?.trim().toLowerCase();
+  return value !== '0' && value !== 'false';
+}
+
+/**
+ * Opt-in lazy/on-click probing (`AIOMUX_LAZY_PROBE=1` or `true`).
+ * Emits pending AIOMux cards with zero listing-time probes and runs selection
+ * only when playback is requested. Disabled by default.
+ */
+export function muxLazyProbeEnabled(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const value = env.AIOMUX_LAZY_PROBE?.trim().toLowerCase();
+  return value === '1' || value === 'true';
 }

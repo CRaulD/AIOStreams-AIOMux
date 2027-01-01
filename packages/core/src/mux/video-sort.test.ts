@@ -461,6 +461,12 @@ describe('AIOMux video sort order', () => {
   });
 
   it('re-ranks post-probe with real size and ultrawide resolution in custom mode', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
     resetMuxProbeState();
     const urlA = 'https://postprobe-sort.test/a.mkv';
     const urlB = 'https://postprobe-sort.test/b.mkv';
