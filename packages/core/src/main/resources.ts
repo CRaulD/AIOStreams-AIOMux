@@ -20,10 +20,14 @@ import { resolveServiceWrappedStreams } from './serviceWrapper.js';
 import { resolveRemuxDbMediaInfo } from '../remuxdb/wrap.js';
 import { resolveStoredMediaInfo } from '../media-info/lookup.js';
 import {
+  STREAM_MERGE_LISTING_PROBE_CONCURRENCY,
+  applyStreamMergeDeferredCards,
+  createStreamMergeDeferredCards,
   injectStreamMergePresetStreams,
   injectStreamMergeStreams,
   orderStreamMergeCards,
   streamMergeListWaitBudgetMs,
+  type StreamMergeDeferredCards,
 } from '../mux/inject.js';
 import { muxRegistry, streamMergeBestOfBothEnabled } from '../mux/index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from '../mux/hls-session.js';
@@ -333,7 +337,9 @@ export async function processStreams(
   refreshStreams?: () => Promise<ParsedStream[]>,
   streamMergeWaitBudgetMs?: number,
   /** Structural donors hidden from the visible list (AIOMux independent pool). */
-  hiddenMergeDonors?: ParsedStream[]
+  hiddenMergeDonors?: ParsedStream[],
+  /** Bounded parallel probe concurrency for listing-time AIOMux selection. */
+  probeConcurrency?: number
 ): Promise<{
   streams: ParsedStream[];
   errors: AIOStreamsError[];
@@ -357,6 +363,7 @@ export async function processStreams(
   let hiddenDonors: ParsedStream[] = [];
   let errors: AIOStreamsError[] = [];
   let presetCardOrder: { pinToTop: boolean; onlyMerged: boolean } | undefined;
+  let deferredCards: StreamMergeDeferredCards | undefined;
 
   let metaFilterMs = 0;
   let serviceWrapMs = 0;
@@ -438,6 +445,7 @@ export async function processStreams(
   ) {
     const streamMerge = ctx.userData.streamMerge;
     const bestOfBoth = streamMergeBestOfBothEnabled();
+    deferredCards = createStreamMergeDeferredCards();
     if (bestOfBoth && hiddenMergeDonors && hiddenMergeDonors.length > 0) {
       try {
         let hidden = await ctx.filterer.filterBlocklisted(hiddenMergeDonors, {
@@ -530,6 +538,8 @@ export async function processStreams(
             userData: ctx.userData,
             mediaType: mergeMediaType,
             refreshStreams,
+            probeConcurrency,
+            deferredCards,
           }
         );
         presetCardOrder = {
@@ -574,6 +584,8 @@ export async function processStreams(
             userScope: userScopeKey(ctx.userData),
             userData: ctx.userData,
             mediaType: mergeMediaType,
+            probeConcurrency,
+            deferredCards,
           }
         );
       }
@@ -729,6 +741,11 @@ export async function processStreams(
     finalStreams = streamsWithExternalDownloads;
   }
 
+  // Last synchronous check: a selection that timed out on the list wait may
+  // have confirmed while sorting/filtering/proxying; swap the diagnostic card
+  // for the real HLS card instead of dropping it from this first response.
+  finalStreams = applyStreamMergeDeferredCards(finalStreams, deferredCards);
+
   return {
     streams: finalStreams,
     hiddenDonors,
@@ -747,6 +764,50 @@ export async function processStreams(
       selMs,
     },
   };
+}
+
+/**
+ * Lightweight donor refresh for AIOMux selection: fetches addon candidates and
+ * runs only the candidate pipeline the merge pool needs (service wrap, basic
+ * filters, dedup, precompute and sorter) without Stream Merge injection,
+ * session creation, precache/preload side effects, statistics or pipeline
+ * caching. A nested full getStreams() here would start extra HLS sessions and
+ * probe batches for the same list request.
+ */
+export async function getMergeDonorStreams(
+  ctx: AIOStreamsContext,
+  id: string,
+  type: string
+): Promise<ParsedStream[]> {
+  const supportedAddons = getAddonsForResource(ctx, 'stream', type, id);
+  if (supportedAddons.length === 0) return [];
+  const context = await StreamContext.create(type, id, ctx.userData);
+  const { streams } = await ctx.fetcher.fetch(supportedAddons, context);
+  let processedStreams = streams;
+  const preServiceWrapIds = new Set(processedStreams.map((s) => s.id));
+  const resolvedResults = await resolveServiceWrappedStreams(
+    processedStreams,
+    context,
+    ctx.userData,
+    ctx.addons
+  );
+  processedStreams = resolvedResults.streams;
+  if (resolvedResults.hasNewStreams) {
+    const added = processedStreams.filter(
+      (stream) => !preServiceWrapIds.has(stream.id)
+    );
+    await resolveStoredMediaInfo(added, context);
+    await resolveRemuxDbMediaInfo(added, context, ctx.userData);
+    processedStreams = await ctx.filterer.filter(processedStreams, context);
+    processedStreams = await ctx.filterer.filterBlocklisted(processedStreams);
+    processedStreams = await ctx.deduplicator.deduplicate(processedStreams);
+    await ctx.precomputer.precomputePreferred(
+      processedStreams,
+      context,
+      preServiceWrapIds
+    );
+  }
+  return ctx.sorter.sort(processedStreams, context);
 }
 
 async function precacheNextEpisode(
@@ -1074,7 +1135,8 @@ export async function getStreams(
       : undefined,
     refreshStreams,
     streamMergeWaitBudgetMs,
-    hiddenStreams
+    hiddenStreams,
+    preCaching ? undefined : STREAM_MERGE_LISTING_PROBE_CONCURRENCY
   );
   let finalStreams = processResults.streams;
   const pipelineTimings = processResults.timings;

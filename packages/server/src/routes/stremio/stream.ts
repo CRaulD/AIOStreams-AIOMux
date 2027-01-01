@@ -61,13 +61,7 @@ router.get(
         id,
         type,
         false,
-        async () => {
-          const refreshed = await aiostreams.getStreams(id, type);
-          return [
-            ...(refreshed.data?.streams ?? []),
-            ...aiostreams.getHiddenMergeDonors(type, id),
-          ];
-        }
+        () => aiostreams.getMergeDonorStreams(id, type)
       );
       const streamContext = aiostreams.getStreamContext();
 

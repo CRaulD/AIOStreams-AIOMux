@@ -426,6 +426,41 @@ export function buildClientMergeStream(
 }
 
 /** Merge-scoped options on top of the positional arguments kept for callers. */
+/**
+ * Per-request hook for a second chance after the list wait expires: when the
+ * background selection confirms a pair while the outer response is still
+ * assembling, these tasks upgrade the timeout diagnostic (or append the card)
+ * without restarting selection.
+ */
+export interface StreamMergeDeferredCards {
+  tasks: Array<(streams: ParsedStream[]) => ParsedStream[]>;
+}
+
+export function createStreamMergeDeferredCards(): StreamMergeDeferredCards {
+  return { tasks: [] };
+}
+
+export function applyStreamMergeDeferredCards(
+  streams: ParsedStream[],
+  deferred: StreamMergeDeferredCards | undefined
+): ParsedStream[] {
+  if (!deferred || deferred.tasks.length === 0) return streams;
+  let current = streams;
+  for (const task of deferred.tasks) {
+    try {
+      current = task(current);
+    } catch (error) {
+      logger.warn(
+        {
+          err: error instanceof Error ? error.message : String(error),
+        },
+        'Stream Merge second-chance card upgrade failed'
+      );
+    }
+  }
+  return current;
+}
+
 export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   /** Expose only the injected merge stream, not the donor candidates. */
   onlyMerged?: boolean;
@@ -447,6 +482,10 @@ export interface StreamMergeInjectionOptions extends StreamMergePoolOptions {
   mediaType?: 'movie' | 'series' | 'anime';
   /** Override the background selection deadline (tests only). */
   selectionTimeoutMs?: number;
+  /** Per-role probe concurrency for listing-time selection (ignored for lazy playback). */
+  probeConcurrency?: number;
+  /** Collects second-chance upgrades for selections that time out on the list wait. */
+  deferredCards?: StreamMergeDeferredCards;
 }
 
 /** How long a playback request waits for a pending selection before a retryable 504. */
@@ -460,6 +499,12 @@ const SELECTION_WORK_GRACE_MS = 1_000;
 export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 20_000;
 export const STREAM_MERGE_LIST_MIN_WAIT_MS = 6_000;
 export const STREAM_MERGE_LIST_MAX_WAIT_MS = 12_000;
+/**
+ * Bounded per-role parallelism for listing-time selection so a cold first
+ * load fits the list wait budget. Playback and background flows keep the
+ * configured AIOMUX_PROBE_CONCURRENCY default (1).
+ */
+export const STREAM_MERGE_LISTING_PROBE_CONCURRENCY = 3;
 const SELECTION_REUSE_TTL_MS = 45_000;
 const SELECTION_RETRY_DELAY_MS = 1_000;
 /** Only retry a null selection that failed fast; a near-deadline failure is a real miss. */
@@ -1046,6 +1091,9 @@ export async function injectStreamMergeStreams(
         : candidates;
       const pair = await selectMuxPairAsync(refreshedCandidates, {
         ...selectionOptions,
+        ...(options.probeConcurrency !== undefined
+          ? { probeConcurrency: options.probeConcurrency }
+          : {}),
         timeoutMs: 15_000,
         parallelAudioPrewarm: true,
         preferSmallestDonor: true,
@@ -1147,6 +1195,9 @@ export async function injectStreamMergeStreams(
         const selectFrom = (candidates: ParsedStream[]) =>
           selectMuxPairAsync(candidates, {
             ...selectionOptions,
+            ...(options.probeConcurrency !== undefined && !lazyProbe
+              ? { probeConcurrency: options.probeConcurrency }
+              : {}),
             timeoutMs: workTimeoutMs,
             waitBudgetMs: options.waitBudgetMs,
             parallelAudioPrewarm: true,
@@ -1352,6 +1403,52 @@ export async function injectStreamMergeStreams(
       },
       'Stream Merge list wait budget elapsed without a confirmed pair, skipping injection while selection continues in background'
     );
+    // Second chance: if the background selection confirms the pair while the
+    // outer response is still being assembled, append the confirmed card then.
+    if (options.deferredCards) {
+      const deferredEntry = reuseEntry;
+      options.deferredCards.tasks.push((current) => {
+        const resolvedPair = deferredEntry.selectedPair;
+        if (!resolvedPair || !muxRegistry.peek(sessionId)) return current;
+        if (resolvedPair.video.url === resolvedPair.audio.url) {
+          if (!pinToTop) return current;
+          return current.map((stream) =>
+            stream.id === resolvedPair.video.id
+              ? {
+                  ...stream,
+                  addon: { ...stream.addon, pinPosition: 'top' as const },
+                }
+              : stream
+          );
+        }
+        const confirmed = buildServerOrHlsMergeStream(
+          resolvedPair.video,
+          sessionId,
+          baseUrl,
+          label,
+          mode,
+          pinToTop,
+          resolvedPair.audio,
+          resolvedPair.audioTrack
+        );
+        if (current.some((stream) => stream.id === confirmed.id)) {
+          return current;
+        }
+        logger.info(
+          {
+            sessionId,
+            language: label,
+            languages: preferred,
+            videoFilename: resolvedPair.video.filename,
+            audioFilename: resolvedPair.audio.filename,
+          },
+          'injecting confirmed Stream Merge stream on second chance'
+        );
+        warmConfirmedHlsSession(baseUrl, sessionId);
+        if (options.onlyMerged) return [confirmed];
+        return pinToTop ? [confirmed, ...current] : [...current, confirmed];
+      });
+    }
     // Option A: never emit an unconfirmed pending HLS card that can fail with
     // 502 on click (e.g. when no target-language audio exists). The background
     // selection stays in selectionReuseCache so a quick refresh gets it immediately.
@@ -1419,6 +1516,10 @@ export interface StreamMergePresetInjectionOptions {
   refreshStreams?: () => Promise<ParsedStream[]>;
   /** Override the background selection deadline (tests only). */
   selectionTimeoutMs?: number;
+  /** Per-role probe concurrency for listing-time selection (ignored for lazy playback). */
+  probeConcurrency?: number;
+  /** Collects second-chance upgrades for selections that time out on the list wait. */
+  deferredCards?: StreamMergeDeferredCards;
 }
 
 type PresetCardOutcome =
@@ -1627,6 +1728,9 @@ export async function injectStreamMergePresetStreams(
           : baseCandidates;
         const pair = await selectMuxPairAsync(refreshedCandidates, {
           ...selectionOptions,
+          ...(options.probeConcurrency !== undefined
+            ? { probeConcurrency: options.probeConcurrency }
+            : {}),
           timeoutMs: options.selectionTimeoutMs ?? 15_000,
           parallelAudioPrewarm: true,
           preferSmallestDonor: true,
@@ -1813,6 +1917,9 @@ export async function injectStreamMergePresetStreams(
               const selectFrom = (candidates: ParsedStream[]) =>
                 selectMuxPairAsync(candidates, {
                   ...selectionOptions,
+                  ...(options.probeConcurrency !== undefined && !lazyProbe
+                    ? { probeConcurrency: options.probeConcurrency }
+                    : {}),
                   timeoutMs: workTimeoutMs,
                   waitBudgetMs: options.waitBudgetMs,
                   parallelAudioPrewarm: true,
@@ -2080,7 +2187,107 @@ export async function injectStreamMergePresetStreams(
         },
         'Stream Merge preset list wait budget elapsed without a confirmed pair, skipping injection while selection continues in background'
       );
-      return diagnosticOutcome('selection_timeout');
+      const timeoutOutcome = diagnosticOutcome('selection_timeout');
+      if (options.deferredCards) {
+        const deferredEntry = reuseEntry;
+        const deferredDiagnostic =
+          timeoutOutcome?.kind === 'diagnostic'
+            ? timeoutOutcome.card
+            : undefined;
+        options.deferredCards.tasks.push((current) => {
+          const resolvedPair = deferredEntry.selectedPair;
+          if (!resolvedPair || !muxRegistry.peek(sessionId)) return current;
+          const selfAudio =
+            resolvedPair.video.url !== undefined &&
+            resolvedPair.video.url === resolvedPair.audio.url;
+          if (directSelfAudio && selfAudio) {
+            const directCard = buildDirectMergeStream(
+              resolvedPair.video,
+              label,
+              pinToTop,
+              resolvedPair.audioTrack,
+              card
+            );
+            deferredEntry.directOnly = true;
+            muxRegistry.discard(sessionId);
+            const diagnosticIndex = deferredDiagnostic
+              ? current.indexOf(deferredDiagnostic)
+              : -1;
+            const withoutDiagnostic =
+              diagnosticIndex >= 0
+                ? current.filter(
+                    (stream) => stream !== deferredDiagnostic
+                  )
+                : current;
+            const duplicateDirect = withoutDiagnostic.some(
+              (stream) =>
+                stream.indexer === 'streammerge' &&
+                stream.url === directCard.url
+            );
+            if (duplicateDirect) return withoutDiagnostic;
+            if (diagnosticIndex >= 0) {
+              const next = current.slice();
+              next[diagnosticIndex] = directCard;
+              return next;
+            }
+            logger.info(
+              {
+                sessionId,
+                presetId: preset.id,
+                presetName: preset.name,
+                language: label,
+                videoFilename: resolvedPair.video.filename,
+                directFile: true,
+              },
+              'injecting direct Stream Merge preset stream on second chance'
+            );
+            return orderStreamMergeCards(
+              [...withoutDiagnostic, directCard],
+              { pinToTop, onlyMerged }
+            );
+          }
+          const confirmed = buildServerOrHlsMergeStream(
+            resolvedPair.video,
+            sessionId,
+            baseUrl,
+            label,
+            mode,
+            pinToTop,
+            resolvedPair.audio,
+            resolvedPair.audioTrack,
+            card
+          );
+          if (current.some((stream) => stream.id === confirmed.id)) {
+            return current;
+          }
+          logger.info(
+            {
+              sessionId,
+              presetId: preset.id,
+              presetName: preset.name,
+              language: label,
+              videoFilename: resolvedPair.video.filename,
+              audioFilename: resolvedPair.audio.filename,
+            },
+            'injecting confirmed Stream Merge preset stream on second chance'
+          );
+          warmConfirmedHlsSession(baseUrl, sessionId, hls.prefetch);
+          const diagnosticIndex = deferredDiagnostic
+            ? current.indexOf(deferredDiagnostic)
+            : -1;
+          if (diagnosticIndex >= 0) {
+            const next = current.slice();
+            next[diagnosticIndex] = confirmed;
+            return next;
+          }
+          const next = [...current, confirmed];
+          return orderStreamMergeCards(next, {
+            pinToTop,
+            onlyMerged,
+          });
+        });
+      }
+      return timeoutOutcome;
     }
 
     logger.info(

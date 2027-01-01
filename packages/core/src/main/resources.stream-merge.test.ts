@@ -8,17 +8,18 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import '../index.js';
-import { processStreams } from './resources.js';
+import { getMergeDonorStreams, processStreams } from './resources.js';
 import type { AIOStreamsContext } from './types.js';
 import {
   StreamMergeSchema,
   type ParsedStream,
   type UserData,
 } from '../db/schemas.js';
-import type { StreamContext } from '../streams/index.js';
+import { StreamContext } from '../streams/index.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
 import {
+  STREAM_MERGE_LISTING_PROBE_CONCURRENCY,
   injectMuxStreams,
   injectStreamMergeStreams,
   shouldInjectLegacyMux,
@@ -140,6 +141,10 @@ async function runPipeline(
     sort?: (streams: ParsedStream[]) => ParsedStream[];
     refreshStreams?: () => Promise<ParsedStream[]>;
     hiddenDonors?: ParsedStream[];
+    probeConcurrency?: number;
+    proxify?: (
+      streams: ParsedStream[]
+    ) => Promise<{ streams: ParsedStream[]; error?: string }>;
     filterBlocklisted?: (
       streams: ParsedStream[],
       options?: { recordStatistics?: boolean }
@@ -173,7 +178,9 @@ async function runPipeline(
     },
     limiter: { limit: async (value: ParsedStream[]) => value },
     proxifier: {
-      proxify: async (value: ParsedStream[]) => ({ streams: value }),
+      proxify:
+        options.proxify ??
+        (async (value: ParsedStream[]) => ({ streams: value })),
     },
   } as unknown as AIOStreamsContext;
   const context = { type: 'movie', id: 'tt1234567' } as StreamContext;
@@ -185,7 +192,8 @@ async function runPipeline(
     undefined,
     options.refreshStreams,
     streamMergeListWaitBudgetMs(streamMerge, 0),
-    options.hiddenDonors
+    options.hiddenDonors,
+    options.probeConcurrency
   );
   assert.ok(sortedStreams);
   return { result, sortedStreams };
@@ -1145,6 +1153,95 @@ describe('Stream Merge pipeline', () => {
     });
     assert.equal(findMerge(sortedStreams)?.filename, web.filename);
   });
+
+  it('uses bounded listing probe concurrency even when the env default stays sequential', async (t) => {
+    setServerGate(t, true);
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    delete process.env.AIOMUX_PROBE_CONCURRENCY;
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
+    const base = 'https://listing-concurrency.test';
+    const videos = ['2160p', '1440p', '1080p', '720p'].map((resolution) =>
+      makeStream({
+        url: `${base}/${resolution}.mkv`,
+        filename: `Movie.${resolution}.mkv`,
+        parsedFile: parsedFile({ resolution }),
+      })
+    );
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio-pt.mkv`;
+    const videoUrls = new Set(videos.map((video) => video.url));
+    let releaseVideoProbe!: () => void;
+    const videoGate = new Promise<void>((resolve) => {
+      releaseVideoProbe = resolve;
+    });
+    let threeVideosOpenedBeforeRelease = false;
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      if (opened.filter((openedUrl) => videoUrls.has(openedUrl)).length >= STREAM_MERGE_LISTING_PROBE_CONCURRENCY) {
+        threeVideosOpenedBeforeRelease = true;
+        releaseVideoProbe();
+      }
+      return {
+        file: {
+          size: 1_048_576,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+      if (url === videos[0]!.url) {
+        await Promise.race([
+          videoGate,
+          new Promise<void>((resolve) => setTimeout(resolve, 900)),
+        ]);
+        return {
+          chapters: false,
+          tracks: [{ type: 'video', index: 0, width: 3840, height: 2160 }],
+        };
+      }
+      if (videoUrls.has(url)) {
+        return {
+          chapters: false,
+          tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+        };
+      }
+      return {
+        chapters: false,
+        tracks: [
+          {
+            type: 'audio',
+            index: 0,
+            language: 'por',
+            codec: 'aac',
+            channels: 2,
+          },
+        ],
+      };
+    });
+
+    const started = Date.now();
+    const { result } = await runPipeline([...videos, audio], { enabled: true }, {
+      probeConcurrency: STREAM_MERGE_LISTING_PROBE_CONCURRENCY,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(threeVideosOpenedBeforeRelease, true);
+    assert.ok(
+      elapsed < 900,
+      `listing selection should overlap the first ${STREAM_MERGE_LISTING_PROBE_CONCURRENCY} probes (${elapsed}ms)`
+    );
+    assert.equal(
+      opened.filter((url) => videoUrls.has(url)).length,
+      STREAM_MERGE_LISTING_PROBE_CONCURRENCY,
+      'only the first bounded video batch should open before settling'
+    );
+    assert.ok(findMerge(result.streams));
+  });
 });
 
 describe('Stream Merge HLS list wait (Fase B)', () => {
@@ -1240,6 +1337,108 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     // Continuation, not restart: each origin was opened exactly once.
     assert.equal(opened.filter((url) => url === video.url).length, 1);
     assert.equal(opened.filter((url) => url === audio.url).length, 1);
+  });
+
+  it('adds a second-chance HLS card when the pair confirms during response assembly', async (t) => {
+    setServerGate(t, true);
+    const prevWait = process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
+    const prevLazy = process.env.AIOMUX_LAZY_PROBE;
+    const prevGuard = process.env.AIOMUX_GUARD_ENABLED;
+    const prevBest = process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = '30';
+    delete process.env.AIOMUX_LAZY_PROBE;
+    process.env.AIOMUX_GUARD_ENABLED = '0';
+    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    t.after(() => {
+      if (prevWait === undefined) delete process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
+      else process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = prevWait;
+      if (prevLazy === undefined) delete process.env.AIOMUX_LAZY_PROBE;
+      else process.env.AIOMUX_LAZY_PROBE = prevLazy;
+      if (prevGuard === undefined) delete process.env.AIOMUX_GUARD_ENABLED;
+      else process.env.AIOMUX_GUARD_ENABLED = prevGuard;
+      if (prevBest === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      else process.env.STREAM_MERGE_BEST_OF_BOTH = prevBest;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      await gate;
+      return {
+        file: {
+          size: 1_048_576,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.endsWith('/video.mkv')
+        ? {
+            chapters: false,
+            tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+          }
+        : {
+            chapters: false,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+              },
+            ],
+          }
+    );
+    const base = 'https://second-chance-assembly.test';
+    const video = makeStream({ url: `${base}/video.mkv` });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = `${base}/audio.mkv`;
+    const sessions = (
+      muxRegistry as unknown as { sessions: Map<string, unknown> }
+    ).sessions;
+    const before = new Set(sessions.keys());
+    let lateSessionId: string | undefined;
+    const started = Date.now();
+    const { result } = await runPipeline(
+      [video, audio],
+      { enabled: true, mode: 'hls' },
+      {
+        proxify: async (streams) => {
+          const created = [...sessions.keys()].find((id) => !before.has(id));
+          assert.ok(created, 'the list timeout keeps one pending session');
+          lateSessionId = created;
+          assert.equal(
+            streams.some((stream) => stream.indexer === 'streammerge'),
+            false,
+            'no card existed at the wait timeout'
+          );
+          release();
+          const resolved = await muxRegistry.resolve(created);
+          assert.ok(resolved);
+          return { streams };
+        },
+      }
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 2_000, `expected a fast second-chance upgrade (${elapsed}ms)`);
+    assert.ok(lateSessionId);
+    const cards = result.streams.filter(
+      (stream) => stream.indexer === 'streammerge'
+    );
+    assert.equal(cards.length, 1, 'the second-chance card is added exactly once');
+    const card = cards[0]!;
+    assert.equal(card.id, `stream-merge-${lateSessionId}`);
+    assert.equal(
+      card.url,
+      `http://localhost:3000/mux/${lateSessionId}/index.m3u8`
+    );
+    assert.equal(card.streamMergeOrigin?.mode, 'confirmed');
+    assert.equal(card.streamMergeOrigin?.video?.filename, video.filename);
+    assert.equal(card.streamMergeOrigin?.audio?.filename, audio.filename);
   });
 
   it('skips injection when the winning video already carries the target language', async (t) => {
@@ -2210,6 +2409,83 @@ describe('AIOMux presets pipeline', () => {
     assert.equal(sessions[0]?.streamMerge?.hls.syncWaitMs, 12_000);
     assert.equal(sessions[1]?.streamMerge?.hls.profile, 'eco');
     assert.equal(sessions[1]?.streamMerge?.hls.syncWaitMs, 6_000);
+  });
+});
+
+describe('AIOMux lightweight donor refresh', () => {
+  it('fetches and sorts donors without Stream Merge injection, sessions or probes', async (t) => {
+    setServerGate(t, true);
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      throw new Error('donor refresh must not probe');
+    });
+    const video = makeStream({ url: 'https://refresh-donor.test/video.mkv' });
+    const audio = port1Audio('Portuguese', 'por');
+    audio.url = 'https://refresh-donor.test/audio.mkv';
+    const sessions = (
+      muxRegistry as unknown as { sessions: Map<string, unknown> }
+    ).sessions;
+    const sessionsBefore = new Set(sessions.keys());
+    let fetched = 0;
+    t.mock.method(
+      StreamContext,
+      'create',
+      async () =>
+        ({
+          type: 'movie',
+          id: 'tt7654321',
+          userData: {},
+        }) as unknown as StreamContext
+    );
+    const ctx = {
+      userData: {
+        preferredLanguages: ['Portuguese'],
+        streamMerge: { enabled: true },
+      } as UserData,
+      addons: [video.addon],
+      supportedResources: {
+        [video.addon.instanceId]: [
+          { name: 'stream', types: ['movie'], idPrefixes: ['tt'] },
+        ],
+      },
+      fetcher: {
+        fetch: async () => {
+          fetched += 1;
+          return {
+            streams: [video, audio],
+            hiddenStreams: [],
+            errors: [],
+            statistics: [],
+            dispositions: new Map(),
+            mediaInfoMs: 0,
+          };
+        },
+      },
+      filterer: {
+        filter: async (value: ParsedStream[]) => value,
+        filterBlocklisted: async (value: ParsedStream[]) => value,
+      },
+      deduplicator: { deduplicate: async (value: ParsedStream[]) => value },
+      precomputer: { precomputePreferred: async () => undefined },
+      sorter: {
+        sort: async (value: ParsedStream[]) => value.slice().reverse(),
+      },
+    } as unknown as AIOStreamsContext;
+
+    const donors = await getMergeDonorStreams(ctx, 'tt7654321', 'movie');
+    assert.equal(fetched, 1);
+    assert.deepEqual(
+      donors.map((stream) => stream.id),
+      [audio.id, video.id],
+      'returns the sorter-ordered donor pool'
+    );
+    assert.deepEqual(opened, [], 'no probe starts during a donor refresh');
+    assert.deepEqual(
+      [...sessions.keys()],
+      [...sessionsBefore],
+      'no HLS/mux session is created by a donor refresh'
+    );
   });
 });
 

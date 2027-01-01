@@ -31,6 +31,7 @@ import {
   getStreams as _getStreams,
   getMeta as _getMeta,
   getMetaCandidates,
+  getMergeDonorStreams as _getMergeDonorStreams,
   getSubtitles as _getSubtitles,
   getAddonCatalog as _getAddonCatalog,
 } from './resources.js';
@@ -107,6 +108,18 @@ export class AIOStreams {
   /** Internal AIOMux refresh pool; never returned in the public streams response. */
   public getHiddenMergeDonors(type: string, id: string): ParsedStream[] {
     return this.hiddenMergeDonors.get(`${type}:${id}`) ?? [];
+  }
+
+  /**
+   * Lightweight AIOMux donor refresh for a list selection. Returns fresh donor
+   * candidates without re-running Stream Merge injection, precache/preload,
+   * HLS session creation or response assembly.
+   */
+  public async getMergeDonorStreams(
+    id: string,
+    type: string
+  ): Promise<ParsedStream[]> {
+    return _getMergeDonorStreams(this.ctx, id, type);
   }
 
   public async getCatalog(type: string, id: string, extras?: string) {

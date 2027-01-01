@@ -57,6 +57,7 @@ const logger = createLogger('mux');
 import {
   AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
   AIOMUX_PROBE_CONCURRENCY_DEFAULT,
+  AIOMUX_PROBE_CONCURRENCY_MAX,
   DEFAULT_HLS_CACHE_MAX_BYTES,
   aiomuxClientOnly,
   envPositiveMs,
@@ -80,6 +81,7 @@ import {
 export {
   AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
   AIOMUX_PROBE_CONCURRENCY_DEFAULT,
+  AIOMUX_PROBE_CONCURRENCY_MAX,
   DEFAULT_HLS_CACHE_MAX_BYTES,
   aiomuxClientOnly,
   envPositiveMs,
@@ -2445,7 +2447,8 @@ async function selectVideoWithProbe(
   preferenceGraceMs = 0,
   preserveOrder = false,
   deadlineAt?: number,
-  prefetchedMediaInfo?: ReadonlyMap<string, MediaInfoRecord>
+  prefetchedMediaInfo?: ReadonlyMap<string, MediaInfoRecord>,
+  probeConcurrencyOverride?: number
 ): Promise<{
   video: ParsedStream | undefined;
   attempted: number;
@@ -2462,7 +2465,7 @@ async function selectVideoWithProbe(
   const failures: CandidateFailure[] = [];
   const circuit = new ProbeOriginCircuit('video');
   const maxProbeCandidates = muxMaxProbeCandidates();
-  const probeConcurrency = muxProbeConcurrency();
+  const probeConcurrency = probeConcurrencyOverride ?? muxProbeConcurrency();
   while (remaining.length > 0 && attempted < maxProbeCandidates) {
     throwIfSelectionAborted(signal, diag);
     const batch = circuit.take(
@@ -2695,6 +2698,7 @@ async function selectVideoWithProbeBestOfBoth(
     maxBitrateMbps?: number;
     streamTypes?: string[];
     videoSort?: StreamMergeVideoSortConfig;
+    probeConcurrency?: number;
   }
 ): Promise<{
   video: ParsedStream | undefined;
@@ -2710,7 +2714,8 @@ async function selectVideoWithProbeBestOfBoth(
   const failures: CandidateFailure[] = [];
   const circuit = new ProbeOriginCircuit('video');
   const maxProbeCandidates = muxMaxProbeCandidates();
-  const probeConcurrency = muxProbeConcurrency();
+  const probeConcurrency =
+    resolutionBounds?.probeConcurrency ?? muxProbeConcurrency();
   while (remaining.length > 0 && attempted < maxProbeCandidates) {
     throwIfSelectionAborted(signal, diag);
     const batch = circuit.take(
@@ -4049,6 +4054,8 @@ export interface StreamMergeOptions extends StreamMergePoolOptions {
   includeOriginalAudio?: boolean;
   /** Start probing up to 3 plausible target-language audio candidates while video probes run. */
   parallelAudioPrewarm?: boolean;
+  /** Per-role probe concurrency override for listing-time selection (clamped to [1, 3]). */
+  probeConcurrency?: number;
   /** List-wait budget (ms) so selection can settle early instead of missing the first response. */
   waitBudgetMs?: number;
   /** Requested metadata titles (original + aliases) used by the title guard. */
@@ -4224,6 +4231,17 @@ function collectBackupAudios(
   return [...diffOrigin, ...sameOrigin].slice(0, 2);
 }
 
+function selectionProbeConcurrency(options: StreamMergeOptions): number {
+  const override = options.probeConcurrency;
+  if (override === undefined || !Number.isFinite(override)) {
+    return muxProbeConcurrency();
+  }
+  return Math.min(
+    AIOMUX_PROBE_CONCURRENCY_MAX,
+    Math.max(1, Math.trunc(override))
+  );
+}
+
 async function selectMuxPairWithProbe(
   streams: ParsedStream[],
   options: InternalStreamMergeOptions,
@@ -4381,7 +4399,7 @@ async function selectMuxPairWithProbe(
       options.timeoutMs > VIDEO_PREFERENCE_GRACE_MS * 2)
       ? VIDEO_PREFERENCE_GRACE_MS
       : 0;
-  const probeConcurrency = muxProbeConcurrency();
+  const probeConcurrency = selectionProbeConcurrency(options);
   const maxProbeCandidates = muxMaxProbeCandidates();
   const topVideoHasTargetLang = Boolean(
     ranked[0] &&
@@ -4577,6 +4595,7 @@ async function selectMuxPairWithProbe(
         maxBitrateMbps: options.maxBitrateMbps,
         streamTypes: options.streamTypes,
         videoSort: options.videoSort,
+        probeConcurrency,
       }
     );
   } else {
@@ -4588,7 +4607,8 @@ async function selectMuxPairWithProbe(
       videoGraceMs,
       Boolean(options.preserveVideoOrder),
       selectionDeadlineAt,
-      prefetchedMediaInfo
+      prefetchedMediaInfo,
+      probeConcurrency
     );
   }
   const {
@@ -5180,7 +5200,6 @@ async function selectMuxPairWithProbe(
 
   const tryFill = () => {
     const maxProbeCandidates = muxMaxProbeCandidates();
-    const probeConcurrency = muxProbeConcurrency();
     while (inFlight.size < probeConcurrency && audioCandidatesAttempted < maxProbeCandidates) {
       const isDeferredAudio = (s: ParsedStream) => {
         const o = s.url ? probeOrigin(s.url) : null;

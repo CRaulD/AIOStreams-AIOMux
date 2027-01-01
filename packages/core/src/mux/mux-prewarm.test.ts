@@ -445,4 +445,76 @@ describe('mux prewarm', () => {
     assert.equal(pair.audio.url, v1.url);
     assert.deepEqual(opened, [v1.url!]);
   });
+
+  it('honors a per-selection probeConcurrency override while the env default stays sequential', async (t) => {
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    delete process.env.AIOMUX_PROBE_CONCURRENCY;
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
+    const v1 = stream('https://v.override.test/v1.mkv', '2160p');
+    const v2 = stream('https://v.override.test/v2.mkv', '1440p');
+    const v3 = stream('https://v.override.test/v3.mkv', '1080p');
+    const v4 = stream('https://v.override.test/v4.mkv', '720p');
+    const a1 = stream('https://a.override.test/a1.mkv', '480p', true);
+    const opened: string[] = [];
+    let releaseVideo!: () => void;
+    const videoGate = new Promise<void>((resolve) => {
+      releaseVideo = resolve;
+    });
+    let threeVideosOpened = false;
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      if (
+        opened.includes(v1.url!) &&
+        opened.includes(v2.url!) &&
+        opened.includes(v3.url!) &&
+        !threeVideosOpened
+      ) {
+        threeVideosOpened = true;
+        releaseVideo();
+      }
+      return {
+        file: {
+          size: 32 * 1024 * 1024,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) => {
+      if (url === v1.url) {
+        await Promise.race([
+          videoGate,
+          new Promise<void>((resolve) => setTimeout(resolve, 900)),
+        ]);
+        return media(true);
+      }
+      if (url === a1.url) return media(false, 'por');
+      return media(false);
+    });
+
+    const started = Date.now();
+    const pair = await selectMuxPairAsync([v1, v2, v3, v4, a1], {
+      parallelAudioPrewarm: true,
+      probeConcurrency: 3,
+    });
+    const elapsed = Date.now() - started;
+    assert.ok(pair);
+    assert.equal(pair.video.url, v1.url);
+    assert.equal(pair.audio.url, a1.url);
+    assert.equal(
+      threeVideosOpened,
+      true,
+      'override should start three video probes concurrently'
+    );
+    assert.ok(elapsed < 900, `override should not wait for the fallback timer (${elapsed}ms)`);
+    assert.equal(
+      process.env.AIOMUX_PROBE_CONCURRENCY,
+      undefined,
+      'the env default remains untouched'
+    );
+  });
 });

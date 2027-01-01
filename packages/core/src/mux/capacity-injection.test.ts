@@ -9,7 +9,9 @@ import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import '../index.js';
 import {
+  applyStreamMergeDeferredCards,
   clearStreamMergeSelectionCache,
+  createStreamMergeDeferredCards,
   injectStreamMergePresetStreams,
 } from './inject.js';
 import { muxProbe, muxRegistry } from './index.js';
@@ -275,6 +277,95 @@ describe('AIOMux capacity diagnostics in preset injection', () => {
     assert.equal(during.live.playbackSessions, 0);
 
     await new Promise((resolve) => setTimeout(resolve, 160));
+    const after = capacityGuard.snapshot();
+    assert.equal(after.live.selectionCount, 0);
+  });
+
+  it('replaces a selection_timeout diagnostic when the pair confirms during response assembly', async (t: TestContext) => {
+    const video = makeVideo('https://second-chance.test/video.mkv');
+    const audio = makeVideo('https://second-chance.test/audio-pt.mkv');
+    audio.filename = 'Movie.pt.mkv';
+    audio.parsedFile = {
+      ...audio.parsedFile!,
+      languages: ['Portuguese'],
+      audioTracks: [{ lang: 'por', channels: '2.0' }],
+    };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      await gate;
+      return hlsFile(url);
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.endsWith('/video.mkv')
+        ? {
+            chapters: false,
+            tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+          }
+        : {
+            chapters: false,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'aac',
+                channels: 2,
+              },
+            ],
+          }
+    );
+    capacityGuard.setProbeForTesting(fakeProbe());
+    const deferred = createStreamMergeDeferredCards();
+    const sessions = (
+      muxRegistry as unknown as { sessions: Map<string, unknown> }
+    ).sessions;
+    const beforeKeys = new Set(sessions.keys());
+    const result = await injectStreamMergePresetStreams(
+      [video, audio],
+      'http://127.0.0.1:9',
+      {
+        presets: [{ preset: preset(), index: 0 }],
+        waitBudgetMs: 20,
+        selectionTimeoutMs: 5_000,
+        onlyMerged: true,
+        deferredCards: deferred,
+      }
+    );
+    assert.equal(result.length, 1);
+    assert.equal(
+      result[0]!.streamMergeOrigin?.diagnostic?.code,
+      'selection_timeout'
+    );
+    assert.equal(sessionCount(), beforeKeys.size + 1);
+    const newSessionId = [...sessions.keys()].find(
+      (id) => !beforeKeys.has(id)
+    );
+    assert.ok(newSessionId);
+    release();
+    const resolved = await muxRegistry.resolve(newSessionId);
+    assert.ok(resolved);
+    assert.equal(resolved.videoUrl, video.url);
+    assert.equal(resolved.audioUrl, audio.url);
+
+    const upgraded = applyStreamMergeDeferredCards(result, deferred);
+    assert.equal(upgraded.length, 1);
+    const card = upgraded[0]!;
+    assert.equal(card.id, `stream-merge-${newSessionId}`);
+    assert.equal(
+      card.url,
+      `http://127.0.0.1:9/mux/${newSessionId}/index.m3u8`
+    );
+    assert.equal(card.streamMergeOrigin?.mode, 'confirmed');
+    assert.equal(card.streamMergeOrigin?.diagnostic, undefined);
+    assert.equal(card.streamMergeOrigin?.presetId, 'p');
+    assert.equal(card.indexer, 'streammerge');
+    // Applying again is idempotent and never duplicates the card.
+    const again = applyStreamMergeDeferredCards(upgraded, deferred);
+    assert.equal(again.length, 1);
+    assert.equal(again[0]!.id, card.id);
     const after = capacityGuard.snapshot();
     assert.equal(after.live.selectionCount, 0);
   });

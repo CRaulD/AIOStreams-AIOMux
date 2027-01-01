@@ -38,18 +38,19 @@ async function close(server: Server): Promise<void> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
-it('refreshes Stremio streams only on click without recursive refresh', async (t) => {
+it('refreshes Stremio donor streams on click without nested Stream Merge work', async (t) => {
   const { AIOStreams, StremioTransformer, muxRegistry } =
     await import('@aiostreams/core');
   const { default: streamRouter } = await import('./stream.js');
   const refreshedStreams = [{ id: 'fresh' }] as unknown as ParsedStream[];
-  const refreshedHidden = [{ id: 'fresh-hidden' }] as unknown as ParsedStream[];
   const calls: {
     id: string;
     type: string;
     preCaching?: boolean;
     refreshStreams?: () => Promise<ParsedStream[]>;
   }[] = [];
+  const donorCalls: { id: string; type: string }[] = [];
+  let hiddenDonorLookups = 0;
 
   t.mock.method(
     AIOStreams.prototype,
@@ -62,8 +63,18 @@ it('refreshes Stremio streams only on click without recursive refresh', async (t
   t.mock.method(
     AIOStreams.prototype,
     'getHiddenMergeDonors',
-    (_type: string, _id: string) =>
-      calls.length >= 2 ? refreshedHidden : []
+    () => {
+      hiddenDonorLookups += 1;
+      return [];
+    }
+  );
+  t.mock.method(
+    AIOStreams.prototype,
+    'getMergeDonorStreams',
+    async (id: string, type: string) => {
+      donorCalls.push({ id, type });
+      return refreshedStreams;
+    }
   );
   t.mock.method(
     AIOStreams.prototype,
@@ -78,7 +89,7 @@ it('refreshes Stremio streams only on click without recursive refresh', async (t
       return {
         success: true,
         data: {
-          streams: calls.length === 1 ? [] : refreshedStreams,
+          streams: [],
           statistics: [],
         },
         errors: [],
@@ -125,23 +136,19 @@ it('refreshes Stremio streams only on click without recursive refresh', async (t
 
     const clickRefresh = calls[0].refreshStreams;
     const sessionId = muxRegistry.createPending(async () => {
-      assert.deepStrictEqual(await clickRefresh(), [
-        ...refreshedStreams,
-        ...refreshedHidden,
-      ]);
+      assert.deepStrictEqual(await clickRefresh(), refreshedStreams);
       return null;
     });
-    assert.equal(calls.length, 1);
+    assert.equal(donorCalls.length, 0);
     assert.equal(await muxRegistry.resolve(sessionId), null);
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1].id, 'tt1234567');
-    assert.equal(calls[1].type, 'movie');
-    assert.equal(calls[1].preCaching, undefined);
-    assert.equal(calls[1].refreshStreams, undefined);
+    assert.deepEqual(donorCalls, [{ id: 'tt1234567', type: 'movie' }]);
+    // The refresh path must not recurse into the full streams pipeline.
+    assert.equal(calls.length, 1);
+    assert.equal(hiddenDonorLookups, 0);
 
     assert.equal(await muxRegistry.resolve(sessionId), null);
-    assert.equal(calls.length, 3);
-    assert.equal(calls[2].refreshStreams, undefined);
+    assert.equal(calls.length, 1);
+    assert.equal(donorCalls.length, 2);
   } finally {
     await close(server);
   }
