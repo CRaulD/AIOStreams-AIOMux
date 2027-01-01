@@ -36,6 +36,7 @@ import {
   type HlsIndex,
   type HlsInput,
   type HlsSession,
+  type SyncWaitSource,
 } from '@aiostreams/core';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -1038,6 +1039,14 @@ async function getOrOpenFollowSeekSession(
         : warmAudioHead
           ? Math.max(firstPlaySyncWaitMs, HLS_WARM_PRELOAD_SYNC_WAIT_MS)
           : firstPlaySyncWaitMs;
+    const syncWaitSource: SyncWaitSource =
+      autoSyncWaitMs === undefined
+        ? 'default'
+        : warmAudioHead
+          ? 'warm-preload'
+          : session.streamMerge?.hls
+            ? 'preset'
+            : 'env';
     try {
       for (;;) {
         try {
@@ -1071,6 +1080,7 @@ async function getOrOpenFollowSeekSession(
             backgroundReadRate,
             deferBackground,
             warmAudioHead,
+            syncWaitSource,
             ...(autoSyncWaitMs !== undefined ? { autoSyncWaitMs } : {}),
           });
           // The mux session may have expired or been closed while the index was
@@ -1096,6 +1106,8 @@ async function getOrOpenFollowSeekSession(
               presetId: session.streamMerge?.presetId,
               hlsProfile: session.streamMerge?.hls?.profile ?? 'env',
               syncWaitMs: autoSyncWaitMs ?? null,
+              syncWaitSource,
+              warmAudioHead,
               prefetch,
               prefetchAhead,
               backgroundSeconds,

@@ -51,6 +51,13 @@ import {
   hasStrictCrossFileConsensus,
   hasStrictReferenceAudioConsensus,
 } from './audio-sync.js';
+import type {
+  SyncAbortedBy,
+  SyncCallDiagnostics,
+  SyncCaller,
+  SyncWaitOutcome,
+  SyncWaitSource,
+} from './sync-diagnostics.js';
 import type { MuxAudioTranscode, MuxSecondaryAudio } from './index.js';
 import { maxSyncGapSec } from './sync-limits.js';
 
@@ -157,6 +164,8 @@ export interface HlsSessionOptions {
   cacheDirKey?: string;
   /** Max time playlist open waits for auto-sync before deferring it to background. Defaults to 6s. */
   autoSyncWaitMs?: number;
+  /** Diagnostics-only label describing where autoSyncWaitMs came from. */
+  syncWaitSource?: SyncWaitSource;
   /** Wall-clock cap for auto-sync detection (including the background run). Defaults to 14s. */
   autoSyncTimeoutMs?: number;
   /**
@@ -324,6 +333,7 @@ interface SessionContext {
   syncCacheKey?: string;
   audioOffsetSec: number;
   autoSyncWaitMs: number;
+  syncWaitSource: SyncWaitSource;
   autoSyncTimeoutMs: number;
   requireSyncConfirm: boolean;
   audioTranscode?: MuxAudioTranscode;
@@ -3403,6 +3413,23 @@ async function prepareContent(
     ) {
       meta = await dropStaleSyncOffset(ctx, meta);
     }
+    const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
+    const syncWaitLogFields = {
+      waitSource: ctx.syncWaitSource,
+      effectiveWaitMs: ctx.autoSyncWaitMs,
+      detectionLimitMs,
+      warmAudioHead: ctx.warmAudioHead,
+    };
+    const syncWaitOutcomeFields = (
+      waitOutcome: SyncWaitOutcome,
+      cacheHit: boolean,
+      abortedBy: SyncAbortedBy = 'none'
+    ) => ({
+      ...syncWaitLogFields,
+      cacheHit,
+      waitOutcome,
+      abortedBy,
+    });
     // Resolve A/V timeline offset: explicit > cached in index.json > release sync-offsets.json > frame-based auto-sync
     // (only when video and audio durations differ by > 1s, so matching pairs add 0 ms).
     const cachedReleaseSync =
@@ -3415,8 +3442,22 @@ async function prepareContent(
 
     if (ctx.explicitAudioOffsetSec !== undefined) {
       ctx.audioOffsetSec = ctx.explicitAudioOffsetSec;
+      logger.info(
+        {
+          ...syncWaitOutcomeFields('explicit-offset', false),
+          offsetSec: ctx.audioOffsetSec,
+        },
+        'HLS auto-sync skipped (explicit offset)'
+      );
     } else if (typeof meta.audioOffsetSec === 'number' && Number.isFinite(meta.audioOffsetSec)) {
       ctx.audioOffsetSec = meta.audioOffsetSec;
+      logger.info(
+        {
+          ...syncWaitOutcomeFields('index-cache', true),
+          offsetSec: meta.audioOffsetSec,
+        },
+        'HLS auto-sync reused from index cache'
+      );
     } else if (
       cachedReleaseSync &&
       (cachedReleaseSync.state === 'incompatible' ||
@@ -3424,6 +3465,7 @@ async function prepareContent(
     ) {
       logger.warn(
         {
+          ...syncWaitOutcomeFields('cached-incompatible', true),
           cachedAt: cachedReleaseSync.updatedAt,
           offsetSec: cachedReleaseSync.offsetSec,
         },
@@ -3434,6 +3476,7 @@ async function prepareContent(
       ctx.audioOffsetSec = 0;
       logger.info(
         {
+          ...syncWaitOutcomeFields('cached-timeout', true),
           cachedAt: cachedReleaseSync.updatedAt,
           retryAfterMs: SYNC_OFFSET_TIMEOUT_TTL_MS,
         },
@@ -3454,6 +3497,7 @@ async function prepareContent(
       });
       logger.info(
         {
+          ...syncWaitOutcomeFields('cache-hit', true),
           offsetSec: cachedReleaseSync.offsetSec,
           incompatibleCut: cachedReleaseSync.incompatibleCut,
         },
@@ -3490,7 +3534,14 @@ async function prepareContent(
       const smallGapRefAudioOnly = !fullSyncEligible;
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
-      const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
+      let syncCalls: SyncCallDiagnostics[] = [];
+      const newSyncDiagnostics = (
+        caller: SyncCaller
+      ): SyncCallDiagnostics => {
+        const diagnostics: SyncCallDiagnostics = { caller };
+        syncCalls.push(diagnostics);
+        return diagnostics;
+      };
       const runVideoDetection = (
         signal: AbortSignal,
         timeoutMs = detectionLimitMs
@@ -3515,6 +3566,7 @@ async function prepareContent(
           timeoutMs,
           signal,
           reportMismatch: ctx.requireSyncConfirm,
+          diagnostics: newSyncDiagnostics('hls-av'),
         }).catch(() => null);
       // Audio-only alignment runs in parallel with the video probes: if the
       // donor has an original-language track, its shared music/effects bed tells
@@ -3526,6 +3578,7 @@ async function prepareContent(
           durationSec: audioDurationSec,
           timeoutMs: Math.min(detectionLimitMs, DUB_SYNC_TIMEOUT_MS),
           signal,
+          diagnostics: newSyncDiagnostics('hls-parallel'),
         }).catch(() => null);
       const combineDetection = (
         video: Awaited<ReturnType<typeof detectAvOffsetSec>>,
@@ -3560,6 +3613,9 @@ async function prepareContent(
         };
       };
       const runDetection = async (signal: AbortSignal) => {
+        // Each detection run reports only its own calls; a background re-run
+        // starts a fresh list instead of keeping the cancelled first attempt.
+        syncCalls = [];
         const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
@@ -3576,6 +3632,7 @@ async function prepareContent(
             ...(smallGapRefAudioOnly ? { windowSec: 6, maxLagSec: 1.5 } : {}),
             timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 12_000 : 11_000),
             signal,
+            diagnostics: newSyncDiagnostics('hls-ref-audio'),
           }).catch(() => null);
           if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
             if (refAudio.crossLanguage) {
@@ -3597,6 +3654,7 @@ async function prepareContent(
                     durationSec: audioDurationSec,
                     timeoutMs: Math.min(remainingForDub, 3_000),
                     signal: dubSignal,
+                    diagnostics: newSyncDiagnostics('hls-ref-followup'),
                   }).catch(() => null)
                 : null;
             const dubOffsetSec = dub
@@ -3663,6 +3721,7 @@ async function prepareContent(
             initialOffsetSec: audioDurationSec - meta!.duration,
             timeoutMs: Math.min(remainingMs, DUB_SYNC_TIMEOUT_MS),
             signal,
+            diagnostics: newSyncDiagnostics('hls-cross-file'),
           }).catch(() => null);
           if (
             !signal.aborted &&
@@ -3707,10 +3766,16 @@ async function prepareContent(
       });
       const logOutcome = (
         detected: CombinedSyncDetection | null,
-        deferred: boolean
+        deferred: boolean,
+        abortedBy: SyncAbortedBy
       ): void => {
         logger.info(
           {
+            ...syncWaitOutcomeFields(
+              deferred ? 'deferred' : 'settled',
+              false,
+              abortedBy
+            ),
             videoDurationSec: Math.round(videoDurationSec * 100) / 100,
             audioDurationSec: Math.round(audioDurationSec * 100) / 100,
             detected: detected !== null,
@@ -3724,6 +3789,7 @@ async function prepareContent(
             dubVerified: detected?.dubVerified,
             dubConfidence: detected?.dubConfidence,
             deferred,
+            calls: syncCalls,
           },
           'HLS auto-sync result'
         );
@@ -3732,7 +3798,12 @@ async function prepareContent(
       if (outcome.settled) {
         const detected = outcome.detected;
         const offsetSec = detected?.offsetSec ?? 0;
-        logOutcome(detected, false);
+        const settledAbortedBy: SyncAbortedBy = ctx.lifetime.signal.aborted
+          ? 'lifetime'
+          : criticalSync.signal.aborted
+            ? 'critical-wait'
+            : 'none';
+        logOutcome(detected, false, settledAbortedBy);
         if (detected?.incompatibleCut || detected?.mismatch) {
           // Persist the rejection before failing this open so later opens skip
           // this donor immediately and can promote a confirmed backup.
@@ -3779,9 +3850,15 @@ async function prepareContent(
         ctx.audioOffsetSec = 0;
         logger.info(
           {
+            ...syncWaitOutcomeFields(
+              'deferred',
+              false,
+              ctx.background ? 'critical-wait' : 'none'
+            ),
             waitMs: ctx.autoSyncWaitMs,
             videoDurationSec: Math.round(videoDurationSec * 100) / 100,
             audioDurationSec: Math.round(audioDurationSec * 100) / 100,
+            calls: syncCalls,
           },
           'HLS auto-sync deferred to background'
         );
@@ -3795,10 +3872,11 @@ async function prepareContent(
               ? await runDetection(ctx.lifetime.signal)
               : await detectedPromise;
             if (ctx.lifetime.signal.aborted) return;
-            logOutcome(detected, true);
+            logOutcome(detected, true, 'none');
             await writeSyncOutcomeForFutureOpens(ctx, detected);
             logger.info(
               {
+                ...syncWaitOutcomeFields('deferred', false, 'none'),
                 detected: detected !== null,
                 offsetSec: detected?.offsetSec ?? 0,
                 incompatibleCut: detected?.incompatibleCut,
@@ -3806,6 +3884,7 @@ async function prepareContent(
                 videoOffsetSec: detected?.videoOffsetSec,
                 dubOffsetSec: detected?.dubOffsetSec,
                 dubVerified: detected?.dubVerified,
+                calls: syncCalls,
               },
               'HLS auto-sync cached for next open'
             );
@@ -3933,6 +4012,13 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     options.autoSyncTimeoutMs > 0
       ? options.autoSyncTimeoutMs
       : AUTO_SYNC_TIMEOUT_MS;
+  const syncWaitSource: SyncWaitSource =
+    options.syncWaitSource ??
+    (typeof options.autoSyncWaitMs === 'number' &&
+    Number.isFinite(options.autoSyncWaitMs) &&
+    options.autoSyncWaitMs >= 0
+      ? 'configured'
+      : 'default');
   let releaseFirstSegment!: () => void;
   const firstSegment = new Promise<void>((resolve) => {
     releaseFirstSegment = resolve;
@@ -3958,6 +4044,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
         ? options.audioOffsetSec
         : 0,
     autoSyncWaitMs,
+    syncWaitSource,
     autoSyncTimeoutMs,
     requireSyncConfirm: options.requireSyncConfirm === true,
     ...(options.audioTranscode ? { audioTranscode: options.audioTranscode } : {}),

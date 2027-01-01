@@ -20,6 +20,7 @@ import {
   hasStrictCrossFileConsensus,
   hasStrictReferenceAudioConsensus,
 } from './audio-sync.js';
+import type { SyncCallDiagnostics } from './sync-diagnostics.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
 
@@ -35,6 +36,15 @@ function hasBinary(name: string): boolean {
 }
 
 const HAVE_FFMPEG = hasBinary('ffmpeg') && hasBinary('ffprobe');
+
+/** Drop wall-clock timing so diagnostics and baseline results can be compared. */
+function withoutTiming<T extends { elapsedMs: number }>(
+  result: T
+): Omit<T, 'elapsedMs'> {
+  const copy: Record<string, unknown> = { ...result };
+  delete copy.elapsedMs;
+  return copy as Omit<T, 'elapsedMs'>;
+}
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -445,6 +455,55 @@ describe('dubbed audio track auto-sync', () => {
     }
   });
 
+  it('reports dub diagnostics on a successful detection', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const file = buildFixture(rootDir, 'diagnostics-dub', {
+      durationSec: 30,
+      delaySec: 0.2,
+    });
+    const diagnostics: SyncCallDiagnostics = { caller: 'hls-parallel' };
+    const result = await detectDubOffsetSec({
+      audioUrl: file,
+      audioTrackIndex: 1,
+      durationSec: 30,
+      timeoutMs: 15_000,
+      diagnostics,
+    });
+    assert.ok(result, 'expected the diagnostics fixture to detect');
+    assert.equal(diagnostics.caller, 'hls-parallel');
+    assert.equal(diagnostics.timeoutMs, 15_000);
+    assert.equal(typeof diagnostics.elapsedMs, 'number');
+    assert.ok((diagnostics.elapsedMs ?? 0) > 0);
+    assert.ok((diagnostics.probeMs ?? -1) >= 0);
+    assert.ok((diagnostics.extractMs ?? 0) > 0);
+    assert.ok((diagnostics.dspMs ?? 0) > 0);
+    assert.equal(diagnostics.perWindowTimeoutMs, 7_000);
+    assert.ok((diagnostics.windowsSucceeded ?? 0) >= 3);
+    assert.equal(diagnostics.windowsTimedOut, 0);
+    assert.ok((diagnostics.bestClusterSize ?? 0) >= 3);
+    assert.ok(
+      (diagnostics.bestClusterSpreadSec ?? Infinity) <= 0.03,
+      `cluster spread ${diagnostics.bestClusterSpreadSec}`
+    );
+    assert.ok((diagnostics.bestClusterScore ?? 0) > 0);
+    assert.equal(diagnostics.stderrClass, undefined);
+    assert.equal(diagnostics.stderrTail, undefined);
+    assert.equal(diagnostics.bytesRead, undefined);
+
+    // Parity: enabling diagnostics must not change the detection result.
+    const baseline = await detectDubOffsetSec({
+      audioUrl: file,
+      audioTrackIndex: 1,
+      durationSec: 30,
+      timeoutMs: 15_000,
+    });
+    assert.ok(baseline, 'expected the baseline call to detect');
+    assert.deepEqual(withoutTiming(result), withoutTiming(baseline));
+  });
+
   it('includes a per-track container start-time delay exactly once', async (t) => {
     if (!HAVE_FFMPEG) {
       t.skip('ffmpeg/ffprobe not available');
@@ -757,15 +816,26 @@ describe('dubbed audio track auto-sync', () => {
   });
 
   it('returns null before starting and aborts an in-flight probe', async () => {
+    const abortedDiagnostics: SyncCallDiagnostics = { caller: 'inject' };
     assert.equal(
       await detectDubOffsetSec({
         audioUrl: 'http://127.0.0.1:1/never-opened.mkv',
         audioTrackIndex: 0,
         durationSec: 60,
         signal: AbortSignal.abort(),
+        diagnostics: abortedDiagnostics,
       }),
       null
     );
+    assert.equal(abortedDiagnostics.caller, 'inject');
+    assert.equal(abortedDiagnostics.probeMs, 0);
+    assert.equal(abortedDiagnostics.extractMs, 0);
+    assert.equal(abortedDiagnostics.dspMs, 0);
+    assert.equal(abortedDiagnostics.perWindowTimeoutMs, 7_000);
+    assert.equal(abortedDiagnostics.windowsSucceeded, 0);
+    assert.equal(abortedDiagnostics.windowsTimedOut, 0);
+    assert.equal(abortedDiagnostics.bestClusterSize, null);
+    assert.equal(typeof abortedDiagnostics.elapsedMs, 'number');
 
     let markReceived!: () => void;
     const received = new Promise<void>((resolve) => {
@@ -817,11 +887,13 @@ describe('dubbed audio track auto-sync', () => {
     const { port } = server.address() as AddressInfo;
     try {
       const startedAt = Date.now();
+      const diagnostics: SyncCallDiagnostics = { caller: 'hls-parallel' };
       const pending = detectDubOffsetSec({
         audioUrl: `http://127.0.0.1:${port}/stalled.mkv`,
         audioTrackIndex: 0,
         durationSec: 60,
         timeoutMs: 350,
+        diagnostics,
       });
       await Promise.race([
         received,
@@ -833,6 +905,15 @@ describe('dubbed audio track auto-sync', () => {
       const elapsed = Date.now() - startedAt;
       assert.ok(elapsed >= 250, `timed out too early: ${elapsed}ms`);
       assert.ok(elapsed < 2_500, `timed out too late: ${elapsed}ms`);
+      assert.equal(diagnostics.timeoutMs, 350);
+      assert.ok((diagnostics.probeMs ?? 0) >= 250);
+      assert.ok((diagnostics.elapsedMs ?? 0) >= (diagnostics.probeMs ?? 0));
+      assert.equal(diagnostics.extractMs, 0);
+      assert.equal(diagnostics.dspMs, 0);
+      assert.equal(diagnostics.windowsSucceeded, 0);
+      assert.equal(diagnostics.windowsTimedOut, 0);
+      assert.equal(diagnostics.perWindowTimeoutMs, 7_000);
+      assert.equal(diagnostics.bestClusterSize, null);
     } finally {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -875,12 +956,14 @@ describe('dubbed audio track auto-sync', () => {
         releaseB,
       ]);
 
+      const diagnostics: SyncCallDiagnostics = { caller: 'hls-ref-audio' };
       const result = await detectReferenceAudioOffsetSec({
         videoUrl: releaseA,
         audioUrl: releaseB,
         audioTrackIndex: 1,
         videoDurationSec,
         audioDurationSec: videoDurationSec + offsetSec,
+        diagnostics,
       });
       assert.ok(result, 'expected reference-audio offset result');
       assert.equal(result.referenceLanguage, 'eng');
@@ -891,6 +974,38 @@ describe('dubbed audio track auto-sync', () => {
         Math.abs(result.offsetSec - offsetSec) <= 0.03,
         `expected ~${offsetSec}s, got ${result.offsetSec}`
       );
+      assert.equal(diagnostics.caller, 'hls-ref-audio');
+      assert.equal(diagnostics.timeoutMs, 8_000);
+      assert.equal(typeof diagnostics.elapsedMs, 'number');
+      assert.ok((diagnostics.elapsedMs ?? 0) > 0);
+      assert.ok((diagnostics.probeMs ?? -1) >= 0);
+      assert.ok((diagnostics.extractMs ?? 0) > 0);
+      assert.ok((diagnostics.dspMs ?? 0) > 0);
+      assert.equal(diagnostics.centersPlanned, 2);
+      assert.ok(
+        (diagnostics.centersAttempted ?? 0) >= 1 &&
+          (diagnostics.centersAttempted ?? 0) <= 2
+      );
+      assert.equal(diagnostics.perWindowTimeoutMs, 9_500);
+      assert.ok((diagnostics.windowsSucceeded ?? 0) >= 3);
+      assert.equal(diagnostics.windowsTimedOut, 0);
+      assert.ok((diagnostics.bestClusterSize ?? 0) >= 3);
+      assert.ok(
+        (diagnostics.bestClusterSpreadSec ?? Infinity) <= 0.03,
+        `cluster spread ${diagnostics.bestClusterSpreadSec}`
+      );
+      assert.ok((diagnostics.bestClusterScore ?? 0) > 0);
+
+      // Parity: enabling diagnostics must not change the detection result.
+      const baseline = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 1,
+        videoDurationSec,
+        audioDurationSec: videoDurationSec + offsetSec,
+      });
+      assert.ok(baseline, 'expected the baseline reference-audio result');
+      assert.deepEqual(withoutTiming(result), withoutTiming(baseline));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -30,6 +30,8 @@ import {
 } from './hls-session.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
+import { logRingBuffer } from '../logging/ring-buffer.js';
+import { setLogLevel } from '../logging/logger.js';
 
 const TOKEN = 'top-secret-token';
 const AUTH_A = 'user-a-secret';
@@ -47,6 +49,30 @@ function hasBinary(name: string): boolean {
 }
 
 const HAVE_FFMPEG = hasBinary('ffmpeg') && hasBinary('ffprobe');
+
+async function captureLogsDuring<T>(
+  run: () => Promise<T>
+): Promise<{ result: T; lines: Record<string, unknown>[] }> {
+  const previous = process.env.LOG_LEVEL;
+  setLogLevel('info');
+  const lines: Record<string, unknown>[] = [];
+  const onLine = ({ line }: { line: string }) => {
+    try {
+      lines.push(JSON.parse(line) as Record<string, unknown>);
+    } catch {
+      // ignore non-JSON lines
+    }
+  };
+  logRingBuffer.bus.on('line', onLine);
+  try {
+    const result = await run();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return { result, lines };
+  } finally {
+    logRingBuffer.bus.removeListener('line', onLine);
+    setLogLevel(previous ?? 'error');
+  }
+}
 
 async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> {
   const until = Date.now() + timeoutMs;
@@ -1721,12 +1747,38 @@ describe('HLS VOD controller (fase 8B)', () => {
 
     const copiedRoot = newCacheRoot();
     cpSync(cacheRoot, copiedRoot, { recursive: true });
-    await withSession(optionsFor(copiedRoot, overrides), async (session) => {
-      const hit = await session.getSegment(0);
-      assert.ok(hit.size > 0);
-      assert.ok(session.stats().cacheHits >= 1, 'cached segment must match the preserved offset');
-      assert.equal(session.stats().jobs[0], undefined, 'preserved offset must avoid a cold job');
-    });
+    const { lines } = await captureLogsDuring(() =>
+      withSession(optionsFor(copiedRoot, overrides), async (session) => {
+        const hit = await session.getSegment(0);
+        assert.ok(hit.size > 0);
+        assert.ok(session.stats().cacheHits >= 1, 'cached segment must match the preserved offset');
+        assert.equal(session.stats().jobs[0], undefined, 'preserved offset must avoid a cold job');
+      })
+    );
+    const indexCacheLog = lines.find(
+      (line) => line.msg === 'HLS auto-sync reused from index cache'
+    );
+    assert.ok(indexCacheLog, 'expected the index cache sync log');
+    assert.deepEqual(
+      {
+        cacheHit: indexCacheLog.cacheHit,
+        waitOutcome: indexCacheLog.waitOutcome,
+        waitSource: indexCacheLog.waitSource,
+        effectiveWaitMs: indexCacheLog.effectiveWaitMs,
+        detectionLimitMs: indexCacheLog.detectionLimitMs,
+        warmAudioHead: indexCacheLog.warmAudioHead,
+        abortedBy: indexCacheLog.abortedBy,
+      },
+      {
+        cacheHit: true,
+        waitOutcome: 'index-cache',
+        waitSource: 'default',
+        effectiveWaitMs: 2_000,
+        detectionLimitMs: 15_000,
+        warmAudioHead: false,
+        abortedBy: 'none',
+      }
+    );
   });
 
   it('recovers a corrupt sync-offsets.json from .bak without clobbering it', async (t) => {
@@ -1867,17 +1919,46 @@ describe('release sync offset cache', () => {
       });
       await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
       const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
-      const session = await createHlsSession({
-        videoUrl: `${base}/video.mp4?token=abc`,
-        audioUrl: `${base}/audio.m4a?token=xyz`,
-        audioDurationSec: 12,
-        syncCacheKey: 'release-key-1',
-        cacheRoot,
-        cacheMaxBytes: 64 * 1024 * 1024,
-        background: false,
-        deferBackground: true,
-      });
+      const { result: session, lines } = await captureLogsDuring(() =>
+        createHlsSession({
+          videoUrl: `${base}/video.mp4?token=abc`,
+          audioUrl: `${base}/audio.m4a?token=xyz`,
+          audioDurationSec: 12,
+          syncCacheKey: 'release-key-1',
+          cacheRoot,
+          cacheMaxBytes: 64 * 1024 * 1024,
+          background: false,
+          deferBackground: true,
+          autoSyncWaitMs: 9_000,
+          syncWaitSource: 'preset',
+          autoSyncTimeoutMs: 12_000,
+        })
+      );
       try {
+        const releaseCacheLog = lines.find(
+          (line) => line.msg === 'HLS auto-sync reused from release cache'
+        );
+        assert.ok(releaseCacheLog, 'expected the release cache sync log');
+        assert.deepEqual(
+          {
+            cacheHit: releaseCacheLog.cacheHit,
+            waitOutcome: releaseCacheLog.waitOutcome,
+            waitSource: releaseCacheLog.waitSource,
+            effectiveWaitMs: releaseCacheLog.effectiveWaitMs,
+            detectionLimitMs: releaseCacheLog.detectionLimitMs,
+            warmAudioHead: releaseCacheLog.warmAudioHead,
+            abortedBy: releaseCacheLog.abortedBy,
+          },
+          {
+            cacheHit: true,
+            waitOutcome: 'cache-hit',
+            waitSource: 'preset',
+            effectiveWaitMs: 9_000,
+            detectionLimitMs: 12_000,
+            warmAudioHead: false,
+            abortedBy: 'none',
+          }
+        );
         const seg = await session.getSegment(0);
         assert.ok(seg.size > 0);
       } finally {

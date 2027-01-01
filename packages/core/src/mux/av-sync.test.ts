@@ -19,8 +19,11 @@ import {
   MUX_SYNC_INCOMPATIBLE_CODE,
 } from './hls-session.js';
 import { avSyncDecodeArgs, detectAvOffsetSec } from './av-sync.js';
+import type { SyncCallDiagnostics } from './sync-diagnostics.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
+import { logRingBuffer } from '../logging/ring-buffer.js';
+import { setLogLevel } from '../logging/logger.js';
 
 function hasBinary(name: string): boolean {
   try {
@@ -32,6 +35,39 @@ function hasBinary(name: string): boolean {
 }
 
 const HAVE_FFMPEG = hasBinary('ffmpeg') && hasBinary('ffprobe');
+
+/** Drop wall-clock timing so diagnostics and baseline results can be compared. */
+function withoutTiming<T extends { elapsedMs: number }>(
+  result: T
+): Omit<T, 'elapsedMs'> {
+  const copy: Record<string, unknown> = { ...result };
+  delete copy.elapsedMs;
+  return copy as Omit<T, 'elapsedMs'>;
+}
+
+async function captureLogsDuring<T>(
+  run: () => Promise<T>
+): Promise<{ result: T; lines: Record<string, unknown>[] }> {
+  const previous = process.env.LOG_LEVEL;
+  setLogLevel('info');
+  const lines: Record<string, unknown>[] = [];
+  const onLine = ({ line }: { line: string }) => {
+    try {
+      lines.push(JSON.parse(line) as Record<string, unknown>);
+    } catch {
+      // ignore non-JSON lines
+    }
+  };
+  logRingBuffer.bus.on('line', onLine);
+  try {
+    const result = await run();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return { result, lines };
+  } finally {
+    logRingBuffer.bus.removeListener('line', onLine);
+    setLogLevel(previous ?? 'error');
+  }
+}
 
 describe('avSyncDecodeArgs', () => {
   it('skips bidir frames only on coarse pass and keeps full decode for reference/fine pass', () => {
@@ -282,6 +318,12 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
         serveRangedFile(req, res, audioOnlyMp4, 'audio/mp4');
         return;
       }
+      if (pathname === '/forbidden.mkv') {
+        res
+          .writeHead(403, { 'content-type': 'text/plain' })
+          .end('forbidden');
+        return;
+      }
       res.writeHead(404).end();
     });
 
@@ -440,6 +482,84 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     } finally {
       await session.close();
     }
+  });
+
+  it('reports A/V extraction diagnostics on a successful detection', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const diagnostics: SyncCallDiagnostics = { caller: 'hls-av' };
+    const result = await detectAvOffsetSec({
+      video: { type: 'url', url: `${baseUrl}/video-long.mp4`, durationSec: 24 },
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      timeoutMs: 8_000,
+      diagnostics,
+    });
+    assert.ok(result);
+    assert.ok(
+      Math.abs(result.offsetSec + 4.0) <= 0.2,
+      `expected ~ -4.0s, got ${result.offsetSec}`
+    );
+    assert.equal(diagnostics.caller, 'hls-av');
+    assert.equal(diagnostics.timeoutMs, 8_000);
+    assert.ok((diagnostics.elapsedMs ?? 0) > 0);
+    assert.ok((diagnostics.extractMs ?? 0) > 0);
+    assert.equal(typeof diagnostics.dspMs, 'number');
+    assert.ok((diagnostics.dspMs ?? -1) >= 0);
+    assert.ok((diagnostics.bytesRead ?? 0) > 0);
+    assert.equal(diagnostics.stderrClass, undefined);
+    assert.equal(diagnostics.stderrTail, undefined);
+
+    // Parity: enabling diagnostics must not change the detection result.
+    const baseline = await detectAvOffsetSec({
+      video: { type: 'url', url: `${baseUrl}/video-long.mp4`, durationSec: 24 },
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      timeoutMs: 8_000,
+    });
+    assert.ok(baseline);
+    assert.deepEqual(withoutTiming(result), withoutTiming(baseline));
+  });
+
+  it('captures sanitized stderr diagnostics when audio extraction fails', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const diagnostics: SyncCallDiagnostics = {
+      caller: 'hls-av',
+      probeMs: 99,
+      bytesRead: 999,
+    };
+    const result = await detectAvOffsetSec({
+      video: { type: 'url', url: `${baseUrl}/video-long.mp4`, durationSec: 24 },
+      audioUrl: `${baseUrl}/forbidden.mkv?token=super-secret-token&sig=abc123`,
+      audioDurationSec: 20,
+      timeoutMs: 4_000,
+      diagnostics,
+    });
+    assert.equal(result, null);
+    assert.equal(diagnostics.caller, 'hls-av');
+    assert.equal(diagnostics.timeoutMs, 4_000);
+    assert.equal(diagnostics.probeMs, undefined);
+    assert.equal(diagnostics.stderrClass, 'http_4xx');
+    assert.equal(diagnostics.bytesRead, 0);
+    assert.equal(typeof diagnostics.stderrTail, 'string');
+    assert.ok((diagnostics.stderrTail ?? '').length <= 400);
+    assert.ok(!(diagnostics.stderrTail ?? '').includes('super-secret-token'));
+    assert.ok(!(diagnostics.stderrTail ?? '').includes('abc123'));
+    assert.ok((diagnostics.extractMs ?? 0) > 0);
+
+    // Parity: the same failing input stays null without diagnostics.
+    const baseline = await detectAvOffsetSec({
+      video: { type: 'url', url: `${baseUrl}/video-long.mp4`, durationSec: 24 },
+      audioUrl: `${baseUrl}/forbidden.mkv?token=super-secret-token&sig=abc123`,
+      audioDurationSec: 20,
+      timeoutMs: 4_000,
+    });
+    assert.equal(baseline, null);
   });
 
   it('safely returns null when the audio donor has no video track', async (t) => {
@@ -702,23 +822,54 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     const cacheRoot = join(rootDir, 'cache-blocking-sync');
     mkdirSync(cacheRoot, { recursive: true });
     const startedAt = Date.now();
-    const session = await createHlsSession({
-      videoUrl: `${baseUrl}/video-long.mp4`,
-      audioUrl: `${baseUrl}/donor.mp4`,
-      audioDurationSec: 20,
-      syncCacheKey: 'release-blocking',
-      cacheRoot,
-      cacheMaxBytes: 64 * 1024 * 1024,
-      background: true,
-      deferBackground: true,
-      autoSyncWaitMs: 12_000,
-      autoSyncTimeoutMs: 12_000,
-    });
+    const { result: session, lines } = await captureLogsDuring(() =>
+      createHlsSession({
+        videoUrl: `${baseUrl}/video-long.mp4`,
+        audioUrl: `${baseUrl}/donor.mp4`,
+        audioDurationSec: 20,
+        syncCacheKey: 'release-blocking',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: true,
+        deferBackground: true,
+        autoSyncWaitMs: 12_000,
+        autoSyncTimeoutMs: 12_000,
+      })
+    );
     const openedMs = Date.now() - startedAt;
     try {
       assert.ok(
         openedMs < 12_000,
         `confirmed offset should settle before the wait budget, took ${openedMs}ms`
+      );
+      const resultLog = lines.find(
+        (line) => line.msg === 'HLS auto-sync result'
+      );
+      assert.ok(resultLog, 'expected the HLS auto-sync result log');
+      assert.equal(resultLog.waitSource, 'configured');
+      assert.equal(resultLog.effectiveWaitMs, 12_000);
+      assert.equal(resultLog.detectionLimitMs, 12_000);
+      assert.equal(resultLog.warmAudioHead, false);
+      assert.equal(resultLog.cacheHit, false);
+      assert.equal(resultLog.waitOutcome, 'settled');
+      assert.equal(resultLog.abortedBy, 'none');
+      const calls = resultLog.calls as Array<Record<string, unknown>>;
+      assert.ok(Array.isArray(calls), 'expected per-call diagnostics');
+      const avCall = calls.find((call) => call.caller === 'hls-av');
+      assert.ok(avCall, 'expected the hls-av call diagnostics');
+      assert.equal(avCall.caller, 'hls-av');
+      assert.ok(
+        typeof avCall.timeoutMs === 'number' &&
+          avCall.timeoutMs > 0 &&
+          avCall.timeoutMs <= 12_000
+      );
+      assert.ok(typeof avCall.elapsedMs === 'number' && avCall.elapsedMs > 0);
+      assert.ok(typeof avCall.extractMs === 'number' && avCall.extractMs > 0);
+      assert.ok(typeof avCall.dspMs === 'number' && avCall.dspMs >= 0);
+      assert.ok(typeof avCall.bytesRead === 'number' && avCall.bytesRead > 0);
+      assert.ok(
+        calls.some((call) => call.caller === 'hls-parallel'),
+        'expected the parallel dub call diagnostics'
       );
       const index = JSON.parse(
         readFileSync(join(sessionCacheDir(cacheRoot), 'index.json'), 'utf8')
@@ -829,6 +980,61 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     assert.ok(
       Math.abs(vStart - aStart) <= 0.3,
       `expected aligned PTS after cached reopen, got video=${vStart} audio=${aStart}`
+    );
+  });
+
+  it('reports only the background re-run calls after a deferred auto-sync', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-deferred-rerun-sync');
+    mkdirSync(cacheRoot, { recursive: true });
+    const { lines } = await captureLogsDuring(async () => {
+      const session = await createHlsSession({
+        videoUrl: `${baseUrl}/video-long.mp4`,
+        audioUrl: `${baseUrl}/donor.mp4`,
+        audioDurationSec: 20,
+        syncCacheKey: 'release-deferred-rerun',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: true,
+        deferBackground: true,
+        autoSyncWaitMs: 0,
+        autoSyncTimeoutMs: 12_000,
+      });
+      try {
+        const seg0 = await session.getSegment(0);
+        assert.ok(seg0.size > 0);
+        const cached = await waitForSyncCacheEntry(
+          cacheRoot,
+          'release-deferred-rerun',
+          (entry) =>
+            entry.state === 'ok' && Math.abs(entry.offsetSec - -4.0) <= 0.2
+        );
+        assert.ok(Math.abs(cached.offsetSec - -4.0) <= 0.2);
+      } finally {
+        await session.close();
+      }
+    });
+    const deferredLog = lines.find(
+      (line) => line.msg === 'HLS auto-sync deferred to background'
+    );
+    assert.ok(deferredLog, 'expected the deferred auto-sync log');
+    assert.equal(deferredLog.waitOutcome, 'deferred');
+    assert.equal(deferredLog.abortedBy, 'critical-wait');
+    const resultLogs = lines.filter(
+      (line) => line.msg === 'HLS auto-sync result'
+    );
+    assert.ok(resultLogs.length >= 1, 'expected the background result log');
+    const resultLog = resultLogs[resultLogs.length - 1];
+    const calls = resultLog.calls as Array<{ caller?: string }>;
+    assert.ok(Array.isArray(calls) && calls.length > 0);
+    const callers = calls.map((call) => call.caller);
+    assert.equal(
+      new Set(callers).size,
+      callers.length,
+      `background result must not retain cancelled first-attempt calls: ${callers.join(', ')}`
     );
   });
 

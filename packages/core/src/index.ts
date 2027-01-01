@@ -51,6 +51,14 @@ export {
   type HlsStats,
   type SyncOffsetSummaryEntry,
 } from './mux/hls-session.js';
+export type {
+  SyncAbortedBy,
+  SyncCallDiagnostics,
+  SyncCaller,
+  SyncStderrClass,
+  SyncWaitOutcome,
+  SyncWaitSource,
+} from './mux/sync-diagnostics.js';
 export {
   injectMuxStreams,
   injectStreamMergePresetStreams,

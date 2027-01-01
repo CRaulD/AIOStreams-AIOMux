@@ -1,5 +1,14 @@
 import { spawn } from 'node:child_process';
 import { createLogger } from '../utils/index.js';
+import {
+  appendStderrTail,
+  isSyncTimeoutError,
+  prepareSyncDiagnostics,
+  recordSyncProcessFailure,
+  syncDiagnosticsLogFields,
+  syncProcessError,
+  type SyncCallDiagnostics,
+} from './sync-diagnostics.js';
 
 const logger = createLogger('mux');
 
@@ -38,6 +47,8 @@ const DEFAULT_DUB_SYNC_TIMEOUT_MS = 14_000;
  * extra windows to supply the third agreeing result.
  */
 const WINDOW_TIMEOUT_MS = 7_000;
+/** Mirrors the ref-audio per-window cap used below; reported for PR1 diagnostics only. */
+const REF_AUDIO_WINDOW_TIMEOUT_CAP_MS = 9_500;
 
 export interface DetectDubOffsetOptions {
   /** Full release file containing the target-language audio track. */
@@ -53,6 +64,8 @@ export interface DetectDubOffsetOptions {
   durationSec: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional mutable sink filled even when detection returns null. */
+  diagnostics?: SyncCallDiagnostics;
 }
 
 export interface DubSyncWindowResult {
@@ -131,6 +144,8 @@ export interface DetectReferenceAudioOffsetOptions {
   maxLagSec?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional mutable sink filled even when detection returns null. */
+  diagnostics?: SyncCallDiagnostics;
 }
 
 export interface ReferenceAudioOffsetResult {
@@ -224,6 +239,10 @@ interface StreamInfo {
 interface WindowCandidates {
   startSec: number;
   candidates: DubSyncWindowResult[];
+  /** Time spent decoding/reading the window's audio, when observed. */
+  decodeMs?: number;
+  /** Time spent on feature extraction and correlation, when observed. */
+  dspMs?: number;
 }
 
 function runProcess(
@@ -237,6 +256,7 @@ function runProcess(
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let total = 0;
+    let stderrRaw = '';
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (err?: Error) => {
@@ -249,17 +269,19 @@ function runProcess(
     };
     const onAbort = () => {
       child.kill('SIGKILL');
-      finish(new Error('dub-sync aborted'));
+      finish(syncProcessError('dub-sync aborted', stderrRaw, total, 'aborted'));
     };
     if (signal?.aborted) {
       child.kill('SIGKILL');
-      finish(new Error('dub-sync aborted'));
+      finish(syncProcessError('dub-sync aborted', stderrRaw, total, 'aborted'));
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
     timer = setTimeout(() => {
       child.kill('SIGKILL');
-      finish(new Error('dub-sync ffmpeg timeout'));
+      finish(
+        syncProcessError('dub-sync ffmpeg timeout', stderrRaw, total, 'timeout')
+      );
     }, Math.max(100, timeoutMs));
     timer.unref?.();
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -267,15 +289,35 @@ function runProcess(
       total += chunk.length;
       if (total > maxBytes) {
         child.kill('SIGKILL');
-        finish(new Error('dub-sync output limit exceeded'));
+        finish(
+          syncProcessError(
+            'dub-sync output limit exceeded',
+            stderrRaw,
+            total,
+            'output_limit'
+          )
+        );
       }
     });
-    // Drain stderr so a verbose failure cannot block the child.
-    child.stderr?.on('data', () => undefined);
-    child.once('error', (err) => finish(err));
+    // Keep only a bounded tail so failures can be classified and redacted.
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrRaw = appendStderrTail(stderrRaw, chunk);
+    });
+    child.once('error', (err) =>
+      finish(syncProcessError(err.message, stderrRaw, total))
+    );
     child.once('close', (code) => {
       if (code === 0 && total > 0) finish();
-      else finish(new Error(`${command} exited ${code} (${total} bytes)`));
+      else {
+        finish(
+          syncProcessError(
+            `${command} exited ${code} (${total} bytes)`,
+            stderrRaw,
+            total,
+            code === 0 ? 'eof' : undefined
+          )
+        );
+      }
     });
   });
 }
@@ -299,8 +341,10 @@ function runDualAudioProcess(
     const secondChunks: Buffer[] = [];
     let firstTotal = 0;
     let secondTotal = 0;
+    let stderrRaw = '';
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const bytesRead = () => firstTotal + secondTotal;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
@@ -316,17 +360,28 @@ function runDualAudioProcess(
     };
     const onAbort = () => {
       child.kill('SIGKILL');
-      finish(new Error('dub-sync aborted'));
+      finish(
+        syncProcessError('dub-sync aborted', stderrRaw, bytesRead(), 'aborted')
+      );
     };
     if (signal?.aborted) {
       child.kill('SIGKILL');
-      finish(new Error('dub-sync aborted'));
+      finish(
+        syncProcessError('dub-sync aborted', stderrRaw, bytesRead(), 'aborted')
+      );
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
     timer = setTimeout(() => {
       child.kill('SIGKILL');
-      finish(new Error('dub-sync ffmpeg timeout'));
+      finish(
+        syncProcessError(
+          'dub-sync ffmpeg timeout',
+          stderrRaw,
+          bytesRead(),
+          'timeout'
+        )
+      );
     }, Math.max(100, timeoutMs));
     timer.unref?.();
     const collect = (
@@ -343,21 +398,35 @@ function runDualAudioProcess(
           secondTotal > maxBytesPerStream
         ) {
           child.kill('SIGKILL');
-          finish(new Error('dub-sync output limit exceeded'));
+          finish(
+            syncProcessError(
+              'dub-sync output limit exceeded',
+              stderrRaw,
+              bytesRead(),
+              'output_limit'
+            )
+          );
         }
       });
     };
     collect(child.stdout, firstChunks, 'first');
     collect(child.stdio[3] as NodeJS.ReadableStream | null, secondChunks, 'second');
-    // Drain stderr so a verbose failure cannot block the child.
-    child.stderr?.on('data', () => undefined);
-    child.once('error', (err) => finish(err));
+    // Keep only a bounded tail so failures can be classified and redacted.
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrRaw = appendStderrTail(stderrRaw, chunk);
+    });
+    child.once('error', (err) =>
+      finish(syncProcessError(err.message, stderrRaw, bytesRead()))
+    );
     child.once('close', (code) => {
       if (code === 0 && firstTotal > 0 && secondTotal > 0) finish();
       else {
         finish(
-          new Error(
-            `ffmpeg exited ${code} (${firstTotal}/${secondTotal} bytes)`
+          syncProcessError(
+            `ffmpeg exited ${code} (${firstTotal}/${secondTotal} bytes)`,
+            stderrRaw,
+            bytesRead(),
+            code === 0 ? 'eof' : undefined
           )
         );
       }
@@ -959,12 +1028,13 @@ async function analyzeWindow(
 ): Promise<WindowCandidates> {
   const refStartSec = startSec;
   if (crossFile && startSec + crossFile.initialOffsetSec < -1e-6) {
-    return { startSec, candidates: [] };
+    return { startSec, candidates: [], decodeMs: 0, dspMs: 0 };
   }
   const targetStartSec = crossFile
     ? Math.max(0, startSec + crossFile.initialOffsetSec)
     : startSec;
   const baseOffsetSec = crossFile ? targetStartSec - refStartSec : 0;
+  const decodeStartedAt = Date.now();
   const [targetBuf, refBuf] = crossFile
     ? await decodeCrossFileWindow(
         audioUrl,
@@ -986,11 +1056,18 @@ async function analyzeWindow(
         timeoutMs,
         signal
       );
+  const decodeMs = Date.now() - decodeStartedAt;
+  const dspStartedAt = Date.now();
   const target = splitStereo(targetBuf);
   const reference = splitStereo(refBuf);
   const targetMidRms = rms(target.mid);
   const referenceMidRms = rms(reference.mid);
-  const empty: WindowCandidates = { startSec, candidates: [] };
+  const empty: WindowCandidates = {
+    startSec,
+    candidates: [],
+    decodeMs,
+    dspMs: Date.now() - dspStartedAt,
+  };
   if (targetMidRms < 1e-5 || referenceMidRms < 1e-5) return empty;
   const sideRatio =
     rms(reference.side) / Math.max(1e-9, referenceMidRms);
@@ -1042,7 +1119,7 @@ async function analyzeWindow(
       }
     }
   }
-  return { startSec, candidates };
+  return { startSec, candidates, decodeMs, dspMs: Date.now() - dspStartedAt };
 }
 
 function median(values: number[]): number {
@@ -1128,6 +1205,84 @@ function aggregateResults(
   };
 }
 
+interface BestClusterSummary {
+  size: number;
+  offsetSec: number | null;
+  spreadSec: number | null;
+  score: number | null;
+}
+
+/**
+ * Diagnostics-only mirror of aggregateResults' clustering without the
+ * MIN_AGREEING_WINDOWS gate, so a 2-window near-miss is visible in logs.
+ */
+function summarizeBestCluster(
+  windows: WindowCandidates[],
+  maxAbsOffsetSec = MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE
+): BestClusterSummary {
+  const usable = windows
+    .map((window) => ({
+      startSec: window.startSec,
+      candidates: window.candidates.filter(
+        (w) =>
+          Number.isFinite(w.offsetSec) &&
+          w.score >= MIN_WINDOW_SCORE &&
+          w.prominence >= MIN_WINDOW_PROMINENCE &&
+          Math.abs(w.offsetSec) < maxAbsOffsetSec
+      ),
+    }))
+    .filter((window) => window.candidates.length > 0);
+  if (usable.length === 0) {
+    return { size: 0, offsetSec: null, spreadSec: null, score: null };
+  }
+  const halfSpread = MAX_CLUSTER_SPREAD_SEC / 2;
+  let bestCluster: DubSyncWindowResult[] = [];
+  let bestClusterScore = -Infinity;
+  for (const seed of usable.flatMap((window) => window.candidates)) {
+    const cluster: DubSyncWindowResult[] = [];
+    for (const window of usable) {
+      let chosen: DubSyncWindowResult | undefined;
+      for (const candidate of window.candidates) {
+        if (Math.abs(candidate.offsetSec - seed.offsetSec) > halfSpread) {
+          continue;
+        }
+        if (
+          !chosen ||
+          candidate.score + candidate.prominence >
+            chosen.score + chosen.prominence
+        ) {
+          chosen = candidate;
+        }
+      }
+      if (chosen) cluster.push(chosen);
+    }
+    if (cluster.length === 0) continue;
+    const offsets = cluster.map((w) => w.offsetSec);
+    if (Math.max(...offsets) - Math.min(...offsets) > MAX_CLUSTER_SPREAD_SEC + 1e-6) {
+      continue;
+    }
+    const score = cluster.reduce((sum, w) => sum + w.score, 0);
+    if (
+      cluster.length > bestCluster.length ||
+      (cluster.length === bestCluster.length && score > bestClusterScore)
+    ) {
+      bestCluster = cluster;
+      bestClusterScore = score;
+    }
+  }
+  if (bestCluster.length === 0) {
+    return { size: 0, offsetSec: null, spreadSec: null, score: null };
+  }
+  const offsets = bestCluster.map((w) => w.offsetSec);
+  return {
+    size: bestCluster.length,
+    offsetSec: Math.round(median(offsets) * 1000) / 1000,
+    spreadSec:
+      Math.round((Math.max(...offsets) - Math.min(...offsets)) * 1000) / 1000,
+    score: Math.round((bestClusterScore / bestCluster.length) * 1000) / 1000,
+  };
+}
+
 function compactWindow(w: DubSyncWindowResult) {
   return {
     startSec: Math.round(w.startSec * 10) / 10,
@@ -1151,16 +1306,51 @@ function compactWindow(w: DubSyncWindowResult) {
 export async function detectDubOffsetSec(
   options: DetectDubOffsetOptions
 ): Promise<DubOffsetResult | null> {
-  if (options.signal?.aborted) return null;
   const started = Date.now();
   const timeoutMs = options.timeoutMs ?? DEFAULT_DUB_SYNC_TIMEOUT_MS;
+  const diagnostics = prepareSyncDiagnostics(options.diagnostics, timeoutMs);
+  try {
+    return await detectDubOffsetSecInner(
+      options,
+      started,
+      timeoutMs,
+      diagnostics
+    );
+  } finally {
+    if (diagnostics) diagnostics.elapsedMs = Date.now() - started;
+  }
+}
+
+async function detectDubOffsetSecInner(
+  options: DetectDubOffsetOptions,
+  started: number,
+  timeoutMs: number,
+  diagnostics: SyncCallDiagnostics | undefined
+): Promise<DubOffsetResult | null> {
+  if (diagnostics) {
+    diagnostics.probeMs = 0;
+    diagnostics.extractMs = 0;
+    diagnostics.dspMs = 0;
+    diagnostics.perWindowTimeoutMs = WINDOW_TIMEOUT_MS;
+    diagnostics.windowsSucceeded = 0;
+    diagnostics.windowsTimedOut = 0;
+    diagnostics.bestClusterSize = null;
+    diagnostics.bestClusterSpreadSec = null;
+    diagnostics.bestClusterScore = null;
+  }
+  if (options.signal?.aborted) return null;
   const deadline = started + timeoutMs;
   const remainingMs = () => deadline - Date.now();
+  const probeStartedAt = Date.now();
   const probe = await probeStreams(
     options.audioUrl,
     Math.min(timeoutMs, 5_000),
     options.signal
   ).catch(() => null);
+  if (diagnostics) {
+    diagnostics.probeMs =
+      (diagnostics.probeMs ?? 0) + (Date.now() - probeStartedAt);
+  }
   if (!probe || options.signal?.aborted) return null;
   const target = probe.streams.find(
     (s) => s.relativeAudioIndex === options.audioTrackIndex
@@ -1178,11 +1368,16 @@ export async function detectDubOffsetSec(
     remainingMs() > 700 &&
     !options.signal?.aborted
   ) {
+    const refProbeStartedAt = Date.now();
     const refProbe = await probeStreams(
       options.referenceUrl,
       Math.min(remainingMs(), 5_000),
       options.signal
     ).catch(() => null);
+    if (diagnostics) {
+      diagnostics.probeMs =
+        (diagnostics.probeMs ?? 0) + (Date.now() - refProbeStartedAt);
+    }
     if (refProbe && !options.signal?.aborted) {
       const explicitRef =
         options.referenceTrackIndex !== undefined
@@ -1259,6 +1454,16 @@ export async function detectDubOffsetSec(
             options.signal,
             crossFileConfig
           );
+          if (diagnostics) {
+            diagnostics.extractMs =
+              (diagnostics.extractMs ?? 0) + (result.decodeMs ?? 0);
+            diagnostics.dspMs =
+              (diagnostics.dspMs ?? 0) + (result.dspMs ?? 0);
+            if (result.candidates.length > 0) {
+              diagnostics.windowsSucceeded =
+                (diagnostics.windowsSucceeded ?? 0) + 1;
+            }
+          }
           if (result.candidates.length > 0) windows.push(result);
           else {
             failedWindows.push({
@@ -1269,6 +1474,16 @@ export async function detectDubOffsetSec(
           }
         } catch (error) {
           // Transient window failure: other windows still contribute.
+          if (diagnostics) {
+            diagnostics.extractMs =
+              (diagnostics.extractMs ?? 0) +
+              (Date.now() - windowStartedAt);
+            if (isSyncTimeoutError(error)) {
+              diagnostics.windowsTimedOut =
+                (diagnostics.windowsTimedOut ?? 0) + 1;
+            }
+            recordSyncProcessFailure(diagnostics, error);
+          }
           failedWindows.push({
             startSec: starts[index],
             elapsedMs: Date.now() - windowStartedAt,
@@ -1299,6 +1514,12 @@ export async function detectDubOffsetSec(
     );
     aggregated = aggregateResults(windows);
   }
+  const clusterSummary = summarizeBestCluster(windows);
+  if (diagnostics) {
+    diagnostics.bestClusterSize = clusterSummary.size;
+    diagnostics.bestClusterSpreadSec = clusterSummary.spreadSec;
+    diagnostics.bestClusterScore = clusterSummary.score;
+  }
   if (options.signal?.aborted) return null;
   if (
     aggregated &&
@@ -1322,6 +1543,8 @@ export async function detectDubOffsetSec(
         }
       : {};
   if (!aggregated) {
+    const elapsedMs = Date.now() - started;
+    if (diagnostics) diagnostics.elapsedMs = elapsedMs;
     logger.info(
       {
         targetTrackIndex: options.audioTrackIndex,
@@ -1329,13 +1552,15 @@ export async function detectDubOffsetSec(
         containerStartDeltaSec,
         windows: allCandidates.map(compactWindow),
         ...failedLog,
-        elapsedMs: Date.now() - started,
+        ...syncDiagnosticsLogFields(diagnostics),
+        elapsedMs,
       },
       'A/V dub auto-sync inconclusive'
     );
     return null;
   }
   const elapsedMs = Date.now() - started;
+  if (diagnostics) diagnostics.elapsedMs = elapsedMs;
   logger.info(
     {
       offsetSec: aggregated.offsetSec,
@@ -1349,6 +1574,7 @@ export async function detectDubOffsetSec(
       containerStartDeltaSec,
       windows: allCandidates.map(compactWindow),
       ...failedLog,
+      ...syncDiagnosticsLogFields(diagnostics),
       elapsedMs,
     },
     'A/V dub auto-sync detected'
@@ -1382,15 +1608,48 @@ export async function detectDubOffsetSec(
 export async function detectReferenceAudioOffsetSec(
   options: DetectReferenceAudioOffsetOptions
 ): Promise<ReferenceAudioOffsetResult | null> {
+  const started = Date.now();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REF_AUDIO_SYNC_TIMEOUT_MS;
+  const diagnostics = prepareSyncDiagnostics(options.diagnostics, timeoutMs);
+  try {
+    return await detectReferenceAudioOffsetSecInner(
+      options,
+      started,
+      timeoutMs,
+      diagnostics
+    );
+  } finally {
+    if (diagnostics) diagnostics.elapsedMs = Date.now() - started;
+  }
+}
+
+async function detectReferenceAudioOffsetSecInner(
+  options: DetectReferenceAudioOffsetOptions,
+  started: number,
+  timeoutMs: number,
+  diagnostics: SyncCallDiagnostics | undefined
+): Promise<ReferenceAudioOffsetResult | null> {
+  if (diagnostics) {
+    diagnostics.probeMs = 0;
+    diagnostics.extractMs = 0;
+    diagnostics.dspMs = 0;
+    diagnostics.centersPlanned = 0;
+    diagnostics.centersAttempted = 0;
+    diagnostics.perWindowTimeoutMs = REF_AUDIO_WINDOW_TIMEOUT_CAP_MS;
+    diagnostics.windowsSucceeded = 0;
+    diagnostics.windowsTimedOut = 0;
+    diagnostics.bestClusterSize = null;
+    diagnostics.bestClusterSpreadSec = null;
+    diagnostics.bestClusterScore = null;
+  }
   if (options.signal?.aborted) return null;
   if (!options.videoUrl || !options.audioUrl || options.videoUrl === options.audioUrl) {
     return null;
   }
-  const started = Date.now();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_REF_AUDIO_SYNC_TIMEOUT_MS;
   const deadline = started + timeoutMs;
   const remainingMs = () => deadline - Date.now();
 
+  const probeStartedAt = Date.now();
   const [videoProbe, donorProbe] = await Promise.all([
     probeStreams(options.videoUrl, Math.min(timeoutMs, 4_000), options.signal).catch(
       () => null
@@ -1399,14 +1658,18 @@ export async function detectReferenceAudioOffsetSec(
       () => null
     ),
   ]);
+  if (diagnostics) diagnostics.probeMs = Date.now() - probeStartedAt;
   if (options.signal?.aborted) return null;
   if (!videoProbe || !donorProbe) {
+    const elapsedMs = Date.now() - started;
+    if (diagnostics) diagnostics.elapsedMs = elapsedMs;
     logger.info(
       {
         reason: 'probe_failed',
         videoProbeOk: Boolean(videoProbe),
         donorProbeOk: Boolean(donorProbe),
-        elapsedMs: Date.now() - started,
+        ...syncDiagnosticsLogFields(diagnostics),
+        elapsedMs,
       },
       'A/V reference-audio auto-sync skipped'
     );
@@ -1417,12 +1680,15 @@ export async function detectReferenceAudioOffsetSec(
     (s) => s.relativeAudioIndex === options.audioTrackIndex
   );
   if (!target) {
+    const elapsedMs = Date.now() - started;
+    if (diagnostics) diagnostics.elapsedMs = elapsedMs;
     logger.info(
       {
         reason: 'target_track_missing',
         audioTrackIndex: options.audioTrackIndex,
         donorStreamCount: donorProbe.streams.length,
-        elapsedMs: Date.now() - started,
+        ...syncDiagnosticsLogFields(diagnostics),
+        elapsedMs,
       },
       'A/V reference-audio auto-sync skipped'
     );
@@ -1457,6 +1723,8 @@ export async function detectReferenceAudioOffsetSec(
   }
 
   if (!donorRef || !videoRef) {
+    const elapsedMs = Date.now() - started;
+    if (diagnostics) diagnostics.elapsedMs = elapsedMs;
     logger.info(
       {
         reason: 'no_shared_reference',
@@ -1464,7 +1732,8 @@ export async function detectReferenceAudioOffsetSec(
         targetLanguage: target.language,
         videoLanguages: videoProbe.streams.map((s) => s.language ?? 'und'),
         donorLanguages: donorProbe.streams.map((s) => s.language ?? 'und'),
-        elapsedMs: Date.now() - started,
+        ...syncDiagnosticsLogFields(diagnostics),
+        elapsedMs,
       },
       'A/V reference-audio auto-sync skipped'
     );
@@ -1493,11 +1762,14 @@ export async function detectReferenceAudioOffsetSec(
     !Number.isFinite(usableDuration) ||
     usableDuration < Math.max(36, windowSec * 2)
   ) {
+    const elapsedMs = Date.now() - started;
+    if (diagnostics) diagnostics.elapsedMs = elapsedMs;
     logger.info(
       {
         reason: 'duration_too_short',
         usableDuration,
-        elapsedMs: Date.now() - started,
+        ...syncDiagnosticsLogFields(diagnostics),
+        elapsedMs,
       },
       'A/V reference-audio auto-sync skipped'
     );
@@ -1508,8 +1780,10 @@ export async function detectReferenceAudioOffsetSec(
   const expectedOffset = options.audioDurationSec - options.videoDurationSec;
   const centers =
     Math.abs(expectedOffset) <= 2.0 ? [expectedOffset / 2] : [expectedOffset, 0];
+  if (diagnostics) diagnostics.centersPlanned = centers.length;
 
   const allCandidates: DubSyncWindowResult[] = [];
+  const allWindowCandidates: WindowCandidates[] = [];
   const failedWindows: Array<{
     startSec: number;
     elapsedMs: number;
@@ -1519,6 +1793,10 @@ export async function detectReferenceAudioOffsetSec(
 
   for (const center of centers) {
     if (remainingMs() <= 500 || options.signal?.aborted) break;
+    if (diagnostics) {
+      diagnostics.centersAttempted =
+        (diagnostics.centersAttempted ?? 0) + 1;
+    }
     const windows: WindowCandidates[] = [];
     const runRound = async (starts: number[]): Promise<void> => {
       let cursor = 0;
@@ -1536,13 +1814,23 @@ export async function detectReferenceAudioOffsetSec(
               videoRef.relativeAudioIndex,
               starts[index],
               windowSec,
-              Math.min(left, 9_500),
+              Math.min(left, REF_AUDIO_WINDOW_TIMEOUT_CAP_MS),
               options.signal,
               { referenceUrl: options.videoUrl, initialOffsetSec: center },
               maxLagSec,
               !isCrossLanguage,
               isCrossLanguage
             );
+            if (diagnostics) {
+              diagnostics.extractMs =
+                (diagnostics.extractMs ?? 0) + (result.decodeMs ?? 0);
+              diagnostics.dspMs =
+                (diagnostics.dspMs ?? 0) + (result.dspMs ?? 0);
+              if (result.candidates.length > 0) {
+                diagnostics.windowsSucceeded =
+                  (diagnostics.windowsSucceeded ?? 0) + 1;
+              }
+            }
             if (result.candidates.length > 0) windows.push(result);
             else {
               failedWindows.push({
@@ -1552,6 +1840,16 @@ export async function detectReferenceAudioOffsetSec(
               });
             }
           } catch (error) {
+            if (diagnostics) {
+              diagnostics.extractMs =
+                (diagnostics.extractMs ?? 0) +
+                (Date.now() - windowStartedAt);
+              if (isSyncTimeoutError(error)) {
+                diagnostics.windowsTimedOut =
+                  (diagnostics.windowsTimedOut ?? 0) + 1;
+              }
+              recordSyncProcessFailure(diagnostics, error);
+            }
             failedWindows.push({
               startSec: starts[index],
               elapsedMs: Date.now() - windowStartedAt,
@@ -1577,6 +1875,7 @@ export async function detectReferenceAudioOffsetSec(
       aggregated = aggregateResults(windows, Infinity);
     }
     allCandidates.push(...windows.flatMap((w) => w.candidates));
+    allWindowCandidates.push(...windows);
     if (
       aggregated &&
       hasStrictReferenceAudioConsensus({
@@ -1590,8 +1889,15 @@ export async function detectReferenceAudioOffsetSec(
     }
   }
 
+  const clusterSummary = summarizeBestCluster(allWindowCandidates, Infinity);
+  if (diagnostics) {
+    diagnostics.bestClusterSize = clusterSummary.size;
+    diagnostics.bestClusterSpreadSec = clusterSummary.spreadSec;
+    diagnostics.bestClusterScore = clusterSummary.score;
+  }
   if (options.signal?.aborted) return null;
   const elapsedMs = Date.now() - started;
+  if (diagnostics) diagnostics.elapsedMs = elapsedMs;
   const failedLog =
     failedWindows.length > 0
       ? {
@@ -1612,6 +1918,7 @@ export async function detectReferenceAudioOffsetSec(
         containerStartDeltaSec,
         windows: allCandidates.map(compactWindow),
         ...failedLog,
+        ...syncDiagnosticsLogFields(diagnostics),
         elapsedMs,
       },
       isCrossLanguage
@@ -1634,6 +1941,7 @@ export async function detectReferenceAudioOffsetSec(
       containerStartDeltaSec,
       windows: allCandidates.map(compactWindow),
       ...failedLog,
+      ...syncDiagnosticsLogFields(diagnostics),
       elapsedMs,
     },
     isCrossLanguage

@@ -324,6 +324,7 @@ async function resolveClientAudioDelayMs(
       durationSec,
       initialOffsetSec,
       timeoutMs,
+      diagnostics: { caller: 'inject' },
     });
     if (result && hasStrictCrossFileConsensus(result)) {
       const delayMs = Math.max(

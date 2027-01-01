@@ -1,6 +1,14 @@
 import { spawn } from 'node:child_process';
 import { createLogger } from '../utils/index.js';
 import type { HlsVideoProxy, HlsVideoSourceSegment } from './hls-video-index.js';
+import {
+  appendStderrTail,
+  prepareSyncDiagnostics,
+  recordSyncProcessFailure,
+  syncDiagnosticsLogFields,
+  syncProcessError,
+  type SyncCallDiagnostics,
+} from './sync-diagnostics.js';
 
 const logger = createLogger('mux');
 
@@ -54,6 +62,8 @@ export interface DetectAvOffsetOptions {
    * errors and blank frames remain `null` (inconclusive).
    */
   reportMismatch?: boolean;
+  /** Optional mutable sink filled even when detection returns null. */
+  diagnostics?: SyncCallDiagnostics;
 }
 
 export interface AvOffsetResult {
@@ -73,31 +83,35 @@ function runFfmpegRaw(
   signal?: AbortSignal
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    const child = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let total = 0;
+    let stderrRaw = '';
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else resolve(Buffer.concat(chunks, total));
     };
     const onAbort = () => {
       child.kill('SIGKILL');
-      finish(new Error('av-sync aborted'));
+      finish(syncProcessError('av-sync aborted', stderrRaw, total, 'aborted'));
     };
     if (signal?.aborted) {
       child.kill('SIGKILL');
-      finish(new Error('av-sync aborted'));
+      finish(syncProcessError('av-sync aborted', stderrRaw, total, 'aborted'));
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       child.kill('SIGKILL');
-      finish(new Error('av-sync ffmpeg timeout'));
+      finish(
+        syncProcessError('av-sync ffmpeg timeout', stderrRaw, total, 'timeout')
+      );
     }, timeoutMs);
     timer.unref?.();
 
@@ -107,15 +121,63 @@ function runFfmpegRaw(
       // Guard against runaway output (~20 MiB cap; expected is <200 KiB).
       if (total > 20 * 1024 * 1024) {
         child.kill('SIGKILL');
-        finish(new Error('av-sync output limit exceeded'));
+        finish(
+          syncProcessError(
+            'av-sync output limit exceeded',
+            stderrRaw,
+            total,
+            'output_limit'
+          )
+        );
       }
     });
-    child.once('error', (err) => finish(err));
+    // Keep a bounded stderr tail so failures can be classified and redacted.
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrRaw = appendStderrTail(stderrRaw, chunk);
+    });
+    child.once('error', (err) =>
+      finish(syncProcessError(err.message, stderrRaw, total))
+    );
     child.once('close', (code) => {
       if (code === 0 && total >= FRAME_BYTES) finish();
-      else finish(new Error(`av-sync ffmpeg exited ${code} (${total} bytes)`));
+      else {
+        finish(
+          syncProcessError(
+            `av-sync ffmpeg exited ${code} (${total} bytes)`,
+            stderrRaw,
+            total,
+            code === 0 ? 'eof' : undefined
+          )
+        );
+      }
     });
   });
+}
+
+async function runFfmpegObserved(
+  args: string[],
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  diagnostics: SyncCallDiagnostics | undefined
+): Promise<Buffer> {
+  const started = Date.now();
+  try {
+    const buf = await runFfmpegRaw(args, timeoutMs, signal);
+    if (diagnostics) {
+      diagnostics.extractMs =
+        (diagnostics.extractMs ?? 0) + (Date.now() - started);
+      // Keep bytesRead paired with a recorded failure when one occurred earlier.
+      if (!diagnostics.stderrClass) diagnostics.bytesRead = buf.length;
+    }
+    return buf;
+  } catch (error) {
+    if (diagnostics) {
+      diagnostics.extractMs =
+        (diagnostics.extractMs ?? 0) + (Date.now() - started);
+      recordSyncProcessFailure(diagnostics, error);
+    }
+    throw error;
+  }
 }
 
 interface NormalizedFrame {
@@ -204,7 +266,8 @@ async function extractVideoRefFrames(
   video: AvSyncVideoSource,
   targetSec: number,
   timeoutMs: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  diagnostics?: SyncCallDiagnostics
 ): Promise<{ refTimeSec: number; frames: NormalizedFrame[] } | null> {
   // Use the exact same FINE_FPS filter as Pass 2 so ffmpeg's fps bucket rounding
   // cancels out to 0ms instead of introducing a +0.5s shift from fps=1.
@@ -222,7 +285,7 @@ async function extractVideoRefFrames(
       seg.duration < PAIR_GAP_SEC + 0.5 && seg.index + 1 < video.segments.length
         ? seg.index + 1
         : seg.index;
-    const buf = await runFfmpegRaw(
+    const buf = await runFfmpegObserved(
       [
         '-hide_banner', '-nostdin', '-loglevel', 'error',
         ...FAST_DECODE_ARGS,
@@ -237,14 +300,15 @@ async function extractVideoRefFrames(
         'pipe:1',
       ],
       timeoutMs,
-      signal
+      signal,
+      diagnostics
     );
     const frames = pickPair(splitFrames(buf));
     if (!frames) return null;
     return { refTimeSec: seg.start, frames };
   }
 
-  const buf = await runFfmpegRaw(
+  const buf = await runFfmpegObserved(
     [
       '-hide_banner', '-nostdin', '-loglevel', 'error',
       ...FAST_DECODE_ARGS,
@@ -257,7 +321,8 @@ async function extractVideoRefFrames(
       'pipe:1',
     ],
     timeoutMs,
-    signal
+    signal,
+    diagnostics
   );
   const frames = pickPair(splitFrames(buf));
   if (!frames) return null;
@@ -271,12 +336,13 @@ async function extractAudioCandidateFrames(
   fps: number,
   timeoutMs: number,
   signal?: AbortSignal,
-  tempoRatio = 1
+  tempoRatio = 1,
+  diagnostics?: SyncCallDiagnostics
 ): Promise<NormalizedFrame[]> {
   const rawStart = Math.max(0, startSec * tempoRatio);
   const rawDur = Math.max(0.5, durationSec * tempoRatio);
   const sampleFps = tempoRatio !== 1 ? fps / tempoRatio : fps;
-  const buf = await runFfmpegRaw(
+  const buf = await runFfmpegObserved(
     [
       '-hide_banner', '-nostdin', '-loglevel', 'error',
       ...avSyncDecodeArgs(fps),
@@ -289,7 +355,8 @@ async function extractAudioCandidateFrames(
       'pipe:1',
     ],
     timeoutMs,
-    signal
+    signal,
+    diagnostics
   );
   return splitFrames(buf);
 }
@@ -344,8 +411,26 @@ export async function detectAvOffsetSec(
 ): Promise<AvOffsetResult | null> {
   const started = Date.now();
   const timeoutMs = options.timeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
+  const diagnostics = prepareSyncDiagnostics(options.diagnostics, timeoutMs);
+  try {
+    return await detectAvOffsetSecInner(options, started, timeoutMs, diagnostics);
+  } finally {
+    if (diagnostics) diagnostics.elapsedMs = Date.now() - started;
+  }
+}
+
+async function detectAvOffsetSecInner(
+  options: DetectAvOffsetOptions,
+  started: number,
+  timeoutMs: number,
+  diagnostics: SyncCallDiagnostics | undefined
+): Promise<AvOffsetResult | null> {
   const deadline = started + timeoutMs;
   const remainingMs = () => Math.max(250, deadline - Date.now());
+  if (diagnostics) {
+    diagnostics.extractMs = 0;
+    diagnostics.dspMs = 0;
+  }
   const failures: string[] = [];
   let positiveMismatch = false;
   const fail = (reason: string) => {
@@ -398,7 +483,13 @@ export async function detectAvOffsetSec(
       : passController.signal;
     try {
       const [ref, ...candLists] = await Promise.all([
-        extractVideoRefFrames(options.video, targetSec, remainingMs(), passSignal),
+        extractVideoRefFrames(
+          options.video,
+          targetSec,
+          remainingMs(),
+          passSignal,
+          diagnostics
+        ),
         ...windows.map((win) =>
           extractAudioCandidateFrames(
             options.audioUrl,
@@ -407,7 +498,8 @@ export async function detectAvOffsetSec(
             COARSE_FPS,
             remainingMs(),
             passSignal,
-            tempoRatio
+            tempoRatio,
+            diagnostics
           )
         ),
       ]);
@@ -429,6 +521,7 @@ export async function detectAvOffsetSec(
 
     let bestCoarseAudioTime = 0;
     let bestCoarseScore = -1;
+    const coarseDspStartedAt = Date.now();
     for (let w = 0; w < windows.length; w++) {
       const cands = windowFrames[w];
       if (!cands || cands.length === 0) continue;
@@ -441,6 +534,10 @@ export async function detectAvOffsetSec(
         bestCoarseScore = m.score;
         bestCoarseAudioTime = windows[w].startSec + m.index / COARSE_FPS;
       }
+    }
+    if (diagnostics) {
+      diagnostics.dspMs =
+        (diagnostics.dspMs ?? 0) + (Date.now() - coarseDspStartedAt);
     }
     if (bestCoarseScore < MIN_COARSE_NCC) {
       // A score above the -1 sentinel means valid non-blank frames were
@@ -470,13 +567,19 @@ export async function detectAvOffsetSec(
           FINE_FPS,
           remainingMs(),
           options.signal,
-          tempoRatio
+          tempoRatio,
+          diagnostics
         );
+        const fineDspStartedAt = Date.now();
         const fine = bestMatchIndex(
           refResult.frames,
           fineCandidates,
           Math.round(PAIR_GAP_SEC * FINE_FPS)
         );
+        if (diagnostics) {
+          diagnostics.dspMs =
+            (diagnostics.dspMs ?? 0) + (Date.now() - fineDspStartedAt);
+        }
         if (fine.index >= 0 && fine.score >= MIN_FINE_NCC) {
           finalOffset = fineStart + fine.index / FINE_FPS - refResult.refTimeSec;
           finalScore = fine.score;
@@ -539,7 +642,8 @@ export async function detectAvOffsetSec(
               options.video,
               lateTargetSec,
               remainingMs(),
-              lateSignal
+              lateSignal,
+              diagnostics
             ),
             extractAudioCandidateFrames(
               options.audioUrl,
@@ -548,7 +652,8 @@ export async function detectAvOffsetSec(
               FINE_FPS,
               remainingMs(),
               lateSignal,
-              tempoRatio
+              tempoRatio,
+              diagnostics
             ),
           ]);
           const richLateScene =
@@ -556,11 +661,16 @@ export async function detectAvOffsetSec(
             lateRef.frames.every((f) => f.std >= 14) &&
             lateCands.some((f) => f.std >= 14);
           if (richLateScene && lateRef) {
+            const lateDspStartedAt = Date.now();
             const lateMatch = bestMatchIndex(
               lateRef.frames,
               lateCands,
               Math.round(PAIR_GAP_SEC * FINE_FPS)
             );
+            if (diagnostics) {
+              diagnostics.dspMs =
+                (diagnostics.dspMs ?? 0) + (Date.now() - lateDspStartedAt);
+            }
             const lateOffset =
               lateMatch.index >= 0
                 ? lateStart + lateMatch.index / FINE_FPS - lateRef.refTimeSec
@@ -572,6 +682,7 @@ export async function detectAvOffsetSec(
             const cutBroken = lateMatch.score < 0.58;
             if (drifted || cutBroken) {
               const elapsedMs = Date.now() - started;
+              if (diagnostics) diagnostics.elapsedMs = elapsedMs;
               logger.warn(
                 {
                   earlyOffsetSec: Math.round(finalOffset * 1000) / 1000,
@@ -580,6 +691,7 @@ export async function detectAvOffsetSec(
                     : null,
                   earlyConfidence: Math.round(finalScore * 1000) / 1000,
                   lateConfidence: Math.round(lateMatch.score * 1000) / 1000,
+                  ...syncDiagnosticsLogFields(diagnostics),
                   elapsedMs,
                 },
                 'A/V auto-sync detected mid-stream cut or progressive drift; skipping constant offset'
@@ -602,6 +714,7 @@ export async function detectAvOffsetSec(
     const rounded = Math.round(finalOffset * 1000) / 1000;
     const applied = Math.abs(rounded) < MIN_APPLY_OFFSET_SEC ? 0 : rounded;
     const elapsedMs = Date.now() - started;
+    if (diagnostics) diagnostics.elapsedMs = elapsedMs;
     logger.info(
       {
         offsetSec: applied,
@@ -609,6 +722,7 @@ export async function detectAvOffsetSec(
         confidence: Math.round(finalScore * 1000) / 1000,
         videoDurationSec: Math.round(videoDur * 100) / 100,
         audioDurationSec: Math.round(audioDur * 100) / 100,
+        ...syncDiagnosticsLogFields(diagnostics),
         elapsedMs,
       },
       'A/V auto-sync offset detected'
@@ -618,12 +732,28 @@ export async function detectAvOffsetSec(
 
   if (options.reportMismatch && positiveMismatch && !hadInconclusiveAbort) {
     const elapsedMs = Date.now() - started;
+    if (diagnostics) diagnostics.elapsedMs = elapsedMs;
     logger.warn(
-      { failures, timeoutMs, elapsedMs },
+      {
+        failures,
+        timeoutMs,
+        ...syncDiagnosticsLogFields(diagnostics),
+        elapsedMs,
+      },
       'A/V auto-sync found a positive frame mismatch'
     );
     return { offsetSec: 0, confidence: 0, elapsedMs, mismatch: true };
   }
-  logger.warn({ failures, timeoutMs }, 'A/V auto-sync could not confirm an offset');
+  const elapsedMs = Date.now() - started;
+  if (diagnostics) diagnostics.elapsedMs = elapsedMs;
+  logger.warn(
+    {
+      failures,
+      timeoutMs,
+      ...syncDiagnosticsLogFields(diagnostics),
+      elapsedMs,
+    },
+    'A/V auto-sync could not confirm an offset'
+  );
   return null;
 }
