@@ -55,6 +55,7 @@ import {
 const logger = createLogger('mux');
 
 import {
+  AIOMUX_LISTING_PROBE_CONCURRENCY_DEFAULT,
   AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
   AIOMUX_PROBE_CONCURRENCY_DEFAULT,
   AIOMUX_PROBE_CONCURRENCY_MAX,
@@ -63,6 +64,7 @@ import {
   envPositiveMs,
   getAiomuxMaxUsers,
   isAiomuxOneConfigPerAccount,
+  muxAudioPrewarmEnabled,
   muxHlsBackgroundReadRate,
   muxHlsCacheDir,
   muxHlsCacheMaxBytes,
@@ -72,6 +74,7 @@ import {
   muxHlsPrefetchAhead,
   muxHlsSyncWaitMs,
   muxLazyProbeEnabled,
+  muxListingProbeConcurrency,
   muxMaxProbeCandidates,
   muxProbeConcurrency,
   muxSkipOpenOnCachedMediaInfo,
@@ -79,6 +82,7 @@ import {
 } from './env.js';
 
 export {
+  AIOMUX_LISTING_PROBE_CONCURRENCY_DEFAULT,
   AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT,
   AIOMUX_PROBE_CONCURRENCY_DEFAULT,
   AIOMUX_PROBE_CONCURRENCY_MAX,
@@ -87,6 +91,7 @@ export {
   envPositiveMs,
   getAiomuxMaxUsers,
   isAiomuxOneConfigPerAccount,
+  muxAudioPrewarmEnabled,
   muxHlsBackgroundReadRate,
   muxHlsCacheDir,
   muxHlsCacheMaxBytes,
@@ -96,6 +101,7 @@ export {
   muxHlsPrefetchAhead,
   muxHlsSyncWaitMs,
   muxLazyProbeEnabled,
+  muxListingProbeConcurrency,
   muxMaxProbeCandidates,
   muxProbeConcurrency,
   muxSkipOpenOnCachedMediaInfo,
@@ -4406,7 +4412,10 @@ async function selectMuxPairWithProbe(
       preferred.some((language) => hasTargetLanguage(ranked[0]!, language))
   );
   const prewarmController =
-    options.parallelAudioPrewarm && probeConcurrency > 1 && !topVideoHasTargetLang
+    options.parallelAudioPrewarm &&
+    muxAudioPrewarmEnabled() &&
+    probeConcurrency > 1 &&
+    !topVideoHasTargetLang
       ? new AbortController()
       : undefined;
   const prewarmSignal =

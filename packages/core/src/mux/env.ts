@@ -14,6 +14,7 @@ export const AIOMUX_MAX_PROBE_CANDIDATES_DEFAULT = 9;
 const AIOMUX_MAX_PROBE_CANDIDATES_MIN = 1;
 const AIOMUX_MAX_PROBE_CANDIDATES_MAX = 12;
 export const AIOMUX_PROBE_CONCURRENCY_DEFAULT = 1;
+export const AIOMUX_LISTING_PROBE_CONCURRENCY_DEFAULT = 2;
 const AIOMUX_PROBE_CONCURRENCY_MIN = 1;
 export const AIOMUX_PROBE_CONCURRENCY_MAX = 3;
 
@@ -202,6 +203,28 @@ export function muxMaxProbeCandidates(
   );
 }
 
+function parseClampedConcurrency(
+  name: string,
+  fallback: number,
+  env: NodeJS.ProcessEnv
+): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^-?\d+$/.test(raw)) {
+    logger.warn({ value: '<invalid>' }, `invalid ${name}; using default`);
+    return fallback;
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    logger.warn({ value: '<invalid>' }, `invalid ${name}; using default`);
+    return fallback;
+  }
+  return Math.min(
+    AIOMUX_PROBE_CONCURRENCY_MAX,
+    Math.max(AIOMUX_PROBE_CONCURRENCY_MIN, value)
+  );
+}
+
 /**
  * Per-role probe concurrency (`AIOMUX_PROBE_CONCURRENCY`), clamped to `[1, 3]`
  * with default `1` (sequential probing to avoid flooding debrid accounts).
@@ -209,27 +232,39 @@ export function muxMaxProbeCandidates(
 export function muxProbeConcurrency(
   env: NodeJS.ProcessEnv = process.env
 ): number {
-  const raw = env.AIOMUX_PROBE_CONCURRENCY?.trim();
-  if (!raw) return AIOMUX_PROBE_CONCURRENCY_DEFAULT;
-  if (!/^-?\d+$/.test(raw)) {
-    logger.warn(
-      { value: '<invalid>' },
-      'invalid AIOMUX_PROBE_CONCURRENCY; using default'
-    );
-    return AIOMUX_PROBE_CONCURRENCY_DEFAULT;
-  }
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value)) {
-    logger.warn(
-      { value: '<invalid>' },
-      'invalid AIOMUX_PROBE_CONCURRENCY; using default'
-    );
-    return AIOMUX_PROBE_CONCURRENCY_DEFAULT;
-  }
-  return Math.min(
-    AIOMUX_PROBE_CONCURRENCY_MAX,
-    Math.max(AIOMUX_PROBE_CONCURRENCY_MIN, value)
+  return parseClampedConcurrency(
+    'AIOMUX_PROBE_CONCURRENCY',
+    AIOMUX_PROBE_CONCURRENCY_DEFAULT,
+    env
   );
+}
+
+/**
+ * Listing-time probe concurrency (`AIOMUX_LISTING_PROBE_CONCURRENCY`), clamped
+ * to `[1, 3]` with default `2`. Only listing-time selections use this; lazy
+ * playback ignores it and other flows keep `AIOMUX_PROBE_CONCURRENCY`.
+ */
+export function muxListingProbeConcurrency(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  return parseClampedConcurrency(
+    'AIOMUX_LISTING_PROBE_CONCURRENCY',
+    AIOMUX_LISTING_PROBE_CONCURRENCY_DEFAULT,
+    env
+  );
+}
+
+/**
+ * Opt-in parallel audio prewarm (`AIOMUX_AUDIO_PREWARM=1` or `true`).
+ * Disabled by default to avoid opening extra audio donors on debrid accounts;
+ * when enabled it still requires effective probe concurrency above 1 and is
+ * bounded by `AIOMUX_MAX_PROBE_CANDIDATES`.
+ */
+export function muxAudioPrewarmEnabled(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const value = env.AIOMUX_AUDIO_PREWARM?.trim().toLowerCase();
+  return value === '1' || value === 'true';
 }
 
 /**

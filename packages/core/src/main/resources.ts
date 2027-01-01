@@ -20,7 +20,6 @@ import { resolveServiceWrappedStreams } from './serviceWrapper.js';
 import { resolveRemuxDbMediaInfo } from '../remuxdb/wrap.js';
 import { resolveStoredMediaInfo } from '../media-info/lookup.js';
 import {
-  STREAM_MERGE_LISTING_PROBE_CONCURRENCY,
   applyStreamMergeDeferredCards,
   createStreamMergeDeferredCards,
   injectStreamMergePresetStreams,
@@ -29,7 +28,11 @@ import {
   streamMergeListWaitBudgetMs,
   type StreamMergeDeferredCards,
 } from '../mux/inject.js';
-import { muxRegistry, streamMergeBestOfBothEnabled } from '../mux/index.js';
+import {
+  muxListingProbeConcurrency,
+  muxRegistry,
+  streamMergeBestOfBothEnabled,
+} from '../mux/index.js';
 import { isHlsPlaybackActive, waitForHlsIdle } from '../mux/hls-session.js';
 import { idsFromVideoId, onPreloadRedirect } from '../media-info/play.js';
 import { PLAYBACK_PATH_PREFIX, withPlayPath } from '../debrid/utils.js';
@@ -1136,7 +1139,7 @@ export async function getStreams(
     refreshStreams,
     streamMergeWaitBudgetMs,
     hiddenStreams,
-    preCaching ? undefined : STREAM_MERGE_LISTING_PROBE_CONCURRENCY
+    preCaching ? undefined : muxListingProbeConcurrency()
   );
   let finalStreams = processResults.streams;
   const pipelineTimings = processResults.timings;

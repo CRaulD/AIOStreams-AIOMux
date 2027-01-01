@@ -92,8 +92,19 @@ function audioAddon(stream: ParsedStream): ParsedStream {
 
 beforeEach(() => resetMuxProbeState());
 
+function setAudioPrewarm(t: TestContext, value: string | undefined): void {
+  const prev = process.env.AIOMUX_AUDIO_PREWARM;
+  if (value === undefined) delete process.env.AIOMUX_AUDIO_PREWARM;
+  else process.env.AIOMUX_AUDIO_PREWARM = value;
+  t.after(() => {
+    if (prev === undefined) delete process.env.AIOMUX_AUDIO_PREWARM;
+    else process.env.AIOMUX_AUDIO_PREWARM = prev;
+  });
+}
+
 describe('mux prewarm', () => {
-  it('prewarms priority audio before video confirms and reuses the opened audio without reopening', async (t) => {
+  it('prewarms priority audio before video confirms when AIOMUX_AUDIO_PREWARM=1 and reuses the opened audio without reopening', async (t) => {
+    setAudioPrewarm(t, '1');
     const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
     process.env.AIOMUX_PROBE_CONCURRENCY = '3';
     t.after(() => {
@@ -146,7 +157,57 @@ describe('mux prewarm', () => {
     assert.equal(a1MediaInfoCalls, 1, `expected 1 mediaInfo for a1, got ${a1MediaInfoCalls}`);
   });
 
+  it('does not prewarm by default when AIOMUX_AUDIO_PREWARM is unset', async (t) => {
+    setAudioPrewarm(t, undefined);
+    const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    process.env.AIOMUX_PROBE_CONCURRENCY = '3';
+    t.after(() => {
+      if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+    });
+    const v1 = stream('https://v.default-noprewarm.test/v1.mkv', '2160p');
+    const v2 = stream('https://v.default-noprewarm.test/v2.mkv', '1440p');
+    const a1 = audioAddon(
+      stream('https://a.default-noprewarm.test/a1.mkv', '1080p', true)
+    );
+
+    const events: string[] = [];
+    let releaseVideo!: () => void;
+    const videoGate = new Promise<void>((resolve) => {
+      releaseVideo = resolve;
+    });
+    mockProbes(t, async (url) => {
+      if (url === a1.url) {
+        events.push('audio');
+        return media(false, 'por');
+      }
+      if (url === v1.url) {
+        events.push('video-start');
+        await videoGate;
+        events.push('video-end');
+        return media(true);
+      }
+      return media(false);
+    });
+
+    setTimeout(() => releaseVideo(), 20);
+    const pair = await selectMuxPairAsync([v1, v2, a1], {
+      parallelAudioPrewarm: true,
+      videoAddons: ['Test'],
+      audioAddons: ['AudioAddon'],
+    });
+
+    assert.ok(pair);
+    const audioIdx = events.indexOf('audio');
+    const videoEndIdx = events.indexOf('video-end');
+    assert.ok(
+      audioIdx === -1 || videoEndIdx === -1 || audioIdx > videoEndIdx,
+      `audio prewarm must stay off by default: ${JSON.stringify(events)}`
+    );
+  });
+
   it('does not prewarm when parallelAudioPrewarm is not enabled', async (t) => {
+    setAudioPrewarm(t, '1');
     const v1 = stream('https://v.noprewarm.test/v1.mkv', '2160p');
     const v2 = stream('https://v.noprewarm.test/v2.mkv', '1440p');
     const v3 = stream('https://v.noprewarm.test/v3.mkv', '1080p');
@@ -217,6 +278,7 @@ describe('mux prewarm', () => {
   });
 
   it('does not stall pool when reused prewarm hangs and candidate timeout aborts the wait', async (t) => {
+    setAudioPrewarm(t, '1');
     const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
     process.env.AIOMUX_PROBE_CONCURRENCY = '3';
     t.after(() => {
@@ -292,6 +354,7 @@ describe('mux prewarm', () => {
   });
 
   it('does not demote a prewarm-confirmed donor with >2s duration diff below unprobed candidates', async (t) => {
+    setAudioPrewarm(t, '1');
     const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
     process.env.AIOMUX_PROBE_CONCURRENCY = '3';
     t.after(() => {
@@ -383,6 +446,7 @@ describe('mux prewarm', () => {
   });
 
   it('caps parallel audio prewarm by AIOMUX_MAX_PROBE_CANDIDATES', async (t) => {
+    setAudioPrewarm(t, '1');
     const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
     const prevMax = process.env.AIOMUX_MAX_PROBE_CANDIDATES;
     process.env.AIOMUX_PROBE_CONCURRENCY = '3';
@@ -421,6 +485,7 @@ describe('mux prewarm', () => {
   });
 
   it('skips audio prewarm when the top video already advertises the target language', async (t) => {
+    setAudioPrewarm(t, '1');
     const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
     process.env.AIOMUX_PROBE_CONCURRENCY = '3';
     t.after(() => {

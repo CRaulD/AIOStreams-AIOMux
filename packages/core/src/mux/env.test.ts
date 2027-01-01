@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   getAiomuxMaxUsers,
   isAiomuxOneConfigPerAccount,
+  muxAudioPrewarmEnabled,
   muxLazyProbeEnabled,
+  muxListingProbeConcurrency,
   muxProbeConcurrency,
   muxSkipOpenOnCachedMediaInfo,
 } from './env.js';
@@ -48,6 +50,28 @@ describe('AIOMux signup limit env helpers', () => {
     assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '9' }), 3);
     assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: 'abc' }), 1);
     assert.equal(muxProbeConcurrency({ AIOMUX_PROBE_CONCURRENCY: '1.5' }), 1);
+  });
+
+  it('clamps AIOMUX_LISTING_PROBE_CONCURRENCY to [1, 3] with default 2', () => {
+    assert.equal(muxListingProbeConcurrency({}), 2);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: '' }), 2);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: '0' }), 1);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: '-2' }), 1);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: '1' }), 1);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: ' 2 ' }), 2);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: '3' }), 3);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: '9' }), 3);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: 'abc' }), 2);
+    assert.equal(muxListingProbeConcurrency({ AIOMUX_LISTING_PROBE_CONCURRENCY: '1.5' }), 2);
+  });
+
+  it('parses AIOMUX_AUDIO_PREWARM defaulting to false', () => {
+    assert.equal(muxAudioPrewarmEnabled({}), false);
+    assert.equal(muxAudioPrewarmEnabled({ AIOMUX_AUDIO_PREWARM: '0' }), false);
+    assert.equal(muxAudioPrewarmEnabled({ AIOMUX_AUDIO_PREWARM: 'false' }), false);
+    assert.equal(muxAudioPrewarmEnabled({ AIOMUX_AUDIO_PREWARM: '1' }), true);
+    assert.equal(muxAudioPrewarmEnabled({ AIOMUX_AUDIO_PREWARM: 'true' }), true);
+    assert.equal(muxAudioPrewarmEnabled({ AIOMUX_AUDIO_PREWARM: ' TRUE ' }), true);
   });
 
   it('parses AIOMUX_SKIP_OPEN_ON_CACHED_MEDIA_INFO defaulting to true', () => {

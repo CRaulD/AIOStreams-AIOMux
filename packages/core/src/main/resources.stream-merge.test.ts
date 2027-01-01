@@ -19,13 +19,16 @@ import { StreamContext } from '../streams/index.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
 import {
-  STREAM_MERGE_LISTING_PROBE_CONCURRENCY,
   injectMuxStreams,
   injectStreamMergeStreams,
   shouldInjectLegacyMux,
   streamMergeListWaitBudgetMs,
 } from '../mux/inject.js';
-import { muxProbe, muxRegistry } from '../mux/index.js';
+import {
+  muxListingProbeConcurrency,
+  muxProbe,
+  muxRegistry,
+} from '../mux/index.js';
 import { evaluateProxyStream } from '../streams/proxifier.js';
 import { shouldCollectIndependentMergePool } from '../streams/utils.js';
 import { logRingBuffer } from '../logging/ring-buffer.js';
@@ -1154,14 +1157,21 @@ describe('Stream Merge pipeline', () => {
     assert.equal(findMerge(sortedStreams)?.filename, web.filename);
   });
 
-  it('uses bounded listing probe concurrency even when the env default stays sequential', async (t) => {
+  it('uses bounded listing probe concurrency from AIOMUX_LISTING_PROBE_CONCURRENCY while the env default stays sequential', async (t) => {
     setServerGate(t, true);
     const prevConc = process.env.AIOMUX_PROBE_CONCURRENCY;
+    const prevListingConc = process.env.AIOMUX_LISTING_PROBE_CONCURRENCY;
     delete process.env.AIOMUX_PROBE_CONCURRENCY;
+    delete process.env.AIOMUX_LISTING_PROBE_CONCURRENCY;
     t.after(() => {
       if (prevConc === undefined) delete process.env.AIOMUX_PROBE_CONCURRENCY;
       else process.env.AIOMUX_PROBE_CONCURRENCY = prevConc;
+      if (prevListingConc === undefined)
+        delete process.env.AIOMUX_LISTING_PROBE_CONCURRENCY;
+      else process.env.AIOMUX_LISTING_PROBE_CONCURRENCY = prevListingConc;
     });
+    const listingConcurrency = muxListingProbeConcurrency();
+    assert.equal(listingConcurrency, 2);
     const base = 'https://listing-concurrency.test';
     const videos = ['2160p', '1440p', '1080p', '720p'].map((resolution) =>
       makeStream({
@@ -1177,12 +1187,12 @@ describe('Stream Merge pipeline', () => {
     const videoGate = new Promise<void>((resolve) => {
       releaseVideoProbe = resolve;
     });
-    let threeVideosOpenedBeforeRelease = false;
+    let listingVideosOpenedBeforeRelease = false;
     const opened: string[] = [];
     t.mock.method(muxProbe, 'open', async (url: string) => {
       opened.push(url);
-      if (opened.filter((openedUrl) => videoUrls.has(openedUrl)).length >= STREAM_MERGE_LISTING_PROBE_CONCURRENCY) {
-        threeVideosOpenedBeforeRelease = true;
+      if (opened.filter((openedUrl) => videoUrls.has(openedUrl)).length >= listingConcurrency) {
+        listingVideosOpenedBeforeRelease = true;
         releaseVideoProbe();
       }
       return {
@@ -1227,17 +1237,17 @@ describe('Stream Merge pipeline', () => {
 
     const started = Date.now();
     const { result } = await runPipeline([...videos, audio], { enabled: true }, {
-      probeConcurrency: STREAM_MERGE_LISTING_PROBE_CONCURRENCY,
+      probeConcurrency: listingConcurrency,
     });
     const elapsed = Date.now() - started;
-    assert.equal(threeVideosOpenedBeforeRelease, true);
+    assert.equal(listingVideosOpenedBeforeRelease, true);
     assert.ok(
       elapsed < 900,
-      `listing selection should overlap the first ${STREAM_MERGE_LISTING_PROBE_CONCURRENCY} probes (${elapsed}ms)`
+      `listing selection should overlap the first ${listingConcurrency} probes (${elapsed}ms)`
     );
     assert.equal(
       opened.filter((url) => videoUrls.has(url)).length,
-      STREAM_MERGE_LISTING_PROBE_CONCURRENCY,
+      listingConcurrency,
       'only the first bounded video batch should open before settling'
     );
     assert.ok(findMerge(result.streams));

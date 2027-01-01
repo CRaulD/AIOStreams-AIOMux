@@ -499,12 +499,6 @@ const SELECTION_WORK_GRACE_MS = 1_000;
 export const STREAM_MERGE_LIST_TOTAL_TARGET_MS = 20_000;
 export const STREAM_MERGE_LIST_MIN_WAIT_MS = 6_000;
 export const STREAM_MERGE_LIST_MAX_WAIT_MS = 12_000;
-/**
- * Bounded per-role parallelism for listing-time selection so a cold first
- * load fits the list wait budget. Playback and background flows keep the
- * configured AIOMUX_PROBE_CONCURRENCY default (1).
- */
-export const STREAM_MERGE_LISTING_PROBE_CONCURRENCY = 3;
 const SELECTION_REUSE_TTL_MS = 45_000;
 const SELECTION_RETRY_DELAY_MS = 1_000;
 /** Only retry a null selection that failed fast; a near-deadline failure is a real miss. */
