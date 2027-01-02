@@ -47,8 +47,16 @@ const DEFAULT_DUB_SYNC_TIMEOUT_MS = 14_000;
  * extra windows to supply the third agreeing result.
  */
 const WINDOW_TIMEOUT_MS = 7_000;
-/** Mirrors the ref-audio per-window cap used below; reported for PR1 diagnostics only. */
-const REF_AUDIO_WINDOW_TIMEOUT_CAP_MS = 9_500;
+/** Per-window cap for reference-audio alignment; leaves room for the third window. */
+const REF_AUDIO_WINDOW_TIMEOUT_CAP_MS = 5_000;
+/**
+ * Single-center reference-audio runs (near-zero gap, e.g. large 4K remuxes)
+ * have no second center competing for the budget, so each window may use the
+ * full dub cap and all three initial windows can overlap.
+ */
+const REF_AUDIO_SINGLE_CENTER_CONCURRENCY = 3;
+/** Do not open an extra reference-audio round when less than this remains. */
+const REF_AUDIO_MIN_ROUND_MS = 2_500;
 
 export interface DetectDubOffsetOptions {
   /** Full release file containing the target-language audio track. */
@@ -1780,7 +1788,11 @@ async function detectReferenceAudioOffsetSecInner(
   const expectedOffset = options.audioDurationSec - options.videoDurationSec;
   const centers =
     Math.abs(expectedOffset) <= 2.0 ? [expectedOffset / 2] : [expectedOffset, 0];
-  if (diagnostics) diagnostics.centersPlanned = centers.length;
+  const windowTimeoutCapMs = refAudioWindowTimeoutCapMs(centers.length);
+  if (diagnostics) {
+    diagnostics.centersPlanned = centers.length;
+    diagnostics.perWindowTimeoutMs = windowTimeoutCapMs;
+  }
 
   const allCandidates: DubSyncWindowResult[] = [];
   const allWindowCandidates: WindowCandidates[] = [];
@@ -1791,20 +1803,32 @@ async function detectReferenceAudioOffsetSecInner(
   }> = [];
   let bestAggregated: AggregatedResult | null = null;
 
-  for (const center of centers) {
-    if (remainingMs() <= 500 || options.signal?.aborted) break;
+  for (const [centerIndex, center] of centers.entries()) {
+    const remainingAtCenter = remainingMs();
+    if (remainingAtCenter <= 500 || options.signal?.aborted) break;
+    // Share the remaining budget fairly across the planned centers so a slow
+    // first probe cannot starve the 0-offset (credits-only) center.
+    const centersLeft = centers.length - centerIndex;
+    const sliceBudgetMs = refAudioCenterSliceBudgetMs(
+      remainingAtCenter,
+      centersLeft
+    );
+    const centerDeadline = Date.now() + sliceBudgetMs;
     if (diagnostics) {
       diagnostics.centersAttempted =
         (diagnostics.centersAttempted ?? 0) + 1;
     }
     const windows: WindowCandidates[] = [];
-    const runRound = async (starts: number[]): Promise<void> => {
+    const runRound = async (
+      starts: number[],
+      concurrency: number
+    ): Promise<void> => {
       let cursor = 0;
       const worker = async () => {
         for (;;) {
           const index = cursor++;
           if (index >= starts.length) return;
-          const left = remainingMs();
+          const left = Math.min(remainingMs(), centerDeadline - Date.now());
           if (left <= 250 || options.signal?.aborted) return;
           const windowStartedAt = Date.now();
           try {
@@ -1814,7 +1838,7 @@ async function detectReferenceAudioOffsetSecInner(
               videoRef.relativeAudioIndex,
               starts[index],
               windowSec,
-              Math.min(left, REF_AUDIO_WINDOW_TIMEOUT_CAP_MS),
+              Math.min(left, windowTimeoutCapMs),
               options.signal,
               { referenceUrl: options.videoUrl, initialOffsetSec: center },
               maxLagSec,
@@ -1862,16 +1886,26 @@ async function detectReferenceAudioOffsetSecInner(
         }
       };
       await Promise.all(
-        Array.from({ length: Math.min(WINDOW_CONCURRENCY, starts.length) }, () =>
+        Array.from({ length: Math.min(concurrency, starts.length) }, () =>
           worker()
         )
       );
     };
 
-    await runRound(INITIAL_WINDOW_FRACTIONS.map((f) => maxStart * f));
+    await runRound(
+      INITIAL_WINDOW_FRACTIONS.map((f) => maxStart * f),
+      refAudioWindowConcurrency(centers.length, true)
+    );
     let aggregated = aggregateResults(windows, Infinity);
-    if (!aggregated && remainingMs() > 700 && !options.signal?.aborted) {
-      await runRound(EXTRA_WINDOW_FRACTIONS.map((f) => maxStart * f));
+    if (
+      !aggregated &&
+      shouldRunExtraRefAudioRound(remainingMs(), centerDeadline - Date.now()) &&
+      !options.signal?.aborted
+    ) {
+      await runRound(
+        EXTRA_WINDOW_FRACTIONS.map((f) => maxStart * f),
+        refAudioWindowConcurrency(centers.length, false)
+      );
       aggregated = aggregateResults(windows, Infinity);
     }
     allCandidates.push(...windows.flatMap((w) => w.candidates));
@@ -1963,15 +1997,68 @@ async function detectReferenceAudioOffsetSecInner(
   };
 }
 
+/** Per-window timeout cap: single-center runs may use the full dub window cap. */
+export function refAudioWindowTimeoutCapMs(centersCount: number): number {
+  return centersCount === 1
+    ? WINDOW_TIMEOUT_MS
+    : REF_AUDIO_WINDOW_TIMEOUT_CAP_MS;
+}
+
+/**
+ * Initial-round concurrency for reference-audio windows: a single-center run
+ * opens its three initial windows together; multi-center runs keep the fair
+ * per-center slicing at WINDOW_CONCURRENCY.
+ */
+export function refAudioWindowConcurrency(
+  centersCount: number,
+  initialRound: boolean
+): number {
+  return initialRound && centersCount === 1
+    ? REF_AUDIO_SINGLE_CENTER_CONCURRENCY
+    : WINDOW_CONCURRENCY;
+}
+
+/** Fair per-center budget slice for the reference-audio search. */
+export function refAudioCenterSliceBudgetMs(
+  remainingMs: number,
+  centersLeft: number
+): number {
+  if (
+    !Number.isFinite(remainingMs) ||
+    remainingMs <= 0 ||
+    !Number.isFinite(centersLeft) ||
+    centersLeft <= 0
+  ) {
+    return 0;
+  }
+  return Math.floor(remainingMs / centersLeft);
+}
+
+/** Never spend a new extra window round when the center/global budget is nearly gone. */
+export function shouldRunExtraRefAudioRound(
+  remainingMs: number,
+  sliceRemainingMs: number
+): boolean {
+  return (
+    remainingMs > REF_AUDIO_MIN_ROUND_MS &&
+    sliceRemainingMs > REF_AUDIO_MIN_ROUND_MS
+  );
+}
+
 export const _audioSyncTestConstants = {
   SAMPLE_RATE,
   WINDOW_SEC,
   INITIAL_WINDOW_FRACTIONS,
   EXTRA_WINDOW_FRACTIONS,
   MIN_AGREEING_WINDOWS,
+  WINDOW_TIMEOUT_MS,
+  WINDOW_CONCURRENCY,
   MAX_CLUSTER_SPREAD_SEC,
   CROSS_FILE_SYNC_MIN_CONFIDENCE,
   REF_AUDIO_WINDOW_SEC,
   REF_AUDIO_MAX_LAG_SEC,
   REF_AUDIO_MIN_CONFIDENCE,
+  REF_AUDIO_WINDOW_TIMEOUT_CAP_MS,
+  REF_AUDIO_SINGLE_CENTER_CONCURRENCY,
+  REF_AUDIO_MIN_ROUND_MS,
 };

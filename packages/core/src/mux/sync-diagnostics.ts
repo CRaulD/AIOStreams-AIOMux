@@ -62,6 +62,8 @@ export interface SyncCallDiagnostics {
   stderrClass?: SyncStderrClass;
   stderrTail?: string;
   bytesRead?: number;
+  /** Late dual-point check failed/timed out; fail-open kept the early offset. */
+  lateCheckTimedOut?: boolean;
 }
 
 const RESETTABLE_DIAGNOSTIC_KEYS = [
@@ -79,6 +81,7 @@ const RESETTABLE_DIAGNOSTIC_KEYS = [
   'stderrClass',
   'stderrTail',
   'bytesRead',
+  'lateCheckTimedOut',
 ] as const satisfies ReadonlyArray<keyof SyncCallDiagnostics>;
 
 const LOG_DIAGNOSTIC_KEYS = [
@@ -99,6 +102,7 @@ const LOG_DIAGNOSTIC_KEYS = [
   'stderrClass',
   'stderrTail',
   'bytesRead',
+  'lateCheckTimedOut',
 ] as const satisfies ReadonlyArray<keyof SyncCallDiagnostics>;
 
 export function prepareSyncDiagnostics(
@@ -256,9 +260,9 @@ export function recordSyncProcessFailure(
   error: unknown
 ): void {
   if (!diagnostics || !isSyncProcessError(error)) return;
-  // A sibling cancellation is a consequence of another failure; never let it
-  // overwrite the root-cause class/tail/bytes already recorded.
-  if (diagnostics.stderrClass && error.stderrClass === 'aborted') return;
+  // Keep the first non-abort failure as the root cause: neither a sibling
+  // cancellation nor a later timeout may overwrite class/tail/bytes already recorded.
+  if (diagnostics.stderrClass && diagnostics.stderrClass !== 'aborted') return;
   diagnostics.stderrClass = error.stderrClass;
   diagnostics.stderrTail = error.stderrTail;
   diagnostics.bytesRead = error.bytesRead;

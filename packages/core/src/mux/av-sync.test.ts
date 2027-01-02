@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  canAttemptCrossFileSync,
   createHlsSession,
   isSyncIncompatibleError,
   MUX_SYNC_INCOMPATIBLE_CODE,
@@ -134,6 +135,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
   let audioMismatchMp4: Buffer;
   let audioRecapMp4: Buffer;
   let audioOnlyMp4: Buffer;
+  let videoBlankMp4: Buffer;
 
   before(async () => {
     mock.method(SettingsRepository, 'getAll', async () => []);
@@ -149,6 +151,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     audioMismatchMp4 = Buffer.alloc(0);
     audioRecapMp4 = Buffer.alloc(0);
     audioOnlyMp4 = Buffer.alloc(0);
+    videoBlankMp4 = Buffer.alloc(0);
 
     if (HAVE_FFMPEG) {
       // Base 20s rich-texture video (testsrc2 moves continuously so every frame is unique).
@@ -242,6 +245,22 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       );
       videoLongMp4 = padForMinFile(readFileSync(longMp4Path));
 
+      // Blank 24s video: frame extraction sees only flat frames (inconclusive A/V sync)
+      // while the file itself remains a valid video container.
+      const blankPath = join(rootDir, 'blank.mp4');
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+          '-f', 'lavfi', '-i', 'color=c=black:size=320x180:rate=24:duration=24',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '24', '-keyint_min', '24',
+          '-movflags', '+faststart',
+          blankPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      videoBlankMp4 = padForMinFile(readFileSync(blankPath));
+
       // Incompatible mid-stream cut (24.2s): 3s intro + donor[0..10s] + 1.2s inserted mid-scene + donor[10..20s].
       // Early checkpoint (~4.4s) sees offset=-3.0s; late checkpoint (~15s) sees offset=-4.2s.
       const midCutPath = join(rootDir, 'midcut.mp4');
@@ -302,6 +321,10 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
         serveRangedFile(req, res, videoMidCutMp4, 'video/mp4');
         return;
       }
+      if (pathname === '/video-blank.mp4' && HAVE_FFMPEG) {
+        serveRangedFile(req, res, videoBlankMp4, 'video/mp4');
+        return;
+      }
       if (pathname === '/donor.mp4' && HAVE_FFMPEG) {
         serveRangedFile(req, res, audioDonorMp4, 'video/mp4');
         return;
@@ -353,6 +376,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       background: true,
       backgroundSeconds: 24,
       deferBackground: true,
+      autoSyncWaitMs: 12_000,
     });
     try {
       // Check persisted index.json recorded the detected ~ -4.0s offset.
@@ -407,6 +431,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       background: true,
       backgroundSeconds: 24,
       deferBackground: true,
+      autoSyncWaitMs: 12_000,
     });
     try {
       const subdirs = execFileSync('ls', [cacheRoot], { encoding: 'utf8' }).trim().split(/\s+/);
@@ -453,6 +478,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       background: true,
       backgroundSeconds: 20,
       deferBackground: true,
+      autoSyncWaitMs: 12_000,
     });
     try {
       const subdirs = execFileSync('ls', [cacheRoot], { encoding: 'utf8' }).trim().split(/\s+/);
@@ -1038,7 +1064,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     );
   });
 
-  it('skips auto-sync during the 10 minute cached timeout', async (t) => {
+  it('skips auto-sync during the 90 second cached timeout', async (t) => {
     if (!HAVE_FFMPEG) {
       t.skip('ffmpeg/ffprobe not available');
       return;
@@ -1053,18 +1079,20 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       ])
     );
     const startedAt = Date.now();
-    const session = await createHlsSession({
-      videoUrl: `${baseUrl}/video-long.mp4`,
-      audioUrl: `${baseUrl}/donor.mp4`,
-      audioDurationSec: 20,
-      syncCacheKey: 'release-timeout',
-      cacheRoot,
-      cacheMaxBytes: 64 * 1024 * 1024,
-      background: false,
-      deferBackground: true,
-      autoSyncWaitMs: 6_000,
-      autoSyncTimeoutMs: 12_000,
-    });
+    const { result: session, lines } = await captureLogsDuring(() =>
+      createHlsSession({
+        videoUrl: `${baseUrl}/video-long.mp4`,
+        audioUrl: `${baseUrl}/donor.mp4`,
+        audioDurationSec: 20,
+        syncCacheKey: 'release-timeout',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: false,
+        deferBackground: true,
+        autoSyncWaitMs: 6_000,
+        autoSyncTimeoutMs: 12_000,
+      })
+    );
     const openedMs = Date.now() - startedAt;
     try {
       assert.ok(openedMs < 5_000, `cached timeout should skip waiting, took ${openedMs}ms`);
@@ -1078,12 +1106,22 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       assert.ok(cached);
       assert.equal(cached.state, 'timeout');
       assert.equal(cached.updatedAt, updatedAt);
+      const skippedLog = lines.find(
+        (line) => line.msg === 'HLS auto-sync skipped (cached timeout)'
+      );
+      assert.ok(skippedLog, 'expected the cached-timeout skip log');
+      assert.equal(skippedLog.retryAfterMs, 90_000);
+      assert.ok(
+        typeof skippedLog.waitMs !== 'number' || skippedLog.waitMs === 0,
+        'cached timeout must skip detection without waiting'
+      );
+      assert.deepEqual(skippedLog.calls, undefined);
     } finally {
       await session.close();
     }
   });
 
-  it('expires the cached auto-sync timeout after 10 minutes and retries detection', async (t) => {
+  it('expires the cached auto-sync timeout after 91 seconds and retries detection', async (t) => {
     if (!HAVE_FFMPEG) {
       t.skip('ffmpeg/ffprobe not available');
       return;
@@ -1098,7 +1136,7 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
           {
             offsetSec: 0,
             state: 'timeout',
-            updatedAt: Date.now() - 11 * 60 * 1000,
+            updatedAt: Date.now() - 91_000,
           },
         ],
       ])
@@ -1258,5 +1296,200 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       timeoutMs: 12_000,
     });
     assert.equal(cutResult?.incompatibleCut, true);
+  });
+
+  it('gates cross-file fallback on the 2.5s floor and the suspicious gap window', () => {
+    assert.equal(canAttemptCrossFileSync(1500, 1430, 2_499), false);
+    assert.equal(canAttemptCrossFileSync(1500, 1430, 2_500), true);
+    assert.equal(canAttemptCrossFileSync(1500, 1430, 10_000, true), false);
+    assert.equal(canAttemptCrossFileSync(1500, 1500, 10_000), false);
+    assert.equal(canAttemptCrossFileSync(1500, 1400, 10_000), false);
+  });
+
+  it('runs suspicious direct A/V before dub with a 12s cap and bounded sequential dub', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-suspicious-order');
+    mkdirSync(cacheRoot, { recursive: true });
+    const { result: session, lines } = await captureLogsDuring(() =>
+      createHlsSession({
+        videoUrl: `${baseUrl}/video-long.mp4`,
+        audioUrl: `${baseUrl}/donor.mp4`,
+        audioDurationSec: 20,
+        requireSyncConfirm: true,
+        syncCacheKey: 'release-suspicious-order',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: false,
+        deferBackground: true,
+        autoSyncWaitMs: 12_000,
+        autoSyncTimeoutMs: 12_000,
+      })
+    );
+    try {
+      const resultLog = lines.find((line) => line.msg === 'HLS auto-sync result');
+      assert.ok(resultLog, 'expected the HLS auto-sync result log');
+      const calls = resultLog.calls as Array<{ caller?: string; timeoutMs?: number }>;
+      const callers = calls.map((call) => call.caller);
+      const avIndex = callers.indexOf('hls-av');
+      const dubIndex = callers.indexOf('hls-parallel');
+      assert.ok(avIndex >= 0, 'expected the hls-av call');
+      assert.ok(dubIndex > avIndex, `expected hls-av before hls-parallel, got ${callers.join(',')}`);
+      assert.equal(calls[avIndex].timeoutMs, 12_000);
+      assert.ok(
+        typeof calls[dubIndex].timeoutMs === 'number' &&
+          calls[dubIndex].timeoutMs! > 0 &&
+          calls[dubIndex].timeoutMs! <= 14_000
+      );
+      assert.equal(callers.includes('hls-ref-audio'), false);
+      assert.equal(resultLog.detected, true);
+      assert.ok(
+        Math.abs((resultLog.offsetSec as number) + 4.0) <= 0.2,
+        `expected ~ -4.0s offset, got ${resultLog.offsetSec}`
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('falls back to bounded reference-audio after suspicious A/V returns null', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-suspicious-ref-fallback');
+    mkdirSync(cacheRoot, { recursive: true });
+    const { result: session, lines } = await captureLogsDuring(() =>
+      createHlsSession({
+        videoUrl: `${baseUrl}/video-blank.mp4`,
+        audioUrl: `${baseUrl}/donor.mp4`,
+        audioDurationSec: 24,
+        requireSyncConfirm: true,
+        syncCacheKey: 'release-suspicious-ref-fallback',
+        cacheRoot,
+        cacheMaxBytes: 64 * 1024 * 1024,
+        background: false,
+        deferBackground: true,
+        autoSyncWaitMs: 12_000,
+        autoSyncTimeoutMs: 12_000,
+      })
+    );
+    try {
+      const resultLog = lines.find((line) => line.msg === 'HLS auto-sync result');
+      assert.ok(resultLog, 'expected the HLS auto-sync result log');
+      const calls = resultLog.calls as Array<{ caller?: string; timeoutMs?: number }>;
+      const callers = calls.map((call) => call.caller);
+      const avIndex = callers.indexOf('hls-av');
+      const refIndex = callers.indexOf('hls-ref-audio');
+      assert.ok(avIndex >= 0, 'expected the hls-av call');
+      assert.ok(refIndex > avIndex, `expected hls-ref-audio after hls-av, got ${callers.join(',')}`);
+      assert.equal(callers.includes('hls-parallel'), false);
+      assert.equal(calls[refIndex].timeoutMs, 5_000);
+      assert.equal(resultLog.detected, false);
+      const cached = readSyncCacheRows(cacheRoot).find(
+        ([key]) => key === 'release-suspicious-ref-fallback'
+      )?.[1];
+      assert.ok(cached, 'expected the symmetric timeout outcome to be cached');
+      assert.equal(cached.state, 'timeout');
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('isolates a late-check timeout from successful early detection diagnostics', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const stallServer = createServer((req, res) => {
+      const match = /^\/window\/(\d+)\/(\d+)\.m3u8$/.exec(req.url ?? '');
+      if (match && Number(match[1]) < 3) {
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        const lines = [
+          '#EXTM3U',
+          '#EXT-X-VERSION:3',
+          '#EXT-X-TARGETDURATION:4',
+          `#EXT-X-MEDIA-SEQUENCE:${start}`,
+        ];
+        for (let i = start; i <= end; i++) {
+          lines.push('#EXTINF:4.000,', `${baseUrl}/hls/v${i}.ts`);
+        }
+        lines.push('#EXT-X-ENDLIST');
+        res
+          .writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+          .end(lines.join('\n'));
+        return;
+      }
+      // Late-check windows (segment index >= 3) stall until ffmpeg times out.
+    });
+    await new Promise<void>((resolve) => stallServer.listen(0, '127.0.0.1', resolve));
+    const stallPort = (stallServer.address() as AddressInfo).port;
+    const segments = Array.from({ length: 6 }, (_, index) => ({
+      index,
+      start: index * 4,
+      end: (index + 1) * 4,
+      duration: 4,
+      url: `${baseUrl}/hls/v${index}.ts`,
+    }));
+    try {
+      const diagnostics: SyncCallDiagnostics = { caller: 'hls-av' };
+      const result = await detectAvOffsetSec({
+        video: {
+          type: 'hls',
+          durationSec: 24,
+          segments,
+          proxy: {
+            buildWindowPlaylist: () => '',
+            windowUrl: (startIndex, lastIndex) =>
+              `http://127.0.0.1:${stallPort}/window/${startIndex}/${lastIndex}.m3u8`,
+          },
+        },
+        audioUrl: `${baseUrl}/donor.mp4`,
+        audioDurationSec: 20,
+        timeoutMs: 3_000,
+        diagnostics,
+      });
+      assert.ok(result, 'expected early detection to survive the late-check timeout');
+      assert.ok(Math.abs(result.offsetSec + 4.0) <= 0.2);
+      assert.equal(result.incompatibleCut, undefined);
+      assert.equal(diagnostics.stderrClass, undefined);
+      assert.equal(diagnostics.stderrTail, undefined);
+      assert.ok((diagnostics.bytesRead ?? 0) > 0);
+      assert.ok((diagnostics.extractMs ?? 0) > 0);
+      assert.equal(diagnostics.lateCheckTimedOut, true);
+    } finally {
+      stallServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => stallServer.close(() => resolve()));
+    }
+  });
+
+  it('does not persist a timeout outcome when auto-sync is aborted before settling', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const cacheRoot = join(rootDir, 'cache-abort-sync');
+    mkdirSync(cacheRoot, { recursive: true });
+    const session = await createHlsSession({
+      videoUrl: `${baseUrl}/video-long.mp4`,
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      syncCacheKey: 'release-abort',
+      cacheRoot,
+      cacheMaxBytes: 64 * 1024 * 1024,
+      background: false,
+      deferBackground: true,
+      autoSyncWaitMs: 0,
+      autoSyncTimeoutMs: 12_000,
+    });
+    await session.close();
+    await delay(500);
+    const cached = readSyncCacheRows(cacheRoot).find(
+      ([key]) => key === 'release-abort'
+    );
+    assert.equal(cached, undefined, 'aborted auto-sync must not write a timeout cache');
   });
 });

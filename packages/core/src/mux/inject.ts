@@ -23,7 +23,9 @@ import { aiomuxClientOnly, muxLazyProbeEnabled } from './env.js';
 import {
   detectDubOffsetSec,
   hasStrictCrossFileConsensus,
+  type DubOffsetResult,
 } from './audio-sync.js';
+import { SUSPICIOUS_SYNC_GAP_S } from './sync-limits.js';
 import {
   aiomuxGuardEnabled,
   capacityDiagnosticMessage,
@@ -272,18 +274,50 @@ function clientSyncCacheKey(pair: MuxPair): string {
   return `${videoKey}|${audioKey}|${pair.audioTrackIndex}`;
 }
 
-async function resolveClientAudioDelayMs(
+/** Only a real cross-file result (never an intra-donor dub track offset) can drive Direct cards. */
+export function isStrictClientCrossFileConsensus(
+  result:
+    | Pick<
+        DubOffsetResult,
+        'offsetSec' | 'confidence' | 'agreeingWindows' | 'spreadSec' | 'crossFile'
+      >
+    | null
+    | undefined
+): boolean {
+  return result?.crossFile === true && hasStrictCrossFileConsensus(result);
+}
+
+export async function resolveClientAudioDelayMs(
   pair: MuxPair,
   timeoutMs = 8_000
 ): Promise<number | undefined> {
   if (!pair.video.url || !pair.audio.url || pair.video.url === pair.audio.url) {
     return undefined;
   }
-  const hasGap =
-    pair.videoDurationSec !== undefined &&
-    pair.audioDurationSec !== undefined &&
-    Math.abs(pair.videoDurationSec - pair.audioDurationSec) >=
-      CLIENT_SYNC_MIN_GAP_SEC;
+  const gapSec =
+    pair.videoDurationSec !== undefined && pair.audioDurationSec !== undefined
+      ? Math.abs(pair.videoDurationSec - pair.audioDurationSec)
+      : undefined;
+  if (
+    pair.requireSyncConfirm === true ||
+    (gapSec !== undefined && gapSec > SUSPICIOUS_SYNC_GAP_S)
+  ) {
+    // Suspicious pairs are handled by HLS auto-sync; an intra-donor probe here
+    // would be misleading and compete with playback for origin bandwidth.
+    logger.info(
+      {
+        reason: 'suspicious-gap',
+        requireSyncConfirm: pair.requireSyncConfirm,
+        videoFilename: pair.video.filename,
+        audioFilename: pair.audio.filename,
+        videoDurationSec: pair.videoDurationSec,
+        audioDurationSec: pair.audioDurationSec,
+      },
+      'client Stream Merge audio sync skipped'
+    );
+    return undefined;
+  }
+  const hasGap = gapSec !== undefined && gapSec >= CLIENT_SYNC_MIN_GAP_SEC;
   if (!pair.requireSyncConfirm && !hasGap) {
     return undefined;
   }
@@ -326,7 +360,7 @@ async function resolveClientAudioDelayMs(
       timeoutMs,
       diagnostics: { caller: 'inject' },
     });
-    if (result && hasStrictCrossFileConsensus(result)) {
+    if (result && isStrictClientCrossFileConsensus(result)) {
       const delayMs = Math.max(
         -CLIENT_SYNC_MAX_MS,
         Math.min(CLIENT_SYNC_MAX_MS, Math.round(-result.offsetSec * 1000))

@@ -1,15 +1,21 @@
 import { beforeEach, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import '../index.js';
 import {
   clearStreamMergeSelectionCache,
   injectStreamMergePresetStreams,
   injectStreamMergeStreams,
+  isStrictClientCrossFileConsensus,
   orderStreamMergeCards,
+  resolveClientAudioDelayMs,
 } from './inject.js';
-import { muxProbe, muxRegistry } from './index.js';
+import { muxProbe, muxRegistry, type MuxPair } from './index.js';
 import { capacityGuard } from './capacity-guard.js';
+import { logRingBuffer } from '../logging/ring-buffer.js';
+import { setLogLevel } from '../logging/logger.js';
 import {
   StreamMergeSchema,
   type ParsedStream,
@@ -1015,5 +1021,143 @@ describe('orderStreamMergeCards', () => {
       plain('x'),
     ];
     assert.equal(orderStreamMergeCards(streams, { onlyMerged: true }), streams);
+  });
+});
+
+describe('client Stream Merge sync gating', () => {
+  it('rejects intra-donor results unless they are strict cross-file consensus', () => {
+    const base = {
+      offsetSec: 0.35,
+      confidence: 0.35,
+      agreeingWindows: 3,
+      spreadSec: 0.03,
+    };
+    assert.equal(isStrictClientCrossFileConsensus(base), false);
+    assert.equal(
+      isStrictClientCrossFileConsensus({ ...base, crossFile: false }),
+      false
+    );
+    assert.equal(
+      isStrictClientCrossFileConsensus({ ...base, crossFile: true }),
+      true
+    );
+    assert.equal(
+      isStrictClientCrossFileConsensus({
+        ...base,
+        crossFile: true,
+        confidence: 0.349,
+      }),
+      false
+    );
+  });
+
+  it('skips suspicious pairs before cache/probe and emits the Direct card without audioDelayMs', async (t) => {
+    let requests = 0;
+    const server = createServer((_req, res) => {
+      requests += 1;
+      res.writeHead(500, { 'content-type': 'text/plain' }).end('no');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const video = makeStream({ url: `${base}/video.mkv` });
+      const audio = audioStream(`${base}/audio-pt.mkv`, 'Portuguese', 'por');
+      const suspicious: MuxPair = {
+        video,
+        audio,
+        audioTrackIndex: 0,
+        audioLanguage: 'por',
+        videoDurationSec: 100,
+        audioDurationSec: 101,
+        requireSyncConfirm: true,
+      };
+      const previousLevel = process.env.LOG_LEVEL;
+      setLogLevel('info');
+      const lines: Record<string, unknown>[] = [];
+      const onLine = ({ line }: { line: string }) => {
+        try {
+          lines.push(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          // ignore non-JSON lines
+        }
+      };
+      logRingBuffer.bus.on('line', onLine);
+      let suspiciousResult: number | undefined;
+      try {
+        suspiciousResult = await resolveClientAudioDelayMs(suspicious);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } finally {
+        logRingBuffer.bus.removeListener('line', onLine);
+        setLogLevel(previousLevel ?? 'error');
+      }
+      assert.equal(suspiciousResult, undefined);
+      const skipLog = lines.find(
+        (line) => line.msg === 'client Stream Merge audio sync skipped'
+      );
+      assert.ok(skipLog, 'expected the suspicious skip log');
+      assert.equal(skipLog.reason, 'suspicious-gap');
+      assert.equal(skipLog.requireSyncConfirm, true);
+      assert.equal(requests, 0, 'suspicious pair must not run the ffprobe/ffmpeg probe');
+      assert.equal(
+        await resolveClientAudioDelayMs({ ...suspicious, requireSyncConfirm: undefined }),
+        undefined
+      );
+      assert.ok(
+        requests > 0,
+        'suspicious skip must not have cached a zero delay for later non-confirm opens'
+      );
+
+      // End-to-end client card: a >15s gap marks the pair suspicious, yet the
+      // Direct card is still emitted (fail-open) without audioDelayMs.
+      t.mock.method(muxProbe, 'open', async (url: string) => hlsFile(url));
+      t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+        url.endsWith('/video.mkv')
+          ? {
+              chapters: false,
+              duration: 100,
+              tracks: [{ type: 'video', index: 0, width: 1920, height: 1080 }],
+            }
+          : {
+              chapters: false,
+              duration: 120,
+              tracks: [
+                {
+                  type: 'audio',
+                  index: 0,
+                  language: 'por',
+                  codec: 'aac',
+                  channels: 2,
+                },
+              ],
+            }
+      );
+      clearStreamMergeSelectionCache();
+      const cardBase = 'https://suspicious-direct.test';
+      const cardVideo = makeStream({ url: `${cardBase}/video.mkv` });
+      const cardAudio = audioStream(`${cardBase}/audio-pt.mkv`, 'Portuguese', 'por');
+      const before = Date.now();
+      const result = await injectStreamMergeStreams(
+        [cardVideo, cardAudio],
+        'http://127.0.0.1:9',
+        'Portuguese',
+        undefined,
+        false,
+        undefined,
+        undefined,
+        'client',
+        { waitBudgetMs: 2_000, selectionTimeoutMs: 5_000 }
+      );
+      assert.ok(
+        Date.now() - before < 2_000,
+        'suspicious client selection must skip the probe and settle quickly'
+      );
+      const card = result.find((stream) => stream.indexer === 'streammerge');
+      assert.ok(card, 'Direct card must still be emitted');
+      assert.equal(card.otherBehaviorHints?.audioDelayMs, undefined);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

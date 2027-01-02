@@ -3,6 +3,7 @@ import { createLogger } from '../utils/index.js';
 import type { HlsVideoProxy, HlsVideoSourceSegment } from './hls-video-index.js';
 import {
   appendStderrTail,
+  isSyncTimeoutError,
   prepareSyncDiagnostics,
   recordSyncProcessFailure,
   syncDiagnosticsLogFields,
@@ -636,6 +637,9 @@ async function detectAvOffsetSecInner(
         const lateSignal = options.signal
           ? AbortSignal.any([options.signal, lateController.signal])
           : lateController.signal;
+        // Isolate the fail-open late check so its timeout cannot overwrite the
+        // stderr/bytes diagnostics of a successful early detection.
+        const lateDiagnostics: SyncCallDiagnostics = {};
         try {
           const [lateRef, lateCands] = await Promise.all([
             extractVideoRefFrames(
@@ -643,7 +647,7 @@ async function detectAvOffsetSecInner(
               lateTargetSec,
               remainingMs(),
               lateSignal,
-              diagnostics
+              lateDiagnostics
             ),
             extractAudioCandidateFrames(
               options.audioUrl,
@@ -653,9 +657,14 @@ async function detectAvOffsetSecInner(
               remainingMs(),
               lateSignal,
               tempoRatio,
-              diagnostics
+              lateDiagnostics
             ),
           ]);
+          if (diagnostics) {
+            diagnostics.extractMs =
+              (diagnostics.extractMs ?? 0) +
+              (lateDiagnostics.extractMs ?? 0);
+          }
           const richLateScene =
             lateRef !== null &&
             lateRef.frames.every((f) => f.std >= 14) &&
@@ -704,9 +713,12 @@ async function detectAvOffsetSecInner(
               };
             }
           }
-        } catch {
+        } catch (error) {
           lateController.abort();
           // Fail-open: keep the confirmed early offset if the late check times out.
+          if (diagnostics && isSyncTimeoutError(error)) {
+            diagnostics.lateCheckTimedOut = true;
+          }
         }
       }
     }

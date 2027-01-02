@@ -68,6 +68,12 @@ const SYNC_OFFSET_CACHE_VERSION = 3;
 // initial round when one CDN seek stalled, so a second agreeing window could
 // not complete. 14s leaves time for a retried extra window without adding wait.
 const DUB_SYNC_TIMEOUT_MS = 14_000;
+/** Suspicious pairs probe video frames first so the slow debrid extractions get the budget. */
+const SUSPICIOUS_AV_TIMEOUT_MS = 12_000;
+/** Bounded reference-audio fallback after visual frame sync is inconclusive. */
+const SUSPICIOUS_REF_AUDIO_FALLBACK_MS = 5_000;
+/** Minimum remaining budget worth starting a fallback probe with. */
+const SYNC_FALLBACK_MIN_REMAINING_MS = 2_500;
 /** Error code carried across sanitized errors when a donor cut is unusable. */
 export const MUX_SYNC_INCOMPATIBLE_CODE = 'MUX_SYNC_INCOMPATIBLE';
 
@@ -653,7 +659,7 @@ interface CombinedSyncDetection {
 
 const SYNC_OFFSET_CACHE_MAX = 500;
 const SYNC_OFFSET_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const SYNC_OFFSET_TIMEOUT_TTL_MS = 10 * 60 * 1000;
+const SYNC_OFFSET_TIMEOUT_TTL_MS = 90 * 1000;
 
 function syncOffsetCacheTtlMs(entry: SyncOffsetCacheEntry): number {
   return entry.state === 'timeout'
@@ -3214,10 +3220,13 @@ function nextSyncOffsetCacheEntry(
 /** Persist a detection outcome for future opens without touching the live session's offset. */
 async function writeSyncOutcomeForFutureOpens(
   ctx: SessionContext,
-  detected: CombinedSyncDetection | null
+  detected: CombinedSyncDetection | null,
+  abortedBy: SyncAbortedBy = 'none'
 ): Promise<void> {
   await withLock(ctx.root, async () => {
     if (ctx.lifetime.signal.aborted) return;
+    // A cancelled wait/player abort must not poison the negative cache.
+    if (detected === null && abortedBy !== 'none') return;
     await writeSyncOffsetCache(
       ctx.root.dir,
       ctx.syncCacheKey,
@@ -3571,14 +3580,33 @@ async function prepareContent(
       // Audio-only alignment runs in parallel with the video probes: if the
       // donor has an original-language track, its shared music/effects bed tells
       // whether the dubbed track itself is late relative to the picture.
-      const runDubDetection = (signal: AbortSignal) =>
+      const runDubDetection = (
+        signal: AbortSignal,
+        timeoutMs = Math.min(detectionLimitMs, DUB_SYNC_TIMEOUT_MS)
+      ) =>
         detectDubOffsetSec({
           audioUrl: ctx.audioUrl,
           audioTrackIndex: ctx.audioTrackIndex,
           durationSec: audioDurationSec,
-          timeoutMs: Math.min(detectionLimitMs, DUB_SYNC_TIMEOUT_MS),
+          timeoutMs,
           signal,
           diagnostics: newSyncDiagnostics('hls-parallel'),
+        }).catch(() => null);
+      const runReferenceAudioDetection = (
+        signal: AbortSignal,
+        timeoutMs: number
+      ) =>
+        detectReferenceAudioOffsetSec({
+          videoUrl: videoLoopback,
+          audioUrl: ctx.audioUrl,
+          audioTrackIndex: ctx.audioTrackIndex,
+          videoDurationSec: meta!.duration,
+          audioDurationSec,
+          allowCrossLanguageFallback: !smallGapRefAudioOnly,
+          ...(smallGapRefAudioOnly ? { windowSec: 6, maxLagSec: 1.5 } : {}),
+          timeoutMs,
+          signal,
+          diagnostics: newSyncDiagnostics('hls-ref-audio'),
         }).catch(() => null);
       const combineDetection = (
         video: Awaited<ReturnType<typeof detectAvOffsetSec>>,
@@ -3612,6 +3640,56 @@ async function prepareContent(
             : { dubVerified: false }),
         };
       };
+      const resolveReferenceAudioResult = async (
+        refAudio: NonNullable<
+          Awaited<ReturnType<typeof detectReferenceAudioOffsetSec>>
+        >,
+        signal: AbortSignal,
+        detectionStartedAt: number,
+        dubTimeoutCapMs: number
+      ): Promise<CombinedSyncDetection> => {
+        if (refAudio.crossLanguage) {
+          return {
+            offsetSec: refAudio.offsetSec,
+            confidence: refAudio.confidence,
+            dubOffsetSec: refAudio.offsetSec,
+            dubVerified: true,
+            dubConfidence: refAudio.confidence,
+          };
+        }
+        const remainingForDub =
+          detectionLimitMs - (Date.now() - detectionStartedAt);
+        const dub =
+          remainingForDub > SYNC_FALLBACK_MIN_REMAINING_MS && !signal.aborted
+            ? await detectDubOffsetSec({
+                audioUrl: ctx.audioUrl,
+                audioTrackIndex: ctx.audioTrackIndex,
+                durationSec: audioDurationSec,
+                timeoutMs: Math.min(remainingForDub, dubTimeoutCapMs),
+                signal,
+                diagnostics: newSyncDiagnostics('hls-ref-followup'),
+              }).catch(() => null)
+            : null;
+        const dubOffsetSec = dub
+          ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
+          : 0;
+        const rawTotal =
+          Math.round((refAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
+        const total =
+          smallGapRefAudioOnly && Math.abs(rawTotal) < 0.08 ? 0 : rawTotal;
+        return {
+          offsetSec: total,
+          confidence: refAudio.confidence,
+          videoOffsetSec: refAudio.offsetSec,
+          ...(dub
+            ? {
+                dubOffsetSec,
+                dubVerified: true,
+                dubConfidence: dub.confidence,
+              }
+            : { dubVerified: false }),
+        };
+      };
       const runDetection = async (signal: AbortSignal) => {
         // Each detection run reports only its own calls; a background re-run
         // starts a fresh list instead of keeping the cancelled first attempt.
@@ -3619,67 +3697,113 @@ async function prepareContent(
         const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
+        const suspiciousDirect =
+          Boolean(ctx.requireSyncConfirm) && !ctx.hlsVideoSegments;
         // Fast path: match a shared original-language reference track (e.g. English <-> English)
         // before decoding video frames or opening dub-sync connections so it gets full bandwidth.
-        if (!ctx.hlsVideoSegments && tempoRatio === 1) {
-          const refAudio = await detectReferenceAudioOffsetSec({
-            videoUrl: videoLoopback,
-            audioUrl: ctx.audioUrl,
-            audioTrackIndex: ctx.audioTrackIndex,
-            videoDurationSec: meta!.duration,
-            audioDurationSec,
-            allowCrossLanguageFallback: !smallGapRefAudioOnly,
-            ...(smallGapRefAudioOnly ? { windowSec: 6, maxLagSec: 1.5 } : {}),
-            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 12_000 : 11_000),
+        // Suspicious pairs skip it: visual frame sync gets the budget first.
+        if (!suspiciousDirect && !ctx.hlsVideoSegments && tempoRatio === 1) {
+          const refAudio = await runReferenceAudioDetection(
             signal,
-            diagnostics: newSyncDiagnostics('hls-ref-audio'),
-          }).catch(() => null);
+            Math.min(
+              detectionLimitMs,
+              smallGapRefAudioOnly ? 12_000 : 11_000
+            )
+          );
           if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
-            if (refAudio.crossLanguage) {
-              return {
-                offsetSec: refAudio.offsetSec,
-                confidence: refAudio.confidence,
-                dubOffsetSec: refAudio.offsetSec,
-                dubVerified: true,
-                dubConfidence: refAudio.confidence,
-              };
-            }
-            const remainingForDub =
-              detectionLimitMs - (Date.now() - detectionStartedAt);
-            const dub =
-              remainingForDub > 2_500 && !signal.aborted
-                ? await detectDubOffsetSec({
-                    audioUrl: ctx.audioUrl,
-                    audioTrackIndex: ctx.audioTrackIndex,
-                    durationSec: audioDurationSec,
-                    timeoutMs: Math.min(remainingForDub, 3_000),
-                    signal: dubSignal,
-                    diagnostics: newSyncDiagnostics('hls-ref-followup'),
-                  }).catch(() => null)
-                : null;
-            const dubOffsetSec = dub
-              ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
-              : 0;
-            const rawTotal =
-              Math.round((refAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
-            const total =
-              smallGapRefAudioOnly && Math.abs(rawTotal) < 0.08 ? 0 : rawTotal;
-            return {
-              offsetSec: total,
-              confidence: refAudio.confidence,
-              videoOffsetSec: refAudio.offsetSec,
-              ...(dub
-                ? {
-                    dubOffsetSec,
-                    dubVerified: true,
-                    dubConfidence: dub.confidence,
-                  }
-                : { dubVerified: false }),
-            };
+            return resolveReferenceAudioResult(
+              refAudio,
+              dubSignal,
+              detectionStartedAt,
+              3_000
+            );
           }
           if (smallGapRefAudioOnly) {
             return null;
           }
+        }
+        if (suspiciousDirect) {
+          // Suspicious pairs: give frame sync the full 12s before spending any
+          // budget on reference audio or dub alignment.
+          const video = await runVideoDetection(
+            signal,
+            Math.min(detectionLimitMs, SUSPICIOUS_AV_TIMEOUT_MS)
+          );
+          if (video) {
+            if (video.incompatibleCut || video.mismatch) {
+              return combineDetection(video, null);
+            }
+            const remainingForDub =
+              detectionLimitMs - (Date.now() - detectionStartedAt);
+            const dub =
+              remainingForDub > SYNC_FALLBACK_MIN_REMAINING_MS &&
+              !signal.aborted
+                ? await runDubDetection(
+                    signal,
+                    Math.min(remainingForDub, DUB_SYNC_TIMEOUT_MS)
+                  )
+                : null;
+            return combineDetection(video, dub);
+          }
+          if (signal.aborted) return null;
+          const remainingForRef =
+            detectionLimitMs - (Date.now() - detectionStartedAt);
+          if (
+            tempoRatio === 1 &&
+            remainingForRef >= SYNC_FALLBACK_MIN_REMAINING_MS
+          ) {
+            const refAudio = await runReferenceAudioDetection(
+              signal,
+              Math.min(remainingForRef, SUSPICIOUS_REF_AUDIO_FALLBACK_MS)
+            );
+            if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
+              return resolveReferenceAudioResult(
+                refAudio,
+                signal,
+                detectionStartedAt,
+                DUB_SYNC_TIMEOUT_MS
+              );
+            }
+          }
+          if (signal.aborted) return null;
+          const remainingForCrossFile =
+            detectionLimitMs - (Date.now() - detectionStartedAt);
+          if (
+            remainingForCrossFile >= SYNC_FALLBACK_MIN_REMAINING_MS &&
+            canAttemptCrossFileSync(
+              meta!.duration,
+              audioDurationSec,
+              remainingForCrossFile,
+              signal.aborted
+            )
+          ) {
+            const cross = await detectDubOffsetSec({
+              audioUrl: ctx.audioUrl,
+              audioTrackIndex: ctx.audioTrackIndex,
+              referenceUrl: videoLoopback,
+              durationSec: Math.min(meta!.duration, audioDurationSec),
+              initialOffsetSec: audioDurationSec - meta!.duration,
+              timeoutMs: Math.min(remainingForCrossFile, DUB_SYNC_TIMEOUT_MS),
+              signal,
+              diagnostics: newSyncDiagnostics('hls-cross-file'),
+            }).catch(() => null);
+            if (
+              !signal.aborted &&
+              cross &&
+              cross.crossFile &&
+              hasStrictCrossFileConsensus(cross)
+            ) {
+              const offset = Math.round(cross.offsetSec * 1000) / 1000;
+              return {
+                offsetSec: offset,
+                confidence: cross.confidence,
+                dubOffsetSec: offset,
+                dubVerified: true,
+                dubConfidence: cross.confidence,
+              };
+            }
+          }
+          return null;
         }
         const dubPromise = runDubDetection(dubSignal);
         const videoTimeoutMs = Math.max(
@@ -3808,7 +3932,11 @@ async function prepareContent(
           // Persist the rejection before failing this open so later opens skip
           // this donor immediately and can promote a confirmed backup.
           try {
-            await writeSyncOutcomeForFutureOpens(ctx, detected);
+            await writeSyncOutcomeForFutureOpens(
+              ctx,
+              detected,
+              settledAbortedBy
+            );
           } catch (error) {
             logger.warn(
               { error: safeMessage(error, ctx) },
@@ -3836,7 +3964,11 @@ async function prepareContent(
           if (detected !== null) {
             meta = await applyConfirmedOffsetBeforeSession(ctx, meta, offsetSec);
           }
-          await writeSyncOutcomeForFutureOpens(ctx, detected);
+          await writeSyncOutcomeForFutureOpens(
+            ctx,
+            detected,
+            settledAbortedBy
+          );
         } catch (error) {
           logger.warn(
             { error: safeMessage(error, ctx) },
@@ -3873,7 +4005,7 @@ async function prepareContent(
               : await detectedPromise;
             if (ctx.lifetime.signal.aborted) return;
             logOutcome(detected, true, 'none');
-            await writeSyncOutcomeForFutureOpens(ctx, detected);
+            await writeSyncOutcomeForFutureOpens(ctx, detected, 'none');
             logger.info(
               {
                 ...syncWaitOutcomeFields('deferred', false, 'none'),
@@ -3936,7 +4068,11 @@ export function canAttemptCrossFileSync(
   remainingMs: number,
   aborted = false
 ): boolean {
-  if (aborted || !Number.isFinite(remainingMs) || remainingMs <= 1_000) {
+  if (
+    aborted ||
+    !Number.isFinite(remainingMs) ||
+    remainingMs < SYNC_FALLBACK_MIN_REMAINING_MS
+  ) {
     return false;
   }
   if (audioDurationSec === undefined || !Number.isFinite(audioDurationSec)) {

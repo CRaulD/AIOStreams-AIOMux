@@ -34,6 +34,7 @@ describe('sync diagnostics helpers', () => {
       stderrClass: 'http_4xx',
       stderrTail: 'stale tail',
       bytesRead: 42,
+      lateCheckTimedOut: true,
     };
     prepareSyncDiagnostics(injected, 9_000);
     assert.deepEqual(injected, {
@@ -58,6 +59,7 @@ describe('sync diagnostics helpers', () => {
       windowsSucceeded: 0,
       bestClusterSize: null,
       stderrTail: '',
+      lateCheckTimedOut: true,
       dspMs: undefined,
     });
     assert.deepEqual(fields, {
@@ -67,6 +69,7 @@ describe('sync diagnostics helpers', () => {
       windowsSucceeded: 0,
       bestClusterSize: null,
       stderrTail: '',
+      lateCheckTimedOut: true,
     });
   });
 
@@ -156,6 +159,17 @@ describe('sync diagnostics helpers', () => {
       'http_4xx',
       'a sibling abort must not hide the root failure'
     );
+    assert.equal(diagnostics.bytesRead, 17);
+    recordSyncProcessFailure(
+      diagnostics,
+      syncProcessError('av-sync timeout', 'Connection timed out', 0, 'timeout')
+    );
+    assert.equal(
+      diagnostics.stderrClass,
+      'http_4xx',
+      'a later timeout must not overwrite the first non-abort failure'
+    );
+    assert.equal(diagnostics.stderrTail, error.stderrTail);
     assert.equal(diagnostics.bytesRead, 17);
     recordSyncProcessFailure(undefined, error);
 

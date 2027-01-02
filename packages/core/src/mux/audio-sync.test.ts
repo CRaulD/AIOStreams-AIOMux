@@ -19,6 +19,10 @@ import {
   detectReferenceAudioOffsetSec,
   hasStrictCrossFileConsensus,
   hasStrictReferenceAudioConsensus,
+  refAudioCenterSliceBudgetMs,
+  refAudioWindowConcurrency,
+  refAudioWindowTimeoutCapMs,
+  shouldRunExtraRefAudioRound,
 } from './audio-sync.js';
 import type { SyncCallDiagnostics } from './sync-diagnostics.js';
 import { settingsStore } from '../config/index.js';
@@ -501,7 +505,13 @@ describe('dubbed audio track auto-sync', () => {
       timeoutMs: 15_000,
     });
     assert.ok(baseline, 'expected the baseline call to detect');
-    assert.deepEqual(withoutTiming(result), withoutTiming(baseline));
+    const sortWindows = (r: NonNullable<typeof result>): NonNullable<typeof result> => ({
+      ...r,
+      windows: [...r.windows].sort(
+        (a, b) => a.startSec - b.startSec || a.mode.localeCompare(b.mode)
+      ),
+    });
+    assert.deepEqual(withoutTiming(sortWindows(result)), withoutTiming(sortWindows(baseline)));
   });
 
   it('includes a per-track container start-time delay exactly once', async (t) => {
@@ -815,6 +825,57 @@ describe('dubbed audio track auto-sync', () => {
     }
   });
 
+  it('slices reference-audio budget per center and skips extra rounds below 2.5s', () => {
+    const {
+      REF_AUDIO_WINDOW_TIMEOUT_CAP_MS,
+      REF_AUDIO_MIN_ROUND_MS,
+    } = _audioSyncTestConstants;
+    assert.equal(REF_AUDIO_WINDOW_TIMEOUT_CAP_MS, 5_000);
+    assert.equal(REF_AUDIO_MIN_ROUND_MS, 2_500);
+    assert.equal(refAudioCenterSliceBudgetMs(18_000, 2), 9_000);
+    assert.equal(refAudioCenterSliceBudgetMs(18_000, 1), 18_000);
+    assert.equal(refAudioCenterSliceBudgetMs(5_000, 2), 2_500);
+    assert.equal(refAudioCenterSliceBudgetMs(4_999, 2), 2_499);
+    assert.equal(refAudioCenterSliceBudgetMs(0, 2), 0);
+    assert.equal(refAudioCenterSliceBudgetMs(18_000, 0), 0);
+    assert.equal(refAudioCenterSliceBudgetMs(Number.NaN, 2), 0);
+    assert.equal(shouldRunExtraRefAudioRound(2_500, 10_000), false);
+    assert.equal(shouldRunExtraRefAudioRound(10_000, 2_500), false);
+    assert.equal(shouldRunExtraRefAudioRound(2_499, 10_000), false);
+    assert.equal(shouldRunExtraRefAudioRound(2_501, 2_501), true);
+  });
+
+  it('single-center ref-audio gets 7s windows and 3-way initial concurrency; multi-center stays 5s/2-way', () => {
+    const {
+      MIN_AGREEING_WINDOWS,
+      WINDOW_TIMEOUT_MS,
+      WINDOW_CONCURRENCY,
+      CROSS_FILE_SYNC_MIN_CONFIDENCE,
+      REF_AUDIO_MIN_CONFIDENCE,
+      REF_AUDIO_WINDOW_TIMEOUT_CAP_MS,
+      REF_AUDIO_SINGLE_CENTER_CONCURRENCY,
+      REF_AUDIO_MIN_ROUND_MS,
+    } = _audioSyncTestConstants;
+    assert.equal(MIN_AGREEING_WINDOWS, 3);
+    assert.equal(WINDOW_TIMEOUT_MS, 7_000);
+    assert.equal(WINDOW_CONCURRENCY, 2);
+    assert.equal(CROSS_FILE_SYNC_MIN_CONFIDENCE, 0.35);
+    assert.equal(REF_AUDIO_MIN_CONFIDENCE, 0.35);
+    assert.equal(REF_AUDIO_WINDOW_TIMEOUT_CAP_MS, 5_000);
+    assert.equal(REF_AUDIO_SINGLE_CENTER_CONCURRENCY, 3);
+    assert.equal(REF_AUDIO_MIN_ROUND_MS, 2_500);
+
+    assert.equal(refAudioWindowTimeoutCapMs(1), 7_000);
+    assert.equal(refAudioWindowTimeoutCapMs(2), 5_000);
+    assert.equal(refAudioWindowTimeoutCapMs(3), 5_000);
+    assert.equal(refAudioWindowTimeoutCapMs(0), 5_000);
+    assert.equal(refAudioWindowConcurrency(1, true), 3);
+    assert.equal(refAudioWindowConcurrency(1, false), 2);
+    assert.equal(refAudioWindowConcurrency(2, true), 2);
+    assert.equal(refAudioWindowConcurrency(2, false), 2);
+    assert.equal(refAudioWindowConcurrency(0, true), 2);
+  });
+
   it('returns null before starting and aborts an in-flight probe', async () => {
     const abortedDiagnostics: SyncCallDiagnostics = { caller: 'inject' };
     assert.equal(
@@ -986,7 +1047,7 @@ describe('dubbed audio track auto-sync', () => {
         (diagnostics.centersAttempted ?? 0) >= 1 &&
           (diagnostics.centersAttempted ?? 0) <= 2
       );
-      assert.equal(diagnostics.perWindowTimeoutMs, 9_500);
+      assert.equal(diagnostics.perWindowTimeoutMs, 5_000);
       assert.ok((diagnostics.windowsSucceeded ?? 0) >= 3);
       assert.equal(diagnostics.windowsTimedOut, 0);
       assert.ok((diagnostics.bestClusterSize ?? 0) >= 3);
@@ -1006,6 +1067,71 @@ describe('dubbed audio track auto-sync', () => {
       });
       assert.ok(baseline, 'expected the baseline reference-audio result');
       assert.deepEqual(withoutTiming(result), withoutTiming(baseline));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('reference-audio: single-center run uses 7s window cap and opens 3 initial windows', { skip: !HAVE_FFMPEG }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-ref-single-center-'));
+    try {
+      const videoDurationSec = 40;
+      const offsetSec = 0.5;
+      const engA = makeMusicBed(videoDurationSec, 1251);
+      addCenterDialogue(engA, videoDurationSec, 1252, 130);
+      const engB = shiftTracks(engA, offsetSec);
+      const itaBase = makeMusicBed(videoDurationSec, 1251);
+      addCenterDialogue(itaBase, videoDurationSec, 1253, 210);
+      const itaB = shiftTracks(itaBase, offsetSec);
+
+      const engAWav = join(tmp, 'engA.wav');
+      const engBWav = join(tmp, 'engB.wav');
+      const itaBWav = join(tmp, 'itaB.wav');
+      const releaseA = join(tmp, 'releaseA.mkv');
+      const releaseB = join(tmp, 'releaseB.mkv');
+      writeStereoWav(engAWav, engA);
+      writeStereoWav(engBWav, engB);
+      writeStereoWav(itaBWav, itaB);
+
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engAWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng', releaseA,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engBWav, '-i', itaBWav,
+        '-map', '0:a:0', '-map', '1:a:0',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng',
+        '-metadata:s:a:1', 'language=ita',
+        releaseB,
+      ]);
+
+      const diagnostics: SyncCallDiagnostics = { caller: 'hls-ref-audio' };
+      const result = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 1,
+        videoDurationSec,
+        audioDurationSec: videoDurationSec + offsetSec,
+        diagnostics,
+      });
+      assert.ok(result, 'expected single-center reference-audio result');
+      assert.equal(hasStrictReferenceAudioConsensus(result), true);
+      assert.ok(
+        Math.abs(result.offsetSec - offsetSec) <= 0.03,
+        `expected ~${offsetSec}s, got ${result.offsetSec}`
+      );
+      assert.equal(diagnostics.centersPlanned, 1);
+      assert.equal(diagnostics.centersAttempted, 1);
+      assert.equal(diagnostics.perWindowTimeoutMs, 7_000);
+      assert.ok(
+        (diagnostics.windowsSucceeded ?? 0) >= 3,
+        `expected >=3 succeeding windows, got ${diagnostics.windowsSucceeded}`
+      );
+      assert.equal(diagnostics.windowsTimedOut, 0);
+      assert.ok((diagnostics.bestClusterSize ?? 0) >= 3);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
