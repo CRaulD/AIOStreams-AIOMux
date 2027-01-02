@@ -286,10 +286,15 @@ describe('audio-only transcode fallback', () => {
       channels: 6,
     });
     const dtsIdx = probedOrder.indexOf(dts51Url);
+    const aacIdx = probedOrder.indexOf(aac20Url);
     const multiIdx = probedOrder.indexOf(multiUrl);
     assert.ok(
       dtsIdx >= 0 && (multiIdx === -1 || dtsIdx < multiIdx),
       `explicit PT-BR donor must be probed before unlabelled MULTi: ${JSON.stringify(probedOrder)}`
+    );
+    assert.ok(
+      dtsIdx >= 0 && (aacIdx === -1 || dtsIdx < aacIdx),
+      `5.1 PT-BR donor with normal 3s gap must be probed before 2.0 donor with unknown duration: ${JSON.stringify(probedOrder)}`
     );
   });
 

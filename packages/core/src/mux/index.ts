@@ -4928,9 +4928,15 @@ async function selectMuxPairWithProbe(
                 DURATION_MATCH_TOLERANCE_S
               ? 0
               : 2;
+      const suspiciousGap =
+        knownDur !== undefined &&
+        videoDurationSec !== undefined &&
+        videoDurationSec > 0 &&
+        Math.abs(knownDur - videoDurationSec) > SUSPICIOUS_SYNC_GAP_S;
       return {
         stream,
         priority,
+        suspiciousGap,
         prewarmReady: prewarmHit && !hardMismatch,
         hardMismatch,
         fpsIncompatible,
@@ -4961,20 +4967,23 @@ async function selectMuxPairWithProbe(
       if (a.prewarmReady !== b.prewarmReady) {
         return Number(b.prewarmReady) - Number(a.prewarmReady);
       }
+      // Keep non-suspicious (<=15s or unknown duration) donors ahead of
+      // suspicious (>15s) donors so risky cuts are not probed first.
+      if (a.suspiciousGap !== b.suspiciousGap) {
+        return Number(a.suspiciousGap) - Number(b.suspiciousGap);
+      }
       // Keep explicit target-language / trusted-addon candidates ahead of
-      // unlabelled MULTi files even when their known duration has a syncable
-      // >2s gap (unknown duration would otherwise outrank a real PT-BR donor).
+      // unlabelled MULTi files, then rank by quality/preferred filters and use
+      // duration closeness (<=2s > unknown > 2-15s) as the tiebreaker.
       if (a.priority !== b.priority) {
         return b.priority - a.priority;
       }
-      const mismatchA = a.closeness.tier === 2 ? 1 : 0;
-      const mismatchB = b.closeness.tier === 2 ? 1 : 0;
       return (
-        mismatchA - mismatchB ||
-        (mismatchA === 1 && mismatchB === 1
+        compareScores(a.score, b.score) ||
+        a.closeness.tier - b.closeness.tier ||
+        (a.closeness.tier === 2 && b.closeness.tier === 2
           ? a.closeness.diff - b.closeness.diff
-          : 0) ||
-        compareScores(a.score, b.score)
+          : 0)
       );
     })
     .map(({ stream }) => stream);
