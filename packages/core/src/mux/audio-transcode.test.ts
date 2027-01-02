@@ -202,6 +202,97 @@ describe('audio-only transcode fallback', () => {
     });
   });
 
+  it('prefers 5.1 transcodable DTS over 2.0 copy AAC and probes explicit target-language ahead of unlabelled MULTi with unknown duration', async (t) => {
+    const videoUrl = 'https://cdn.example.test/video-51.mkv';
+    const dts51Url = 'https://cdn.example.test/audio-dts51.mkv';
+    const aac20Url = 'https://cdn.example.test/audio-aac20.mkv';
+    const multiUrl = 'https://cdn.example.test/audio-multi-unknown-dur.mkv';
+    const probedOrder: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      probedOrder.push(url);
+      return {
+        file: {
+          size: 2_000_000_000,
+          hlsUrl: url,
+          resolvedUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_bin: string, url: string) => {
+      if (url === videoUrl) {
+        return {
+          reportedBy: 'ffprobe',
+          duration: 8095,
+          chapters: false,
+          tracks: [{ type: 'video', index: 0, codec: 'hevc', width: 3840, height: 2160 }],
+        };
+      }
+      if (url === dts51Url) {
+        return {
+          reportedBy: 'ffprobe',
+          duration: 8092,
+          chapters: false,
+          tracks: [{ type: 'audio', index: 0, codec: 'dts', channels: 6, language: 'por' }],
+        };
+      }
+      if (url === aac20Url) {
+        return {
+          reportedBy: 'ffprobe',
+          duration: 8095,
+          chapters: false,
+          tracks: [{ type: 'audio', index: 0, codec: 'aac', channels: 2, language: 'por' }],
+        };
+      }
+      return {
+        reportedBy: 'ffprobe',
+        duration: 8095,
+        chapters: false,
+        tracks: [{ type: 'audio', index: 0, codec: 'ac3', channels: 6, language: 'fra' }],
+      };
+    });
+
+    const dtsStream = makeStream('a-dts', 'Test.Movie.2024.1080p.DTS-HD.MA.5.1.Dublado.mkv', dts51Url);
+    (dtsStream as { duration?: number }).duration = 8092_000;
+    const aacStream = makeStream('a-aac', 'Test.Movie.2024.1080p.AAC.2.0.PT-BR.mkv', aac20Url);
+    (aacStream.parsedFile as { audioChannels: string[] }).audioChannels = ['2.0'];
+    const multiStream = makeStream('a-multi', 'Test.Movie.2024.1080p.MULTi.AC3.5.1.mkv', multiUrl);
+    (multiStream.parsedFile as { languages: string[] }).languages = ['Multi'];
+
+    const videoStream = makeStream('v', 'Test.Movie.2024.2160p.mkv', videoUrl);
+    (videoStream.parsedFile as { resolution: string; languages: string[] }).resolution = '2160p';
+    (videoStream.parsedFile as { languages: string[] }).languages = ['English'];
+
+    const pair = await selectMuxPairAsync(
+      [
+        videoStream,
+        multiStream,
+        dtsStream,
+        aacStream,
+      ],
+      {
+        languages: ['pt-br', 'pt'],
+        minResolution: '2160p',
+        bestOfBoth: true,
+        probeConcurrency: 2,
+      }
+    );
+    assert.ok(pair);
+    assert.equal(pair.audio.url, dts51Url);
+    assert.deepEqual(pair.audioTranscode, {
+      codec: 'eac3',
+      bitrate: '448k',
+      channels: 6,
+    });
+    const dtsIdx = probedOrder.indexOf(dts51Url);
+    const multiIdx = probedOrder.indexOf(multiUrl);
+    assert.ok(
+      dtsIdx >= 0 && (multiIdx === -1 || dtsIdx < multiIdx),
+      `explicit PT-BR donor must be probed before unlabelled MULTi: ${JSON.stringify(probedOrder)}`
+    );
+  });
+
   it('transcodes opus audio to aac while copying video in HlsSession seeks', async (t) => {
     t.mock.method(SettingsRepository, 'getAll', async () => []);
     t.mock.method(SettingsRepository, 'getVersion', async () => 0);

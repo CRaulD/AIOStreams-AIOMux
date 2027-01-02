@@ -4930,6 +4930,7 @@ async function selectMuxPairWithProbe(
               : 2;
       return {
         stream,
+        priority,
         prewarmReady: prewarmHit && !hardMismatch,
         hardMismatch,
         fpsIncompatible,
@@ -4959,6 +4960,12 @@ async function selectMuxPairWithProbe(
       // window below unprobed candidates just because its duration differs >2s.
       if (a.prewarmReady !== b.prewarmReady) {
         return Number(b.prewarmReady) - Number(a.prewarmReady);
+      }
+      // Keep explicit target-language / trusted-addon candidates ahead of
+      // unlabelled MULTi files even when their known duration has a syncable
+      // >2s gap (unknown duration would otherwise outrank a real PT-BR donor).
+      if (a.priority !== b.priority) {
+        return b.priority - a.priority;
       }
       const mismatchA = a.closeness.tier === 2 ? 1 : 0;
       const mismatchB = b.closeness.tier === 2 ? 1 : 0;
@@ -5028,6 +5035,18 @@ async function selectMuxPairWithProbe(
     return settled?.status === 'fulfilled' ? settled.value.quality : undefined;
   };
 
+  // Delivery tier: keep 5.1+ copy-compatible first (0% CPU + surround), allow
+  // 5.1+ transcode (DTS/DTS-HD MA/TrueHD -> EAC3 5.1) ahead of stereo copy,
+  // and keep stereo copy ahead of stereo transcode.
+  const audioDeliveryTier = (q: AudioTrackQuality | undefined): number => {
+    const isSurround = (q?.channels ?? 0) >= 6;
+    const isCopy = q?.copyCompatible !== false;
+    if (isSurround && isCopy) return 0;
+    if (isSurround && !isCopy) return 1;
+    if (!isSurround && isCopy) return 2;
+    return 3;
+  };
+
   const pickBestConfirmed = (): ParsedStream | null => {
     if (confirmed.length === 0) return null;
     return [...confirmed].sort((a, b) => {
@@ -5037,13 +5056,13 @@ async function selectMuxPairWithProbe(
       const durB = resB?.status === 'fulfilled' ? (resB.value.duration ?? streamDurationSeconds(b)) : streamDurationSeconds(b);
       const cA = durationCloseness(durA, videoDurationSec);
       const cB = durationCloseness(durB, videoDurationSec);
-      const copyA = probeQualityOf(a)?.copyCompatible === false ? 1 : 0;
-      const copyB = probeQualityOf(b)?.copyCompatible === false ? 1 : 0;
+      const tierA = audioDeliveryTier(probeQualityOf(a));
+      const tierB = audioDeliveryTier(probeQualityOf(b));
       if (bestOfBoth) {
         const assumedA = probeQualityOf(a)?.assumed ? 1 : 0;
         const assumedB = probeQualityOf(b)?.assumed ? 1 : 0;
         return (
-          copyA - copyB ||
+          tierA - tierB ||
           assumedA - assumedB ||
           cA.tier - cB.tier ||
           compareScores(
@@ -5068,7 +5087,7 @@ async function selectMuxPairWithProbe(
       const qA = audioChannelQuality(a);
       const qB = audioChannelQuality(b);
       return (
-        copyA - copyB ||
+        tierA - tierB ||
         cA.tier - cB.tier ||
         cA.diff - cB.diff ||
         qB - qA ||
