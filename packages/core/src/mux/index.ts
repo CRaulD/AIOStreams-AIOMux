@@ -373,12 +373,13 @@ class ProbeOriginCircuit {
       urls.add(stream.url);
       return true;
     });
-    // When taking a batch of 3+ videos, cap one origin at 2 slots if another
-    // origin exists at the exact same resolution tier so one stalled host
-    // cannot consume all 3 slots of Batch 1.
+    // Cap one origin below `limit` (1 slot when limit === 2, 2 slots when
+    // limit >= 3) if another origin exists at the exact same resolution tier
+    // so one stalled host cannot consume an entire video probe batch.
     let batch: ParsedStream[];
-    if (!fallback && this.role === 'video' && limit >= 3 && eligible.length > limit) {
+    if (!fallback && this.role === 'video' && limit >= 2 && eligible.length > limit) {
       batch = [];
+      const maxPerOrigin = Math.max(1, limit - 1);
       const counts = new Map<string, number>();
       const topRes = namedResolution(eligible[0]);
       for (const stream of eligible) {
@@ -387,7 +388,7 @@ class ProbeOriginCircuit {
         const used = origin ? (counts.get(origin) ?? 0) : 0;
         if (
           origin &&
-          used >= 2 &&
+          used >= maxPerOrigin &&
           topRes > 0 &&
           namedResolution(stream) === topRes &&
           eligible.some(

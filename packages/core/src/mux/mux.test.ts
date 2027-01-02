@@ -5516,4 +5516,111 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     assert.ok(httpPair);
     assert.equal(httpPair.video, http);
   });
+
+  it('diversifies video origins in batch 1 when probeConcurrency is 2', async (t) => {
+    enableBestOfBoth(t);
+    const opened: string[] = [];
+    t.mock.method(muxProbe, 'open', async (url: string) => {
+      opened.push(url);
+      if (url.startsWith('https://host-a.test/')) {
+        throw new Error('origin_down');
+      }
+      return {
+        file: {
+          size: 20_000_000,
+          hlsUrl: url,
+          open: async () => Readable.from([]),
+        },
+        sequential: false,
+      };
+    });
+    t.mock.method(muxProbe, 'mediaInfo', async (_path: string, url: string) =>
+      url.includes('audio')
+        ? {
+            duration: 600,
+            chapters: false,
+            tracks: [
+              {
+                type: 'audio',
+                index: 0,
+                language: 'por',
+                codec: 'eac3',
+                channels: 6,
+              },
+            ],
+          }
+        : {
+            duration: 600,
+            chapters: false,
+            tracks: [videoTrack(2160, 3840)],
+          }
+    );
+
+    const a1 = makeStream({
+      id: 'a1',
+      url: 'https://host-a.test/v1.mkv',
+      filename: 'Movie.2024.2160p.BluRay.REMUX.mkv',
+      size: 60_000_000_000,
+      parsedFile: {
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+      },
+    });
+    const a2 = makeStream({
+      id: 'a2',
+      url: 'https://host-a.test/v2.mkv',
+      filename: 'Movie.2024.2160p.BluRay.REMUX.v2.mkv',
+      size: 59_000_000_000,
+      parsedFile: {
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+      },
+    });
+    const b1 = makeStream({
+      id: 'b1',
+      url: 'https://host-b.test/v3.mkv',
+      filename: 'Movie.2024.2160p.BluRay.REMUX.v3.mkv',
+      size: 58_000_000_000,
+      parsedFile: {
+        resolution: '2160p',
+        quality: 'BluRay REMUX',
+        languages: ['English'],
+        visualTags: [],
+        audioTags: [],
+        audioChannels: [],
+      },
+    });
+    const audio = makeStream({
+      id: 'aud',
+      url: 'https://host-c.test/audio.mkv',
+      filename: 'Movie.2024.1080p.PT-BR.mkv',
+      parsedFile: {
+        resolution: '1080p',
+        languages: ['Portuguese'],
+        visualTags: [],
+        audioTags: ['DD+'],
+        audioChannels: ['5.1'],
+      },
+    });
+
+    const pair = await selectMuxPairAsync([a1, a2, b1, audio], {
+      language: 'Portuguese',
+      probeConcurrency: 2,
+    });
+    assert.ok(pair);
+    assert.equal(pair.video.url, 'https://host-b.test/v3.mkv');
+    // Batch 1 must pair host-a #1 with host-b #1 instead of probing host-a twice.
+    assert.deepEqual(opened.slice(0, 2), [
+      'https://host-a.test/v1.mkv',
+      'https://host-b.test/v3.mkv',
+    ]);
+  });
 });
