@@ -53,8 +53,8 @@ startup and full seeking support.
   its native list keeps respecting every global filter. The pool applies AIOMux's own filters
   and structural validation (title, year, season/episode, blocklist, valid addon/URL) and
   hidden donors never appear in the list, API responses, preload or visible statistics. The
-  pool is not user-configurable: when AIOMux is enabled with `STREAM_MERGE_BEST_OF_BOTH=1`,
-  it always runs.
+  pool is not user-configurable: when AIOMux is enabled (default best-of-both mode), it
+  always runs; set `STREAM_MERGE_BEST_OF_BOTH=0` (or `false`) to restore legacy mode.
 - **Presets as separate cards.** Save up to 5 AIOMux presets — each with its own language,
   addons, pool filters and HLS playback profile — and show up to 3 of them as separate cards
   (`AIOMux · <name>`). Drag presets to choose the card order. Playback profiles are
@@ -221,7 +221,7 @@ The essentials enabled by the sample `.env`:
 | Variable | Default | Description |
 | --- | --- | --- |
 | `STREAM_MERGE_ENABLED` | off | Enables Stream Merge / AIOMux in the server. |
-| `STREAM_MERGE_BEST_OF_BOTH` | off | Best-of-both selection, multi-preset cards with per-preset HLS profiles, Formatter-aware card with real origins, strict language pairing, independent donor pool and first-open sync wait. Off keeps legacy behavior including the legacy donor pool. |
+| `STREAM_MERGE_BEST_OF_BOTH` | on (`1`) | Enabled by default. Best-of-both selection, multi-preset cards with per-preset HLS profiles, Formatter-aware card with real origins, strict language pairing, independent donor pool and first-open sync wait. Set `0` or `false` to restore legacy behavior including the legacy donor pool. |
 | `MUX_ENABLED` | off | Enables the mux subsystem and session routes. |
 | `MUX_HLS_ENABLED` | off | Enables HLS playback mode. |
 | `MUX_HLS_PREFETCH` | off | Pre-warms confirmed HLS sessions and next-episode indexes. |

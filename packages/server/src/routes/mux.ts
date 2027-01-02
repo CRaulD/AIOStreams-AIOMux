@@ -202,6 +202,7 @@ function promoteBackupAudio(
   session.audioHeaders = next.headers;
   session.audioTrackIndex = next.trackIndex ?? session.audioTrackIndex;
   session.audioDurationSec = next.durationSec;
+  session.audioSnapshot = next.snapshot;
   // Keep the cache/sync key tied to the promoted donor when it is known.
   if (next.filename) session.audioFilename = next.filename;
   // The promoted donor has its own codec/tempo plan; never keep the old donor's plan.
@@ -236,6 +237,7 @@ function promoteBackupVideo(
   if (!next) return false;
   session.videoUrl = next.url;
   session.videoHeaders = next.headers;
+  session.videoSnapshot = next.snapshot;
   // Secondary audio was chosen from the previous video's track list.
   delete session.secondaryAudio;
   if (session.streamMerge) {
@@ -1059,6 +1061,8 @@ async function getOrOpenFollowSeekSession(
             audioHeaders: session.audioHeaders,
             audioTrackIndex: session.audioTrackIndex,
             audioDurationSec: session.audioDurationSec,
+            videoSnapshot: session.videoSnapshot,
+            audioSnapshot: session.audioSnapshot,
             requireSyncConfirm: session.requireSyncConfirm,
             ...(session.audioTranscode
               ? { audioTranscode: session.audioTranscode }

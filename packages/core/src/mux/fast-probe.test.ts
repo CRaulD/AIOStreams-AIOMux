@@ -19,7 +19,79 @@ function hasFfmpeg(): boolean {
   }
 }
 
+function vintSize(value: number): Buffer {
+  for (let length = 1; length <= 8; length++) {
+    if (value < 2 ** (7 * length) - 1) {
+      const out = Buffer.alloc(length);
+      out.writeUIntBE(value, 0, length);
+      out[0] |= 0x80 >> (length - 1);
+      return out;
+    }
+  }
+  throw new Error('VINT too large');
+}
+
+function ebmlElement(idHex: string, payload: Buffer): Buffer {
+  return Buffer.concat([
+    Buffer.from(idHex, 'hex'),
+    vintSize(payload.length),
+    payload,
+  ]);
+}
+
+function minimalMkvAudio(
+  language?: string,
+  languageBcp47?: string
+): Buffer {
+  const duration = Buffer.alloc(8);
+  duration.writeDoubleBE(2000, 0);
+  const info = ebmlElement(
+    '1549a966',
+    Buffer.concat([
+      ebmlElement('2ad7b1', Buffer.from([0x0f, 0x42, 0x40])),
+      ebmlElement('4489', duration),
+    ])
+  );
+  const items = [
+    ebmlElement('d7', Buffer.from([1])),
+    ebmlElement('83', Buffer.from([2])),
+    ebmlElement('86', Buffer.from('A_AAC')),
+    ebmlElement('e1', ebmlElement('9f', Buffer.from([2]))),
+  ];
+  if (language !== undefined) {
+    items.push(ebmlElement('22b59c', Buffer.from(language)));
+  }
+  if (languageBcp47 !== undefined) {
+    items.push(ebmlElement('22b59d', Buffer.from(languageBcp47)));
+  }
+  const tracks = ebmlElement('1654ae6b', ebmlElement('ae', Buffer.concat(items)));
+  const segment = ebmlElement('18538067', Buffer.concat([info, tracks]));
+  return Buffer.concat([ebmlElement('1a45dfa3', Buffer.alloc(0)), segment]);
+}
+
 describe('fast-probe MKV', () => {
+  it('matches ffprobe language defaults for absent, empty and und tags', () => {
+    const audioLanguage = (buf: Buffer) => {
+      const rec = parseMkvMediaInfo(buf, 1_000_000);
+      const audio = rec?.tracks.find((track) => track.type === 'audio') as
+        | { language?: string }
+        | undefined;
+      return audio?.language;
+    };
+    // Matroska's Language element defaults to "eng" when absent.
+    assert.equal(audioLanguage(minimalMkvAudio()), 'eng');
+    // Explicit "und" or empty/whitespace language elements yield no language tag.
+    assert.equal(audioLanguage(minimalMkvAudio('und')), undefined);
+    assert.equal(audioLanguage(minimalMkvAudio('')), undefined);
+    assert.equal(audioLanguage(minimalMkvAudio('   ')), undefined);
+    assert.equal(audioLanguage(minimalMkvAudio('spa')), 'spa');
+    // Empty LanguageBCP47 falls back to non-empty legacy Language.
+    assert.equal(audioLanguage(minimalMkvAudio('spa', '')), 'spa');
+    // Explicit BCP47 "und" overrides legacy Language.
+    assert.equal(audioLanguage(minimalMkvAudio('spa', 'und')), undefined);
+    assert.equal(audioLanguage(minimalMkvAudio(undefined, 'pt-BR')), 'pt-BR');
+  });
+
   it('returns null for non-MKV and truncated buffers', () => {
     assert.equal(parseMkvMediaInfo(Buffer.alloc(0)), null);
     assert.equal(parseMkvMediaInfo(Buffer.from('not a matroska file at all')), null);

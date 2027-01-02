@@ -1405,9 +1405,12 @@ it('raises the background readrate only for best-of-both sessions', () => {
   const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
   const previousRate = process.env.MUX_HLS_BACKGROUND_READRATE;
   try {
-    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '0';
     delete process.env.MUX_HLS_BACKGROUND_READRATE;
     assert.equal(hlsFollowBackgroundReadRate(), 1.5);
+
+    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    assert.equal(hlsFollowBackgroundReadRate(), 4);
 
     process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
     assert.equal(hlsFollowBackgroundReadRate(), 4);
@@ -1418,7 +1421,7 @@ it('raises the background readrate only for best-of-both sessions', () => {
     process.env.MUX_HLS_BACKGROUND_READRATE = '9';
     assert.equal(hlsFollowBackgroundReadRate(), 4);
 
-    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = 'false';
     delete process.env.MUX_HLS_BACKGROUND_READRATE;
     assert.equal(hlsFollowBackgroundReadRate(), 1.5);
   } finally {
@@ -1435,9 +1438,12 @@ it('uses the long first-open sync wait only for best-of-both sessions', () => {
   const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
   const previousWait = process.env.MUX_HLS_SYNC_WAIT_MS;
   try {
-    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '0';
     delete process.env.MUX_HLS_SYNC_WAIT_MS;
     assert.equal(hlsFirstPlaySyncWaitMs(), undefined);
+
+    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    assert.equal(hlsFirstPlaySyncWaitMs(), 14_000);
 
     process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
     assert.equal(hlsFirstPlaySyncWaitMs(), 14_000);
@@ -1454,7 +1460,7 @@ it('uses the long first-open sync wait only for best-of-both sessions', () => {
     process.env.MUX_HLS_SYNC_WAIT_MS = 'abc';
     assert.equal(hlsFirstPlaySyncWaitMs(), 14_000);
 
-    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = 'false';
     delete process.env.MUX_HLS_SYNC_WAIT_MS;
     assert.equal(hlsFirstPlaySyncWaitMs(), undefined);
   } finally {
@@ -1519,7 +1525,7 @@ it('keeps legacy follow-seek tuning for sessions without a preset snapshot', () 
   const previousFlag = process.env.STREAM_MERGE_BEST_OF_BOTH;
   const previousWait = process.env.MUX_HLS_SYNC_WAIT_MS;
   try {
-    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '0';
     delete process.env.MUX_HLS_SYNC_WAIT_MS;
     const tuning = followSeekTuningForSession({});
     assert.equal(tuning.firstPlaySyncWaitMs, undefined);

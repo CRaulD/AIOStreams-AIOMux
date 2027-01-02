@@ -37,6 +37,8 @@ export interface Mp4IndexOptions {
   readAheadBytes?: number;
   /** Optional caller abort signal cancelling in-flight HEAD/Range fetches. */
   signal?: AbortSignal;
+  /** Optional sink receiving each fetched range chunk so callers can seed a cache. */
+  onChunk?: (start: number, data: Buffer) => void;
 }
 
 export interface Mp4IndexResult {
@@ -79,6 +81,7 @@ export class RangeReader {
   private readonly chunks: { start: number; data: Buffer }[] = [];
   private readonly readAheadBytes: number;
   private readonly signal?: AbortSignal;
+  private readonly onChunk?: (start: number, data: Buffer) => void;
 
   constructor(
     private readonly url: string,
@@ -89,10 +92,12 @@ export class RangeReader {
       fileSize?: number;
       readAheadBytes?: number;
       signal?: AbortSignal;
+      onChunk?: (start: number, data: Buffer) => void;
     }
   ) {
     this.readAheadBytes = options?.readAheadBytes ?? 0;
     this.signal = options?.signal;
+    this.onChunk = options?.onChunk;
     if (
       options?.initialHead &&
       options.fileSize !== undefined &&
@@ -102,6 +107,7 @@ export class RangeReader {
       this.fileSize = options.fileSize;
       this.stats.size = options.fileSize;
       this.chunks.push({ start: 0, data: options.initialHead });
+      this.onChunk?.(0, options.initialHead);
     }
   }
 
@@ -189,6 +195,7 @@ export class RangeReader {
       throw new Error(`range ${start}-${fetchEnd} returned ${buffer.length} bytes`);
     }
     this.stats.bytes += buffer.length;
+    this.onChunk?.(start, buffer);
     if (this.readAheadBytes > 0 && !this.mdatPayload) {
       this.chunks.push({ start, data: buffer });
       if (this.chunks.length > 4) this.chunks.shift();
@@ -607,6 +614,7 @@ export async function extractMp4Index(
     fileSize: options.fileSize,
     readAheadBytes: options.readAheadBytes,
     signal: options.signal,
+    onChunk: options.onChunk,
   });
   await reader.head();
 

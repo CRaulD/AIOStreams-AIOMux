@@ -194,6 +194,8 @@ function parseTrackEntry(
   let codecId: string | undefined;
   let language: string | undefined;
   let languageBcp47: string | undefined;
+  let hasLanguage = false;
+  let hasLanguageBcp47 = false;
   let title: string | undefined;
   let defaultDuration: number | undefined;
   let flagDefault: number | undefined;
@@ -219,9 +221,11 @@ function parseTrackEntry(
         codecId = readUtf8(buf, child.dataStart, child.end);
         break;
       case ID.LANGUAGE:
+        hasLanguage = true;
         language = readUtf8(buf, child.dataStart, child.end);
         break;
       case ID.LANGUAGE_BCP47:
+        hasLanguageBcp47 = true;
         languageBcp47 = readUtf8(buf, child.dataStart, child.end);
         break;
       case ID.NAME:
@@ -283,8 +287,16 @@ function parseTrackEntry(
   }
 
   const rawLang = languageBcp47 ?? language;
+  // Matroska's Language element defaults to "eng" when the element is absent;
+  // ffprobe reports that default. An explicit "und" or empty value yields no tag.
   const resolvedLang =
-    rawLang && rawLang.toLowerCase() !== 'und' ? rawLang : undefined;
+    rawLang !== undefined
+      ? rawLang.toLowerCase() !== 'und'
+        ? rawLang
+        : undefined
+      : hasLanguageBcp47 || hasLanguage
+        ? undefined
+        : 'eng';
 
   const common = {
     index,

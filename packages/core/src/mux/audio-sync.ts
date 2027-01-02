@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { hlsHeaders } from '../media-info/hls.js';
 import { createLogger } from '../utils/index.js';
 import {
   appendStderrTail,
@@ -11,6 +12,366 @@ import {
 } from './sync-diagnostics.js';
 
 const logger = createLogger('mux');
+
+/**
+ * Conservative ffmpeg/ffprobe input probe limits for ranged MKV/MP4 inputs.
+ * The defaults (5 MB / 5 s) scan far past the headers/Cues already indexed by
+ * the session, which dominates the pre-PCM sync window on slow origins.
+ */
+const INPUT_PROBE_LIMIT = 1_000_000;
+
+function isHlsOrTsInputUrl(url: string): boolean {
+  if (!url) return false;
+  if (hlsHeaders(url)) return true;
+  if (/\.(?:m3u8?|ts|m2ts|mts)(?:$|[?#])/i.test(url)) return true;
+  return /[?&](?:playlist|hls)=/i.test(url);
+}
+
+function shouldLimitInputProbe(url: string, override?: boolean): boolean {
+  return override ?? !isHlsOrTsInputUrl(url);
+}
+
+function inputProbeLimitArgs(limit: boolean): string[] {
+  return limit
+    ? [
+        '-probesize',
+        String(INPUT_PROBE_LIMIT),
+        '-analyzeduration',
+        String(INPUT_PROBE_LIMIT),
+      ]
+    : [];
+}
+
+function inputProbeArgsForUrl(url: string): string[] {
+  return inputProbeLimitArgs(shouldLimitInputProbe(url));
+}
+
+/** Build one ffmpeg input segment, repeating per-input probe limits before `-i`. */
+function ffmpegInputArgs(url: string, inputOptions: string[]): string[] {
+  return [...inputProbeArgsForUrl(url), ...inputOptions, '-i', url];
+}
+
+export function buildDecodeWindowArgs(
+  audioUrl: string,
+  targetTrackIndex: number,
+  referenceTrackIndex: number,
+  startSec: number,
+  durationSec: number
+): string[] {
+  return [
+    '-hide_banner',
+    '-nostdin',
+    '-loglevel',
+    'error',
+    ...ffmpegInputArgs(audioUrl, [
+      '-ss',
+      startSec.toFixed(3),
+      '-t',
+      durationSec.toFixed(3),
+    ]),
+    '-map',
+    `0:a:${targetTrackIndex}`,
+    '-vn',
+    '-sn',
+    '-dn',
+    '-ac',
+    '2',
+    '-ar',
+    String(SAMPLE_RATE),
+    '-threads',
+    '1',
+    '-f',
+    'f32le',
+    'pipe:1',
+    '-map',
+    `0:a:${referenceTrackIndex}`,
+    '-vn',
+    '-sn',
+    '-dn',
+    '-ac',
+    '2',
+    '-ar',
+    String(SAMPLE_RATE),
+    '-threads',
+    '1',
+    '-f',
+    'f32le',
+    'pipe:3',
+  ];
+}
+
+export function buildDecodeCrossFileWindowArgs(
+  audioUrl: string,
+  targetTrackIndex: number,
+  referenceUrl: string,
+  referenceTrackIndex: number,
+  targetStartSec: number,
+  refStartSec: number,
+  durationSec: number,
+  targetDurationSec = durationSec
+): string[] {
+  return [
+    '-hide_banner',
+    '-nostdin',
+    '-loglevel',
+    'error',
+    ...ffmpegInputArgs(audioUrl, [
+      '-ss',
+      targetStartSec.toFixed(3),
+      '-t',
+      targetDurationSec.toFixed(3),
+    ]),
+    ...ffmpegInputArgs(referenceUrl, [
+      '-ss',
+      refStartSec.toFixed(3),
+      '-t',
+      durationSec.toFixed(3),
+    ]),
+    '-map',
+    `0:a:${targetTrackIndex}`,
+    '-vn',
+    '-sn',
+    '-dn',
+    '-ac',
+    '2',
+    '-ar',
+    String(SAMPLE_RATE),
+    '-threads',
+    '1',
+    '-f',
+    'f32le',
+    'pipe:1',
+    '-map',
+    `1:a:${referenceTrackIndex}`,
+    '-vn',
+    '-sn',
+    '-dn',
+    '-ac',
+    '2',
+    '-ar',
+    String(SAMPLE_RATE),
+    '-threads',
+    '1',
+    '-f',
+    'f32le',
+    'pipe:3',
+  ];
+}
+
+export interface SyncAudioStreamSnapshot {
+  index: number;
+  relativeAudioIndex: number;
+  codec?: string;
+  language?: string;
+  title?: string;
+  channels?: number;
+  bitrate?: number;
+  original: boolean;
+  commentary: boolean;
+  forced: boolean;
+  default: boolean;
+}
+
+/**
+ * Pre-probed container metadata sufficient to replace `probeStreams()` when
+ * every stream field used by the reference pickers is present.
+ */
+export interface SyncProbeSnapshot {
+  durationSec: number;
+  streams: SyncAudioStreamSnapshot[];
+}
+
+/**
+ * Convert a probed MediaInfoRecord into a sync snapshot. Returns undefined
+ * when any field required by `pickReferenceStream`/`pickSharedReferenceStreams`
+ * is missing so callers fall back to ffprobe.
+ */
+function optionalBoolean(value: unknown): boolean | undefined {
+  return value === undefined ? false : typeof value === 'boolean' ? value : undefined;
+}
+
+/** Minimal track shape accepted from probed records and the MKV index. */
+export interface SyncSnapshotTrackInput {
+  type: string;
+  index: number;
+  codec?: string;
+  language?: string;
+  title?: string;
+  channels?: number;
+  bitrate?: number;
+  default?: boolean;
+  forced?: boolean;
+  commentary?: boolean;
+  original?: boolean;
+}
+
+export function probeSnapshotFromMediaInfo(
+  record:
+    | {
+        duration?: number;
+        tracks?: readonly SyncSnapshotTrackInput[];
+        reportedBy?: string;
+      }
+    | null
+    | undefined
+): SyncProbeSnapshot | undefined {
+  if (!record || !Array.isArray(record.tracks) || record.tracks.length === 0) {
+    return undefined;
+  }
+  // fast-mp4 does not parse track dispositions (default/forced/original/commentary),
+  // so it cannot guarantee picker parity with ffprobe; fall back to ffprobe.
+  if (record.reportedBy?.trim().toLowerCase() === 'fast-mp4') {
+    return undefined;
+  }
+  if (
+    typeof record.duration !== 'number' ||
+    !Number.isFinite(record.duration) ||
+    record.duration <= 0
+  ) {
+    return undefined;
+  }
+  const streams: SyncAudioStreamSnapshot[] = [];
+  let prevIndex = -1;
+  let relativeAudioIndex = 0;
+  for (const track of record.tracks) {
+    if (track.type !== 'audio') continue;
+    if (!Number.isInteger(track.index) || track.index < 0) return undefined;
+    if (track.index <= prevIndex) return undefined;
+    prevIndex = track.index;
+    if (
+      typeof track.channels !== 'number' ||
+      !Number.isFinite(track.channels) ||
+      track.channels <= 0
+    ) {
+      return undefined;
+    }
+    // Language is consumed by every reference picker. A missing value may be a
+    // stale stored probe from before the Matroska "eng" default was honoured,
+    // so reject the snapshot and let ffprobe supply complete metadata.
+    if (
+      typeof track.language !== 'string' ||
+      track.language.trim().length === 0
+    ) {
+      return undefined;
+    }
+    if (track.title !== undefined && typeof track.title !== 'string') {
+      return undefined;
+    }
+    if (track.codec !== undefined && typeof track.codec !== 'string') {
+      return undefined;
+    }
+    if (
+      track.bitrate !== undefined &&
+      (typeof track.bitrate !== 'number' ||
+        !Number.isFinite(track.bitrate) ||
+        track.bitrate < 0)
+    ) {
+      return undefined;
+    }
+    const original = optionalBoolean(track.original);
+    const commentary = optionalBoolean(track.commentary);
+    const forced = optionalBoolean(track.forced);
+    const isDefault = optionalBoolean(track.default);
+    if (
+      original === undefined ||
+      commentary === undefined ||
+      forced === undefined ||
+      isDefault === undefined
+    ) {
+      return undefined;
+    }
+    streams.push({
+      index: track.index,
+      relativeAudioIndex: relativeAudioIndex++,
+      ...(track.codec !== undefined ? { codec: track.codec } : {}),
+      language: track.language,
+      ...(track.title !== undefined ? { title: track.title } : {}),
+      channels: track.channels,
+      ...(track.bitrate !== undefined ? { bitrate: track.bitrate } : {}),
+      original,
+      commentary,
+      forced,
+      default: isDefault,
+    });
+  }
+  if (streams.length === 0) return undefined;
+  return { durationSec: record.duration, streams };
+}
+
+/**
+ * Validate a sync snapshot and expand it into the stream shape used by the
+ * reference pickers. Returns null when any field needed by the pickers is
+ * missing or malformed so callers fall back to ffprobe.
+ */
+export function probeFromSnapshot(
+  snapshot: SyncProbeSnapshot | undefined
+): { streams: StreamInfo[]; durationSec: number } | null {
+  if (!snapshot || !Array.isArray(snapshot.streams)) return null;
+  if (
+    typeof snapshot.durationSec !== 'number' ||
+    !Number.isFinite(snapshot.durationSec) ||
+    snapshot.durationSec <= 0
+  ) {
+    return null;
+  }
+  if (snapshot.streams.length === 0) return null;
+  const streams: StreamInfo[] = [];
+  let prevIndex = -1;
+  for (let i = 0; i < snapshot.streams.length; i++) {
+    const stream = snapshot.streams[i];
+    if (
+      !stream ||
+      stream.relativeAudioIndex !== i ||
+      !Number.isInteger(stream.index) ||
+      stream.index < 0 ||
+      stream.index <= prevIndex ||
+      typeof stream.channels !== 'number' ||
+      !Number.isFinite(stream.channels) ||
+      stream.channels <= 0 ||
+      typeof stream.original !== 'boolean' ||
+      typeof stream.commentary !== 'boolean' ||
+      typeof stream.forced !== 'boolean' ||
+      typeof stream.default !== 'boolean'
+    ) {
+      return null;
+    }
+    if (
+      typeof stream.language !== 'string' ||
+      stream.language.trim().length === 0
+    ) {
+      return null;
+    }
+    if (stream.title !== undefined && typeof stream.title !== 'string') {
+      return null;
+    }
+    if (stream.codec !== undefined && typeof stream.codec !== 'string') {
+      return null;
+    }
+    if (
+      stream.bitrate !== undefined &&
+      (typeof stream.bitrate !== 'number' ||
+        !Number.isFinite(stream.bitrate) ||
+        stream.bitrate < 0)
+    ) {
+      return null;
+    }
+    prevIndex = stream.index;
+    streams.push({
+      index: stream.index,
+      relativeAudioIndex: stream.relativeAudioIndex,
+      codec: stream.codec,
+      language: stream.language,
+      title: stream.title,
+      channels: stream.channels,
+      bitrate: stream.bitrate,
+      original: stream.original,
+      commentary: stream.commentary,
+      forced: stream.forced,
+      default: stream.default,
+    });
+  }
+  return { streams, durationSec: snapshot.durationSec };
+}
 
 const SAMPLE_RATE = 16_000;
 const FFT_SIZE = 512;
@@ -57,6 +418,8 @@ const REF_AUDIO_WINDOW_TIMEOUT_CAP_MS = 5_000;
 const REF_AUDIO_SINGLE_CENTER_CONCURRENCY = 3;
 /** Do not open an extra reference-audio round when less than this remains. */
 const REF_AUDIO_MIN_ROUND_MS = 2_500;
+/** Minimum remaining budget required to split reference-audio across 2 centers (>=3.5s/center). */
+const REF_AUDIO_MIN_TWO_CENTER_BUDGET_MS = 7_000;
 
 export interface DetectDubOffsetOptions {
   /** Full release file containing the target-language audio track. */
@@ -69,6 +432,10 @@ export interface DetectDubOffsetOptions {
   referenceTrackIndex?: number;
   /** Optional coarse offset center (`audioDuration - videoDuration`, seconds) for cross-file mode. */
   initialOffsetSec?: number;
+  /** Pre-probed donor metadata; skips donor ffprobe when complete. */
+  audioSnapshot?: SyncProbeSnapshot;
+  /** Pre-probed reference file metadata for cross-file mode; skips its ffprobe when complete. */
+  referenceSnapshot?: SyncProbeSnapshot;
   durationSec: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -144,6 +511,14 @@ export interface DetectReferenceAudioOffsetOptions {
   audioTrackIndex: number;
   videoDurationSec: number;
   audioDurationSec: number;
+  /** Pre-probed video-release metadata; skips video ffprobe when complete. */
+  videoSnapshot?: SyncProbeSnapshot;
+  /** Pre-probed donor-release metadata; skips donor ffprobe when complete. */
+  audioSnapshot?: SyncProbeSnapshot;
+  /** Optional unconfirmed offset hint (e.g. from visual weak_fine) to prioritize as search center. */
+  hintOffsetSec?: number;
+  /** When true and |gap| > 2s with a shared language, run asymmetric wide-lag FFT scan before standard centers. */
+  wideLagFirst?: boolean;
   /** When true, fall back to cross-language matching (target dub vs video original) if no shared language exists. */
   allowCrossLanguageFallback?: boolean;
   /** Optional window duration override (seconds) for reference-audio correlation. */
@@ -230,11 +605,12 @@ interface FfprobeOutput {
   format?: { duration?: string };
 }
 
-interface StreamInfo {
+export interface StreamInfo {
   index: number;
   relativeAudioIndex: number;
   codec?: string;
   language?: string;
+  title?: string;
   channels?: number;
   bitrate?: number;
   startTime?: number;
@@ -244,6 +620,24 @@ interface StreamInfo {
   default: boolean;
 }
 
+/** First decoded PCM byte latency per ffmpeg output pipe, ms since spawn. */
+export interface PipeFirstByteMs {
+  /** pipe:1 — target/donor track. */
+  pipe1?: number;
+  /** pipe:3 — reference track (video in reference-audio windows). */
+  pipe3?: number;
+}
+
+interface DualAudioTiming {
+  firstByteMs: PipeFirstByteMs;
+}
+
+interface DecodedWindow {
+  targetBuf: Buffer;
+  referenceBuf: Buffer;
+  timing: DualAudioTiming;
+}
+
 interface WindowCandidates {
   startSec: number;
   candidates: DubSyncWindowResult[];
@@ -251,6 +645,8 @@ interface WindowCandidates {
   decodeMs?: number;
   /** Time spent on feature extraction and correlation, when observed. */
   dspMs?: number;
+  /** First-byte timing per pipe for this decode window, when observed. */
+  firstByteMs?: PipeFirstByteMs;
 }
 
 function runProcess(
@@ -340,8 +736,14 @@ function runDualAudioProcess(
   timeoutMs: number,
   signal: AbortSignal | undefined,
   maxBytesPerStream: number
-): Promise<[Buffer, Buffer]> {
+): Promise<{
+  first: Buffer;
+  second: Buffer;
+  timing: DualAudioTiming;
+}> {
   return new Promise((resolve, reject) => {
+    const spawnedAt = Date.now();
+    const firstByteMs: PipeFirstByteMs = {};
     const child = spawn('ffmpeg', args, {
       stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     });
@@ -353,6 +755,15 @@ function runDualAudioProcess(
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const bytesRead = () => firstTotal + secondTotal;
+    const timing = (): DualAudioTiming => ({ firstByteMs: { ...firstByteMs } });
+    const processError = (
+      message: string,
+      fallback?: 'timeout' | 'aborted' | 'output_limit' | 'eof'
+    ) => {
+      const error = syncProcessError(message, stderrRaw, bytesRead(), fallback);
+      error.firstByteMs = timing().firstByteMs;
+      return error;
+    };
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
@@ -360,36 +771,26 @@ function runDualAudioProcess(
       signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else {
-        resolve([
-          Buffer.concat(firstChunks, firstTotal),
-          Buffer.concat(secondChunks, secondTotal),
-        ]);
+        resolve({
+          first: Buffer.concat(firstChunks, firstTotal),
+          second: Buffer.concat(secondChunks, secondTotal),
+          timing: timing(),
+        });
       }
     };
     const onAbort = () => {
       child.kill('SIGKILL');
-      finish(
-        syncProcessError('dub-sync aborted', stderrRaw, bytesRead(), 'aborted')
-      );
+      finish(processError('dub-sync aborted', 'aborted'));
     };
     if (signal?.aborted) {
       child.kill('SIGKILL');
-      finish(
-        syncProcessError('dub-sync aborted', stderrRaw, bytesRead(), 'aborted')
-      );
+      finish(processError('dub-sync aborted', 'aborted'));
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
     timer = setTimeout(() => {
       child.kill('SIGKILL');
-      finish(
-        syncProcessError(
-          'dub-sync ffmpeg timeout',
-          stderrRaw,
-          bytesRead(),
-          'timeout'
-        )
-      );
+      finish(processError('dub-sync ffmpeg timeout', 'timeout'));
     }, Math.max(100, timeoutMs));
     timer.unref?.();
     const collect = (
@@ -398,22 +799,24 @@ function runDualAudioProcess(
       which: 'first' | 'second'
     ) => {
       stream?.on('data', (chunk: Buffer) => {
+        if (which === 'first') {
+          if (chunk.length > 0 && firstByteMs.pipe1 === undefined) {
+            firstByteMs.pipe1 = Date.now() - spawnedAt;
+          }
+          firstTotal += chunk.length;
+        } else {
+          if (chunk.length > 0 && firstByteMs.pipe3 === undefined) {
+            firstByteMs.pipe3 = Date.now() - spawnedAt;
+          }
+          secondTotal += chunk.length;
+        }
         chunks.push(chunk);
-        if (which === 'first') firstTotal += chunk.length;
-        else secondTotal += chunk.length;
         if (
           firstTotal > maxBytesPerStream ||
           secondTotal > maxBytesPerStream
         ) {
           child.kill('SIGKILL');
-          finish(
-            syncProcessError(
-              'dub-sync output limit exceeded',
-              stderrRaw,
-              bytesRead(),
-              'output_limit'
-            )
-          );
+          finish(processError('dub-sync output limit exceeded', 'output_limit'));
         }
       });
     };
@@ -423,17 +826,13 @@ function runDualAudioProcess(
     child.stderr?.on('data', (chunk: Buffer) => {
       stderrRaw = appendStderrTail(stderrRaw, chunk);
     });
-    child.once('error', (err) =>
-      finish(syncProcessError(err.message, stderrRaw, bytesRead()))
-    );
+    child.once('error', (err) => finish(processError(err.message)));
     child.once('close', (code) => {
       if (code === 0 && firstTotal > 0 && secondTotal > 0) finish();
       else {
         finish(
-          syncProcessError(
+          processError(
             `ffmpeg exited ${code} (${firstTotal}/${secondTotal} bytes)`,
-            stderrRaw,
-            bytesRead(),
             code === 0 ? 'eof' : undefined
           )
         );
@@ -448,7 +847,7 @@ function parseStartTime(value: string | undefined): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function normaliseLanguage(value: string | undefined): string {
+export function normaliseLanguage(value: string | undefined): string {
   const v = (value ?? '').trim().toLowerCase();
   // `und` is what many MP4 muxers write for an untagged track; treat it like
   // a missing language so one audio track is not mistaken for a duplicate dub.
@@ -470,7 +869,7 @@ function normaliseLanguage(value: string | undefined): string {
   return v;
 }
 
-function pickSharedReferenceStreams(
+export function pickSharedReferenceStreams(
   videoStreams: StreamInfo[],
   donorStreams: StreamInfo[],
   target: StreamInfo
@@ -520,7 +919,7 @@ function isOriginalCandidate(
   return true;
 }
 
-function pickVideoReferenceStream(
+export function pickVideoReferenceStream(
   streams: StreamInfo[],
   targetLanguage: string
 ): StreamInfo | undefined {
@@ -542,7 +941,7 @@ function pickVideoReferenceStream(
   })[0];
 }
 
-function pickReferenceStream(
+export function pickReferenceStream(
   streams: StreamInfo[],
   target: StreamInfo
 ): StreamInfo | undefined {
@@ -566,27 +965,44 @@ function pickReferenceStream(
   })[0];
 }
 
-async function probeStreams(
-  audioUrl: string,
-  timeoutMs: number,
-  signal: AbortSignal | undefined
-): Promise<{ streams: StreamInfo[]; videoStartTime?: number; durationSec?: number }> {
-  const raw = await runProcess(
-    'ffprobe',
-    [
-      '-v',
-      'error',
-      '-print_format',
-      'json',
-      '-show_streams',
-      '-show_format',
-      audioUrl,
-    ],
-    timeoutMs,
-    signal,
-    4 * 1024 * 1024
+export function hasSharedReferenceLanguage(
+  videoSnapshot: SyncProbeSnapshot | undefined,
+  audioSnapshot: SyncProbeSnapshot | undefined,
+  audioTrackIndex: number
+): boolean {
+  const videoProbe = probeFromSnapshot(videoSnapshot);
+  const donorProbe = probeFromSnapshot(audioSnapshot);
+  if (!videoProbe || !donorProbe) return false;
+  const target = donorProbe.streams.find(
+    (s) => s.relativeAudioIndex === audioTrackIndex
   );
-  const parsed = JSON.parse(raw.toString('utf8')) as FfprobeOutput;
+  if (!target) return false;
+  return Boolean(
+    pickSharedReferenceStreams(videoProbe.streams, donorProbe.streams, target)
+  );
+}
+
+export interface ProbedStreams {
+  streams: StreamInfo[];
+  videoStartTime?: number;
+  durationSec?: number;
+}
+
+export function buildProbeStreamsArgs(audioUrl: string): string[] {
+  return [
+    '-v',
+    'error',
+    '-print_format',
+    'json',
+    '-show_streams',
+    '-show_format',
+    ...inputProbeArgsForUrl(audioUrl),
+    audioUrl,
+  ];
+}
+
+export function parseProbedStreams(json: string): ProbedStreams {
+  const parsed = JSON.parse(json) as FfprobeOutput;
   let relativeAudioIndex = 0;
   const streams: StreamInfo[] = [];
   let videoStartTime: number | undefined;
@@ -604,6 +1020,7 @@ async function probeStreams(
       relativeAudioIndex: relativeAudioIndex++,
       codec: stream.codec_name,
       language: stream.tags?.language,
+      title: stream.tags?.title,
       channels: stream.channels,
       bitrate: stream.bit_rate ? Number(stream.bit_rate) : undefined,
       startTime: parseStartTime(stream.start_time),
@@ -617,7 +1034,47 @@ async function probeStreams(
   return { streams, videoStartTime, durationSec: formatDuration };
 }
 
-function decodeWindow(
+async function probeStreams(
+  audioUrl: string,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<ProbedStreams> {
+  const raw = await runProcess(
+    'ffprobe',
+    buildProbeStreamsArgs(audioUrl),
+    timeoutMs,
+    signal,
+    4 * 1024 * 1024
+  );
+  return parseProbedStreams(raw.toString('utf8'));
+}
+
+/**
+ * Resolve stream metadata from a complete pre-probed snapshot, falling back to
+ * ffprobe when the snapshot is missing or incomplete. Each side of a detection
+ * uses this independently so one missing snapshot never discards the other.
+ */
+async function resolveProbedStreams(
+  url: string,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  snapshot: SyncProbeSnapshot | undefined
+): Promise<{ probe: ProbedStreams | null; usedSnapshot: boolean }> {
+  const fromSnapshot = probeFromSnapshot(snapshot);
+  if (fromSnapshot) {
+    return {
+      probe: {
+        streams: fromSnapshot.streams,
+        durationSec: fromSnapshot.durationSec,
+      },
+      usedSnapshot: true,
+    };
+  }
+  const probe = await probeStreams(url, timeoutMs, signal).catch(() => null);
+  return { probe, usedSnapshot: false };
+}
+
+async function decodeWindow(
   audioUrl: string,
   targetTrackIndex: number,
   referenceTrackIndex: number,
@@ -625,53 +1082,21 @@ function decodeWindow(
   durationSec: number,
   timeoutMs: number,
   signal: AbortSignal | undefined
-): Promise<[Buffer, Buffer]> {
+): Promise<DecodedWindow> {
   const maxBytes = Math.ceil(durationSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
-  return runDualAudioProcess(
-    [
-      '-hide_banner',
-      '-nostdin',
-      '-loglevel',
-      'error',
-      '-ss',
-      startSec.toFixed(3),
-      '-t',
-      durationSec.toFixed(3),
-      '-i',
+  const { first, second, timing } = await runDualAudioProcess(
+    buildDecodeWindowArgs(
       audioUrl,
-      '-map',
-      `0:a:${targetTrackIndex}`,
-      '-vn',
-      '-sn',
-      '-dn',
-      '-ac',
-      '2',
-      '-ar',
-      String(SAMPLE_RATE),
-      '-threads',
-      '1',
-      '-f',
-      'f32le',
-      'pipe:1',
-      '-map',
-      `0:a:${referenceTrackIndex}`,
-      '-vn',
-      '-sn',
-      '-dn',
-      '-ac',
-      '2',
-      '-ar',
-      String(SAMPLE_RATE),
-      '-threads',
-      '1',
-      '-f',
-      'f32le',
-      'pipe:3',
-    ],
+      targetTrackIndex,
+      referenceTrackIndex,
+      startSec,
+      durationSec
+    ),
     timeoutMs,
     signal,
     maxBytes
   );
+  return { targetBuf: first, referenceBuf: second, timing };
 }
 
 function splitStereo(buf: Buffer): { mid: Float32Array; side: Float32Array } {
@@ -956,7 +1381,193 @@ function correlate(
   };
 }
 
-function decodeCrossFileWindow(
+const WIDE_LAG_MAX_SPAN_SEC = 65;
+const WIDE_LAG_MIN_SCORE = 0.2;
+const WIDE_LAG_MIN_PROMINENCE = 0.05;
+const WIDE_LAG_MIN_BUDGET_MS = 4_500;
+
+/**
+ * FFT-accelerated asymmetric cross-correlation: locates a short reference
+ * feature matrix (e.g. 10s from a 4K video) inside a longer donor feature
+ * matrix (e.g. 45-75s from a lighter WEB-DL donor), returning the exact
+ * cosine-similarity peak offset in seconds.
+ */
+export function correlateAsymmetric(
+  target: FeatureMatrix,
+  reference: FeatureMatrix,
+  baseOffsetSec: number
+): CorrelationResult | null {
+  const N = target.frames;
+  const M = reference.frames;
+  const features = Math.min(target.features, reference.features);
+  if (M < 40 || N < M + 20 || features <= 0) return null;
+  const numLags = N - M + 1;
+  let fftLen = 1;
+  while (fftLen < N + M) fftLen <<= 1;
+
+  const accRe = new Float64Array(fftLen);
+  const accIm = new Float64Array(fftLen);
+  const tRe = new Float64Array(fftLen);
+  const tIm = new Float64Array(fftLen);
+  const rRe = new Float64Array(fftLen);
+  const rIm = new Float64Array(fftLen);
+  const localEnergy = new Float64Array(numLags);
+  const sqPrefix = new Float64Array(N + 1);
+  let refEnergy = 0;
+
+  for (let f = 0; f < features; f++) {
+    const baseT = f * N;
+    const baseR = f * M;
+    tRe.fill(0);
+    tIm.fill(0);
+    rRe.fill(0);
+    rIm.fill(0);
+    sqPrefix[0] = 0;
+    for (let i = 0; i < N; i++) {
+      const v = target.data[baseT + i];
+      tRe[i] = v;
+      sqPrefix[i + 1] = sqPrefix[i] + v * v;
+    }
+    for (let i = 0; i < M; i++) {
+      const v = reference.data[baseR + i];
+      rRe[i] = v;
+      refEnergy += v * v;
+    }
+    for (let k = 0; k < numLags; k++) {
+      localEnergy[k] += sqPrefix[k + M] - sqPrefix[k];
+    }
+    fft(tRe, tIm);
+    fft(rRe, rIm);
+    // Cross-correlation: FFT(T) * conj(FFT(R))
+    for (let i = 0; i < fftLen; i++) {
+      accRe[i] += tRe[i] * rRe[i] + tIm[i] * rIm[i];
+      accIm[i] += tIm[i] * rRe[i] - tRe[i] * rIm[i];
+    }
+  }
+  if (refEnergy <= 1e-9) return null;
+
+  // Inverse FFT via conjugation: IFFT(X) = conj(FFT(conj(X))) / fftLen
+  for (let i = 0; i < fftLen; i++) accIm[i] = -accIm[i];
+  fft(accRe, accIm);
+
+  const scores = new Float32Array(numLags);
+  let bestK = -1;
+  let bestScore = -Infinity;
+  for (let k = 0; k < numLags; k++) {
+    const denom = Math.sqrt(refEnergy * Math.max(1e-9, localEnergy[k]));
+    const score = accRe[k] / fftLen / denom;
+    scores[k] = score;
+    if (score > bestScore) {
+      bestScore = score;
+      bestK = k;
+    }
+  }
+  if (bestK <= 0 || bestK >= numLags - 1 || !Number.isFinite(bestScore)) {
+    return null;
+  }
+  const left = scores[bestK - 1];
+  const right = scores[bestK + 1];
+  const denom = left - 2 * bestScore + right;
+  let subFrame = 0;
+  if (denom < 0 && Number.isFinite(denom)) {
+    subFrame = Math.max(-0.5, Math.min(0.5, (0.5 * (left - right)) / denom));
+  }
+  let secondBest = -Infinity;
+  for (let k = 0; k < numLags; k++) {
+    if (Math.abs(k - bestK) <= PEAK_GUARD_FRAMES) continue;
+    if (scores[k] > secondBest) secondBest = scores[k];
+  }
+  if (!Number.isFinite(secondBest)) secondBest = 0;
+  return {
+    offsetSec: baseOffsetSec + ((bestK + subFrame) * HOP_SIZE) / SAMPLE_RATE,
+    score: bestScore,
+    prominence: bestScore - secondBest,
+  };
+}
+
+async function findWideLagCenter(
+  audioUrl: string,
+  donorTrackIndex: number,
+  videoUrl: string,
+  videoTrackIndex: number,
+  usableDuration: number,
+  donorDurationSec: number,
+  expectedOffset: number,
+  windowSec: number,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  diagnostics: SyncCallDiagnostics | undefined
+): Promise<CorrelationResult | null> {
+  const lagMin = Math.min(0, expectedOffset) - 3;
+  const lagMax = Math.max(0, expectedOffset) + 3;
+  if (lagMax - lagMin > WIDE_LAG_MAX_SPAN_SEC) return null;
+  const refStartSec = Math.min(
+    Math.max(0, usableDuration - windowSec - 1),
+    Math.max(Math.abs(lagMin) + 1, usableDuration * 0.5)
+  );
+  const donorStartSec = Math.max(0, refStartSec + lagMin);
+  const donorEndSec = Math.min(
+    donorDurationSec > 0 ? donorDurationSec : usableDuration + Math.max(0, expectedOffset),
+    refStartSec + lagMax + windowSec
+  );
+  const donorSpanSec = donorEndSec - donorStartSec;
+  if (donorSpanSec < windowSec + 2) return null;
+  const maxBytes = Math.ceil(donorSpanSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
+  const startedAt = Date.now();
+  try {
+    const { first, second } = await runDualAudioProcess(
+      buildDecodeCrossFileWindowArgs(
+        audioUrl,
+        donorTrackIndex,
+        videoUrl,
+        videoTrackIndex,
+        donorStartSec,
+        refStartSec,
+        windowSec,
+        donorSpanSec
+      ),
+      timeoutMs,
+      signal,
+      maxBytes
+    );
+    if (diagnostics) {
+      diagnostics.extractMs =
+        (diagnostics.extractMs ?? 0) + (Date.now() - startedAt);
+    }
+    const dspStartedAt = Date.now();
+    const targetMid = splitStereo(first).mid;
+    const refMid = splitStereo(second).mid;
+    if (rms(targetMid) < 1e-5 || rms(refMid) < 1e-5) return null;
+    const targetFeatures = extractFeatures(targetMid);
+    const refFeatures = extractFeatures(refMid);
+    if (!targetFeatures || !refFeatures) return null;
+    const result = correlateAsymmetric(
+      targetFeatures,
+      refFeatures,
+      donorStartSec - refStartSec
+    );
+    if (diagnostics) {
+      diagnostics.dspMs =
+        (diagnostics.dspMs ?? 0) + (Date.now() - dspStartedAt);
+    }
+    if (
+      !result ||
+      result.score < WIDE_LAG_MIN_SCORE ||
+      result.prominence < WIDE_LAG_MIN_PROMINENCE
+    ) {
+      return null;
+    }
+    return result;
+  } catch {
+    if (diagnostics) {
+      diagnostics.extractMs =
+        (diagnostics.extractMs ?? 0) + (Date.now() - startedAt);
+    }
+    return null;
+  }
+}
+
+async function decodeCrossFileWindow(
   audioUrl: string,
   targetTrackIndex: number,
   referenceUrl: string,
@@ -966,59 +1577,23 @@ function decodeCrossFileWindow(
   durationSec: number,
   timeoutMs: number,
   signal: AbortSignal | undefined
-): Promise<[Buffer, Buffer]> {
+): Promise<DecodedWindow> {
   const maxBytes = Math.ceil(durationSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
-  return runDualAudioProcess(
-    [
-      '-hide_banner',
-      '-nostdin',
-      '-loglevel',
-      'error',
-      '-ss',
-      targetStartSec.toFixed(3),
-      '-t',
-      durationSec.toFixed(3),
-      '-i',
+  const { first, second, timing } = await runDualAudioProcess(
+    buildDecodeCrossFileWindowArgs(
       audioUrl,
-      '-ss',
-      refStartSec.toFixed(3),
-      '-t',
-      durationSec.toFixed(3),
-      '-i',
+      targetTrackIndex,
       referenceUrl,
-      '-map',
-      `0:a:${targetTrackIndex}`,
-      '-vn',
-      '-sn',
-      '-dn',
-      '-ac',
-      '2',
-      '-ar',
-      String(SAMPLE_RATE),
-      '-threads',
-      '1',
-      '-f',
-      'f32le',
-      'pipe:1',
-      '-map',
-      `1:a:${referenceTrackIndex}`,
-      '-vn',
-      '-sn',
-      '-dn',
-      '-ac',
-      '2',
-      '-ar',
-      String(SAMPLE_RATE),
-      '-threads',
-      '1',
-      '-f',
-      'f32le',
-      'pipe:3',
-    ],
+      referenceTrackIndex,
+      targetStartSec,
+      refStartSec,
+      durationSec
+    ),
     timeoutMs,
     signal,
     maxBytes
   );
+  return { targetBuf: first, referenceBuf: second, timing };
 }
 
 async function analyzeWindow(
@@ -1043,7 +1618,7 @@ async function analyzeWindow(
     : startSec;
   const baseOffsetSec = crossFile ? targetStartSec - refStartSec : 0;
   const decodeStartedAt = Date.now();
-  const [targetBuf, refBuf] = crossFile
+  const decoded = crossFile
     ? await decodeCrossFileWindow(
         audioUrl,
         targetTrackIndex,
@@ -1064,6 +1639,9 @@ async function analyzeWindow(
         timeoutMs,
         signal
       );
+  const targetBuf = decoded.targetBuf;
+  const refBuf = decoded.referenceBuf;
+  const firstByteMs = decoded.timing.firstByteMs;
   const decodeMs = Date.now() - decodeStartedAt;
   const dspStartedAt = Date.now();
   const target = splitStereo(targetBuf);
@@ -1075,6 +1653,7 @@ async function analyzeWindow(
     candidates: [],
     decodeMs,
     dspMs: Date.now() - dspStartedAt,
+    firstByteMs,
   };
   if (targetMidRms < 1e-5 || referenceMidRms < 1e-5) return empty;
   const sideRatio =
@@ -1127,7 +1706,13 @@ async function analyzeWindow(
       }
     }
   }
-  return { startSec, candidates, decodeMs, dspMs: Date.now() - dspStartedAt };
+  return {
+    startSec,
+    candidates,
+    decodeMs,
+    dspMs: Date.now() - dspStartedAt,
+    firstByteMs,
+  };
 }
 
 function median(values: number[]): number {
@@ -1350,12 +1935,14 @@ async function detectDubOffsetSecInner(
   const deadline = started + timeoutMs;
   const remainingMs = () => deadline - Date.now();
   const probeStartedAt = Date.now();
-  const probe = await probeStreams(
+  const donorResolved = await resolveProbedStreams(
     options.audioUrl,
     Math.min(timeoutMs, 5_000),
-    options.signal
-  ).catch(() => null);
-  if (diagnostics) {
+    options.signal,
+    options.audioSnapshot
+  );
+  const probe = donorResolved.probe;
+  if (diagnostics && !donorResolved.usedSnapshot) {
     diagnostics.probeMs =
       (diagnostics.probeMs ?? 0) + (Date.now() - probeStartedAt);
   }
@@ -1377,12 +1964,14 @@ async function detectDubOffsetSecInner(
     !options.signal?.aborted
   ) {
     const refProbeStartedAt = Date.now();
-    const refProbe = await probeStreams(
+    const refResolved = await resolveProbedStreams(
       options.referenceUrl,
       Math.min(remainingMs(), 5_000),
-      options.signal
-    ).catch(() => null);
-    if (diagnostics) {
+      options.signal,
+      options.referenceSnapshot
+    );
+    const refProbe = refResolved.probe;
+    if (diagnostics && !refResolved.usedSnapshot) {
       diagnostics.probeMs =
         (diagnostics.probeMs ?? 0) + (Date.now() - refProbeStartedAt);
     }
@@ -1438,6 +2027,7 @@ async function detectDubOffsetSecInner(
     startSec: number;
     elapsedMs: number;
     reason: string;
+    firstByteMs?: PipeFirstByteMs;
   }> = [];
   const runRound = async (
     starts: number[],
@@ -1478,6 +2068,7 @@ async function detectDubOffsetSecInner(
               startSec: starts[index],
               elapsedMs: Date.now() - windowStartedAt,
               reason: 'no_candidates',
+              ...(result.firstByteMs ? { firstByteMs: result.firstByteMs } : {}),
             });
           }
         } catch (error) {
@@ -1492,6 +2083,12 @@ async function detectDubOffsetSecInner(
             }
             recordSyncProcessFailure(diagnostics, error);
           }
+          const firstByteMs =
+            error &&
+            typeof error === 'object' &&
+            'firstByteMs' in error
+              ? (error as { firstByteMs?: PipeFirstByteMs }).firstByteMs
+              : undefined;
           failedWindows.push({
             startSec: starts[index],
             elapsedMs: Date.now() - windowStartedAt,
@@ -1499,6 +2096,7 @@ async function detectDubOffsetSecInner(
               error instanceof Error
                 ? error.message.slice(0, 80)
                 : 'window_failed',
+            ...(firstByteMs ? { firstByteMs } : {}),
           });
         }
       }
@@ -1547,6 +2145,7 @@ async function detectDubOffsetSecInner(
             startSec: Math.round(f.startSec * 10) / 10,
             elapsedMs: f.elapsedMs,
             reason: f.reason,
+            ...(f.firstByteMs ? { firstByteMs: f.firstByteMs } : {}),
           })),
         }
       : {};
@@ -1658,15 +2257,28 @@ async function detectReferenceAudioOffsetSecInner(
   const remainingMs = () => deadline - Date.now();
 
   const probeStartedAt = Date.now();
-  const [videoProbe, donorProbe] = await Promise.all([
-    probeStreams(options.videoUrl, Math.min(timeoutMs, 4_000), options.signal).catch(
-      () => null
+  const [videoResolved, donorResolved] = await Promise.all([
+    resolveProbedStreams(
+      options.videoUrl,
+      Math.min(timeoutMs, 4_000),
+      options.signal,
+      options.videoSnapshot
     ),
-    probeStreams(options.audioUrl, Math.min(timeoutMs, 4_000), options.signal).catch(
-      () => null
+    resolveProbedStreams(
+      options.audioUrl,
+      Math.min(timeoutMs, 4_000),
+      options.signal,
+      options.audioSnapshot
     ),
   ]);
-  if (diagnostics) diagnostics.probeMs = Date.now() - probeStartedAt;
+  const videoProbe = videoResolved.probe;
+  const donorProbe = donorResolved.probe;
+  if (
+    diagnostics &&
+    (!videoResolved.usedSnapshot || !donorResolved.usedSnapshot)
+  ) {
+    diagnostics.probeMs = Date.now() - probeStartedAt;
+  }
   if (options.signal?.aborted) return null;
   if (!videoProbe || !donorProbe) {
     const elapsedMs = Date.now() - started;
@@ -1786,8 +2398,11 @@ async function detectReferenceAudioOffsetSecInner(
 
   const maxStart = Math.max(0, usableDuration - windowSec - 0.5);
   const expectedOffset = options.audioDurationSec - options.videoDurationSec;
-  const centers =
-    Math.abs(expectedOffset) <= 2.0 ? [expectedOffset / 2] : [expectedOffset, 0];
+  const centers = planRefAudioCenters(
+    expectedOffset,
+    remainingMs(),
+    options.hintOffsetSec
+  );
   const windowTimeoutCapMs = refAudioWindowTimeoutCapMs(centers.length);
   if (diagnostics) {
     diagnostics.centersPlanned = centers.length;
@@ -1800,19 +2415,16 @@ async function detectReferenceAudioOffsetSecInner(
     startSec: number;
     elapsedMs: number;
     reason: string;
+    firstByteMs?: PipeFirstByteMs;
   }> = [];
   let bestAggregated: AggregatedResult | null = null;
 
-  for (const [centerIndex, center] of centers.entries()) {
-    const remainingAtCenter = remainingMs();
-    if (remainingAtCenter <= 500 || options.signal?.aborted) break;
-    // Share the remaining budget fairly across the planned centers so a slow
-    // first probe cannot starve the 0-offset (credits-only) center.
-    const centersLeft = centers.length - centerIndex;
-    const sliceBudgetMs = refAudioCenterSliceBudgetMs(
-      remainingAtCenter,
-      centersLeft
-    );
+  const runCenter = async (
+    center: number,
+    sliceBudgetMs: number,
+    effectiveCenterCount: number,
+    effectiveWindowCapMs: number
+  ): Promise<AggregatedResult | null> => {
     const centerDeadline = Date.now() + sliceBudgetMs;
     if (diagnostics) {
       diagnostics.centersAttempted =
@@ -1838,7 +2450,7 @@ async function detectReferenceAudioOffsetSecInner(
               videoRef.relativeAudioIndex,
               starts[index],
               windowSec,
-              Math.min(left, windowTimeoutCapMs),
+              Math.min(left, effectiveWindowCapMs),
               options.signal,
               { referenceUrl: options.videoUrl, initialOffsetSec: center },
               maxLagSec,
@@ -1861,6 +2473,7 @@ async function detectReferenceAudioOffsetSecInner(
                 startSec: starts[index],
                 elapsedMs: Date.now() - windowStartedAt,
                 reason: 'no_candidates',
+                ...(result.firstByteMs ? { firstByteMs: result.firstByteMs } : {}),
               });
             }
           } catch (error) {
@@ -1874,6 +2487,12 @@ async function detectReferenceAudioOffsetSecInner(
               }
               recordSyncProcessFailure(diagnostics, error);
             }
+            const firstByteMs =
+              error &&
+              typeof error === 'object' &&
+              'firstByteMs' in error
+                ? (error as { firstByteMs?: PipeFirstByteMs }).firstByteMs
+                : undefined;
             failedWindows.push({
               startSec: starts[index],
               elapsedMs: Date.now() - windowStartedAt,
@@ -1881,6 +2500,7 @@ async function detectReferenceAudioOffsetSecInner(
                 error instanceof Error
                   ? error.message.slice(0, 80)
                   : 'window_failed',
+              ...(firstByteMs ? { firstByteMs } : {}),
             });
           }
         }
@@ -1894,7 +2514,7 @@ async function detectReferenceAudioOffsetSecInner(
 
     await runRound(
       INITIAL_WINDOW_FRACTIONS.map((f) => maxStart * f),
-      refAudioWindowConcurrency(centers.length, true)
+      refAudioWindowConcurrency(effectiveCenterCount, true)
     );
     let aggregated = aggregateResults(windows, Infinity);
     if (
@@ -1904,7 +2524,7 @@ async function detectReferenceAudioOffsetSecInner(
     ) {
       await runRound(
         EXTRA_WINDOW_FRACTIONS.map((f) => maxStart * f),
-        refAudioWindowConcurrency(centers.length, false)
+        refAudioWindowConcurrency(effectiveCenterCount, false)
       );
       aggregated = aggregateResults(windows, Infinity);
     }
@@ -1918,8 +2538,109 @@ async function detectReferenceAudioOffsetSecInner(
       }) &&
       !hasConflictingRefWindow(windows, aggregated.offsetSec)
     ) {
-      bestAggregated = aggregated;
-      break;
+      return aggregated;
+    }
+    return null;
+  };
+
+  let wideLagAttempted = false;
+  if (
+    options.wideLagFirst &&
+    !isCrossLanguage &&
+    Math.abs(expectedOffset) > 2.0 &&
+    remainingMs() >= WIDE_LAG_MIN_BUDGET_MS &&
+    !options.signal?.aborted
+  ) {
+    wideLagAttempted = true;
+    const widePeak = await findWideLagCenter(
+      options.audioUrl,
+      donorRef.relativeAudioIndex,
+      options.videoUrl,
+      videoRef.relativeAudioIndex,
+      usableDuration,
+      donorProbe.durationSec ?? options.audioDurationSec,
+      expectedOffset,
+      windowSec,
+      Math.min(remainingMs() - 2_500, WINDOW_TIMEOUT_MS),
+      options.signal,
+      diagnostics
+    );
+    if (widePeak && remainingMs() > 1_000 && !options.signal?.aborted) {
+      const confirmed = await runCenter(
+        widePeak.offsetSec,
+        remainingMs(),
+        1,
+        WINDOW_TIMEOUT_MS
+      );
+      if (confirmed) bestAggregated = confirmed;
+    }
+  }
+
+  if (!bestAggregated) {
+    for (const [centerIndex, center] of centers.entries()) {
+      const remainingAtCenter = remainingMs();
+      if (remainingAtCenter <= 500 || options.signal?.aborted) break;
+      // Share the remaining budget fairly across the planned centers so a slow
+      // first probe cannot starve the 0-offset (credits-only) center.
+      const centersLeft = centers.length - centerIndex;
+      const sliceBudgetMs = refAudioCenterSliceBudgetMs(
+        remainingAtCenter,
+        centersLeft
+      );
+      const confirmed = await runCenter(
+        center,
+        sliceBudgetMs,
+        centers.length,
+        windowTimeoutCapMs
+      );
+      if (confirmed) {
+        bestAggregated = confirmed;
+        break;
+      }
+    }
+  }
+
+  // Asymmetric wide-lag coarse rescue: when standard centers miss an
+  // intermediate offset (e.g. +9s intro + 18s extra credits = +27s total gap),
+  // scan 10s of video against a wide donor window via FFT and confirm strictly
+  // with 3 agreeing windows.
+  if (
+    !bestAggregated &&
+    !wideLagAttempted &&
+    !isCrossLanguage &&
+    Math.abs(expectedOffset) > 2.0 &&
+    remainingMs() >= WIDE_LAG_MIN_BUDGET_MS &&
+    !options.signal?.aborted
+  ) {
+    const widePeak = await findWideLagCenter(
+      options.audioUrl,
+      donorRef.relativeAudioIndex,
+      options.videoUrl,
+      videoRef.relativeAudioIndex,
+      usableDuration,
+      donorProbe.durationSec ?? options.audioDurationSec,
+      expectedOffset,
+      windowSec,
+      Math.min(remainingMs() - 2_000, WINDOW_TIMEOUT_MS),
+      options.signal,
+      diagnostics
+    );
+    const alreadyTried =
+      widePeak !== null &&
+      centers.some((c) => Math.abs(c - widePeak.offsetSec) <= 1.5);
+    if (
+      widePeak &&
+      !alreadyTried &&
+      remainingMs() > 1_000 &&
+      !options.signal?.aborted
+    ) {
+      const confirmed = await runCenter(
+        widePeak.offsetSec,
+        remainingMs(),
+        1,
+        WINDOW_TIMEOUT_MS
+      );
+      if (confirmed) bestAggregated = confirmed;
     }
   }
 
@@ -1939,9 +2660,15 @@ async function detectReferenceAudioOffsetSecInner(
             startSec: Math.round(f.startSec * 10) / 10,
             elapsedMs: f.elapsedMs,
             reason: f.reason,
+            ...(f.firstByteMs ? { firstByteMs: f.firstByteMs } : {}),
           })),
         }
       : {};
+  const windowTimings = allWindowCandidates.map((window) => ({
+    startSec: Math.round(window.startSec * 10) / 10,
+    decodeMs: window.decodeMs ?? 0,
+    ...(window.firstByteMs ? { firstByteMs: window.firstByteMs } : {}),
+  }));
   if (!bestAggregated) {
     logger.info(
       {
@@ -1951,6 +2678,7 @@ async function detectReferenceAudioOffsetSecInner(
         ...(isCrossLanguage ? { crossLanguage: true, targetLanguage: target.language } : {}),
         containerStartDeltaSec,
         windows: allCandidates.map(compactWindow),
+        windowTimings,
         ...failedLog,
         ...syncDiagnosticsLogFields(diagnostics),
         elapsedMs,
@@ -1974,6 +2702,7 @@ async function detectReferenceAudioOffsetSecInner(
       ...(isCrossLanguage ? { crossLanguage: true, targetLanguage: target.language } : {}),
       containerStartDeltaSec,
       windows: allCandidates.map(compactWindow),
+      windowTimings,
       ...failedLog,
       ...syncDiagnosticsLogFields(diagnostics),
       elapsedMs,
@@ -1995,6 +2724,43 @@ async function detectReferenceAudioOffsetSecInner(
     ...(containerStartDeltaSec !== undefined ? { containerStartDeltaSec } : {}),
     ...(isCrossLanguage ? { crossLanguage: true } : {}),
   };
+}
+
+/**
+ * Plan reference-audio search centers. When remaining budget is too tight to
+ * give two centers ~4.5s each (e.g. suspicious-pair fallback after frame sync),
+ * focus the entire budget on the expected duration-gap center instead of
+ * starving both centers at ~2.5s/window.
+ */
+export function planRefAudioCenters(
+  expectedOffset: number,
+  remainingBudgetMs: number,
+  hintOffsetSec?: number
+): number[] {
+  const hasHint =
+    typeof hintOffsetSec === 'number' && Number.isFinite(hintOffsetSec);
+  const tightBudget =
+    Number.isFinite(remainingBudgetMs) &&
+    remainingBudgetMs < REF_AUDIO_MIN_TWO_CENTER_BUDGET_MS;
+  if (hasHint) {
+    if (tightBudget) return [hintOffsetSec];
+    const base =
+      Math.abs(expectedOffset) <= 2.0
+        ? [expectedOffset / 2]
+        : [expectedOffset, 0];
+    const out = [hintOffsetSec];
+    for (const c of base) {
+      if (out.every((existing) => Math.abs(existing - c) > 1.5)) {
+        out.push(c);
+      }
+    }
+    return out;
+  }
+  if (Math.abs(expectedOffset) <= 2.0) return [expectedOffset / 2];
+  if (tightBudget) {
+    return [expectedOffset];
+  }
+  return [expectedOffset, 0];
 }
 
 /** Per-window timeout cap: single-center runs may use the full dub window cap. */

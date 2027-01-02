@@ -15,14 +15,28 @@ import { join } from 'node:path';
 import { createHlsSession } from './hls-session.js';
 import {
   _audioSyncTestConstants,
+  buildDecodeCrossFileWindowArgs,
+  buildDecodeWindowArgs,
+  buildProbeStreamsArgs,
   detectDubOffsetSec,
   detectReferenceAudioOffsetSec,
   hasStrictCrossFileConsensus,
   hasStrictReferenceAudioConsensus,
+  normaliseLanguage,
+  parseProbedStreams,
+  pickReferenceStream,
+  pickSharedReferenceStreams,
+  pickVideoReferenceStream,
+  planRefAudioCenters,
+  probeFromSnapshot,
+  probeSnapshotFromMediaInfo,
   refAudioCenterSliceBudgetMs,
   refAudioWindowConcurrency,
   refAudioWindowTimeoutCapMs,
   shouldRunExtraRefAudioRound,
+  type StreamInfo,
+  type SyncProbeSnapshot,
+  type SyncSnapshotTrackInput,
 } from './audio-sync.js';
 import type { SyncCallDiagnostics } from './sync-diagnostics.js';
 import { settingsStore } from '../config/index.js';
@@ -275,6 +289,8 @@ function buildFixture(dir: string, name: string, options: FixtureOptions): strin
       ...audioInputs,
       '-map', '0:v:0',
       ...maps,
+      '-metadata:s:a:0', 'language=eng',
+      ...(options.singleTrack ? [] : ['-metadata:s:a:1', 'language=por']),
       ...containerArgs,
       out,
     ],
@@ -757,6 +773,24 @@ describe('dubbed audio track auto-sync', () => {
         Math.abs(result.offsetSec - 0.35) < 0.04,
         `expected ~0.35s, got ${result.offsetSec}`
       );
+
+      // Pre-probed snapshots for donor and independent reference skip both ffprobes.
+      const crossDiag: SyncCallDiagnostics = { caller: 'hls-cross-file' };
+      const snapshotResult = await detectDubOffsetSec({
+        audioUrl: dubMkv,
+        audioTrackIndex: 0,
+        referenceUrl: refMkv,
+        durationSec,
+        audioSnapshot: snapshotFromFfprobeFile(dubMkv),
+        referenceSnapshot: snapshotFromFfprobeFile(refMkv),
+        diagnostics: crossDiag,
+      });
+      assert.ok(snapshotResult, 'expected cross-file snapshot result');
+      assert.equal(snapshotResult.crossFile, true);
+      assert.equal(crossDiag.probeMs, 0, 'cross-file snapshots must skip both ffprobes');
+      assert.ok(Math.abs(snapshotResult.offsetSec - result.offsetSec) <= 1e-9);
+      assert.equal(snapshotResult.agreeingWindows, result.agreeingWindows);
+      assert.equal(snapshotResult.referenceTrackIndex, result.referenceTrackIndex);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -874,6 +908,20 @@ describe('dubbed audio track auto-sync', () => {
     assert.equal(refAudioWindowConcurrency(2, true), 2);
     assert.equal(refAudioWindowConcurrency(2, false), 2);
     assert.equal(refAudioWindowConcurrency(0, true), 2);
+
+    // Tight fallback budgets (< 7s) keep only the expectedOffset center so
+    // windows get the full 5-6s budget instead of starving at ~2.5-3s each.
+    assert.deepEqual(planRefAudioCenters(0.6, 5_000), [0.3]);
+    assert.deepEqual(planRefAudioCenters(24, 11_000), [24, 0]);
+    assert.deepEqual(planRefAudioCenters(24, 8_000), [24, 0]);
+    assert.deepEqual(planRefAudioCenters(24, 7_000), [24, 0]);
+    assert.deepEqual(planRefAudioCenters(24, 6_999), [24]);
+    assert.deepEqual(planRefAudioCenters(24, 6_000), [24]);
+    assert.deepEqual(planRefAudioCenters(-15, 5_000), [-15]);
+    // Visual weak_fine hint takes priority, alone on tight budget or deduplicated first otherwise.
+    assert.deepEqual(planRefAudioCenters(27, 6_000, 9.2), [9.2]);
+    assert.deepEqual(planRefAudioCenters(27, 11_000, 9.2), [9.2, 27, 0]);
+    assert.deepEqual(planRefAudioCenters(27, 11_000, 26.5), [26.5, 0]);
   });
 
   it('returns null before starting and aborts an in-flight probe', async () => {
@@ -1446,6 +1494,761 @@ describe('dubbed audio track auto-sync', () => {
       assert.ok(
         Math.abs(result.offsetSec - offsetSec) <= 0.05,
         `expected ~${offsetSec}s, got ${result.offsetSec}`
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+interface FfprobeJsonStream {
+  index: number;
+  codec_type?: string;
+  codec_name?: string;
+  channels?: number;
+  bit_rate?: string;
+  tags?: { language?: string; title?: string };
+  disposition?: Record<string, number | undefined>;
+}
+
+interface FfprobeJson {
+  streams?: FfprobeJsonStream[];
+  format?: { duration?: string };
+}
+
+function ffprobeMediaJson(file: string): FfprobeJson {
+  return JSON.parse(
+    execFileSync(
+      'ffprobe',
+      [
+        '-v', 'error', '-print_format', 'json',
+        '-show_streams', '-show_format', file,
+      ],
+      { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
+    )
+  ) as FfprobeJson;
+}
+
+function mediaTracksFromFfprobe(
+  json: FfprobeJson
+): SyncSnapshotTrackInput[] {
+  return (json.streams ?? []).map((stream) => ({
+    type: stream.codec_type ?? '',
+    index: stream.index,
+    ...(stream.codec_name !== undefined ? { codec: stream.codec_name } : {}),
+    ...(stream.tags?.language !== undefined
+      ? { language: stream.tags.language }
+      : {}),
+    ...(stream.tags?.title !== undefined ? { title: stream.tags.title } : {}),
+    ...(stream.codec_type === 'audio' && stream.channels !== undefined
+      ? { channels: stream.channels }
+      : {}),
+    ...(stream.bit_rate ? { bitrate: Number(stream.bit_rate) } : {}),
+    default: stream.disposition?.default === 1,
+    forced: stream.disposition?.forced === 1,
+    original: stream.disposition?.original === 1,
+    commentary: stream.disposition?.comment === 1,
+  }));
+}
+
+function snapshotFromFfprobeFile(file: string): SyncProbeSnapshot {
+  const json = ffprobeMediaJson(file);
+  const snapshot = probeSnapshotFromMediaInfo({
+    duration: Number(json.format?.duration),
+    tracks: mediaTracksFromFfprobe(json),
+  });
+  assert.ok(snapshot, `expected a complete snapshot for ${file}`);
+  return snapshot;
+}
+
+function streamProjection(stream: StreamInfo) {
+  return {
+    index: stream.index,
+    relativeAudioIndex: stream.relativeAudioIndex,
+    codec: stream.codec,
+    language: stream.language,
+    title: stream.title,
+    channels: stream.channels,
+    bitrate: stream.bitrate,
+    original: stream.original,
+    commentary: stream.commentary,
+    forced: stream.forced,
+    default: stream.default,
+  };
+}
+
+describe('PR3 ffmpeg input probe limits', () => {
+  const countFlag = (args: string[], flag: string): number =>
+    args.filter((arg) => arg === flag).length;
+  const positions = (args: string[], value: string): number[] =>
+    args.flatMap((arg, index) => (arg === value ? [index] : []));
+
+  it('limits ffprobe input probing for MKV/MP4 and leaves HLS/TS defaults alone', () => {
+    for (const url of [
+      'https://cdn.example/movie.mkv',
+      'https://cdn.example/movie.mp4',
+      'https://cdn.example/movie.mkv?token=abc',
+    ]) {
+      const args = buildProbeStreamsArgs(url);
+      assert.equal(countFlag(args, '-probesize'), 1, url);
+      assert.equal(countFlag(args, '-analyzeduration'), 1, url);
+      assert.equal(args[args.indexOf('-probesize') + 1], '1000000', url);
+      assert.equal(args[args.indexOf('-analyzeduration') + 1], '1000000', url);
+      assert.equal(args[args.length - 1], url);
+      assert.ok(!args.includes('-noaccurate_seek'), url);
+    }
+    for (const url of [
+      'https://cdn.example/live.m3u8',
+      'https://cdn.example/live.m3u',
+      'https://cdn.example/segment.ts',
+      'https://cdn.example/segment.m2ts',
+      'https://cdn.example/segment.mts',
+      'https://cdn.example/master.M3U8?token=1',
+      'https://cdn.example/stream?playlist=abc',
+      'https://cdn.example/stream?foo=1&hls=1',
+    ]) {
+      const args = buildProbeStreamsArgs(url);
+      assert.equal(countFlag(args, '-probesize'), 0, url);
+      assert.equal(countFlag(args, '-analyzeduration'), 0, url);
+      assert.equal(args[args.length - 1], url);
+    }
+  });
+
+  it('repeats probe limits before every non-HLS/TS -i (cross-file included)', () => {
+    const single = buildDecodeWindowArgs(
+      'https://cdn.example/movie.mkv',
+      1,
+      0,
+      12.5,
+      10
+    );
+    assert.equal(countFlag(single, '-probesize'), 1);
+    assert.equal(countFlag(single, '-analyzeduration'), 1);
+    assert.equal(single[single.indexOf('-probesize') + 1], '1000000');
+    assert.ok(single.indexOf('-probesize') < single.indexOf('-i'));
+    assert.ok(single.indexOf('-analyzeduration') < single.indexOf('-i'));
+    assert.ok(!single.includes('-noaccurate_seek'));
+
+    const bothRegular = buildDecodeCrossFileWindowArgs(
+      'https://cdn.example/donor.mp4',
+      1,
+      'https://cdn.example/video.mkv',
+      0,
+      10,
+      12,
+      8
+    );
+    assert.equal(countFlag(bothRegular, '-probesize'), 2);
+    assert.equal(countFlag(bothRegular, '-analyzeduration'), 2);
+    const inputPositions = positions(bothRegular, '-i');
+    assert.equal(inputPositions.length, 2);
+    const probePositions = positions(bothRegular, '-probesize');
+    const analyzePositions = positions(bothRegular, '-analyzeduration');
+    assert.ok(probePositions[0] < inputPositions[0]);
+    assert.ok(probePositions[1] > inputPositions[0] && probePositions[1] < inputPositions[1]);
+    assert.ok(analyzePositions[0] < inputPositions[0]);
+    assert.ok(analyzePositions[1] > inputPositions[0] && analyzePositions[1] < inputPositions[1]);
+    assert.ok(!bothRegular.includes('-noaccurate_seek'));
+
+    const mixed = buildDecodeCrossFileWindowArgs(
+      'https://cdn.example/live.m3u8',
+      1,
+      'https://cdn.example/video.mkv',
+      0,
+      10,
+      12,
+      8
+    );
+    assert.equal(countFlag(mixed, '-probesize'), 1);
+    assert.equal(countFlag(mixed, '-analyzeduration'), 1);
+    const mixedInputs = positions(mixed, '-i');
+    assert.ok(mixed.indexOf('-probesize') > mixedInputs[0]);
+    assert.ok(mixed.indexOf('-probesize') < mixedInputs[1]);
+
+    for (const [donor, ref] of [
+      ['https://cdn.example/live.m3u8', 'https://cdn.example/other.ts'],
+      ['https://cdn.example/a.ts', 'https://cdn.example/b.m2ts'],
+      ['https://cdn.example/play?playlist=1', 'https://cdn.example/play?hls=1'],
+    ]) {
+      const args = buildDecodeCrossFileWindowArgs(donor, 0, ref, 0, 0, 0, 5);
+      assert.equal(countFlag(args, '-probesize'), 0, `${donor} / ${ref}`);
+      assert.equal(countFlag(args, '-analyzeduration'), 0, `${donor} / ${ref}`);
+      assert.ok(!args.includes('-noaccurate_seek'));
+    }
+  });
+});
+
+describe('PR3 sync probe snapshot reuse', () => {
+  const sampleStreams: FfprobeJsonStream[] = [
+    { index: 0, codec_type: 'video', codec_name: 'h264' },
+    {
+      index: 1,
+      codec_type: 'audio',
+      codec_name: 'dts',
+      channels: 6,
+      bit_rate: '768000',
+      tags: { language: 'eng', title: 'English 5.1' },
+      disposition: { default: 1, original: 1 },
+    },
+    {
+      index: 2,
+      codec_type: 'audio',
+      codec_name: 'aac',
+      channels: 2,
+      tags: { language: 'por' },
+      disposition: { default: 0 },
+    },
+    {
+      index: 3,
+      codec_type: 'audio',
+      codec_name: 'aac',
+      channels: 2,
+      tags: { language: 'eng' },
+      disposition: { comment: 1 },
+    },
+    {
+      index: 4,
+      codec_type: 'audio',
+      codec_name: 'aac',
+      channels: 2,
+      tags: { language: 'spa' },
+      disposition: { forced: 1 },
+    },
+    {
+      index: 5,
+      codec_type: 'audio',
+      codec_name: 'aac',
+      channels: 2,
+      tags: { language: 'jpn' },
+      disposition: { original: 1 },
+    },
+    { index: 6, codec_type: 'subtitle', codec_name: 'subrip' },
+  ];
+  const sampleJson: FfprobeJson = {
+    streams: sampleStreams,
+    format: { duration: '42.5' },
+  };
+
+  it('matches ffprobe stream parsing and every reference picker', () => {
+    const probed = parseProbedStreams(JSON.stringify(sampleJson));
+    const snapshot = probeSnapshotFromMediaInfo({
+      duration: 42.5,
+      tracks: mediaTracksFromFfprobe(sampleJson),
+    });
+    assert.ok(snapshot);
+    const fromSnapshot = probeFromSnapshot(snapshot);
+    assert.ok(fromSnapshot);
+    assert.equal(fromSnapshot.durationSec, probed.durationSec);
+    assert.deepEqual(
+      fromSnapshot.streams.map(streamProjection),
+      probed.streams.map(streamProjection)
+    );
+
+    for (let i = 0; i < probed.streams.length; i++) {
+      const ff = pickReferenceStream(probed.streams, probed.streams[i]);
+      const sn = pickReferenceStream(fromSnapshot.streams, fromSnapshot.streams[i]);
+      assert.equal(
+        sn?.relativeAudioIndex,
+        ff?.relativeAudioIndex,
+        `pickReferenceStream target ${i}`
+      );
+    }
+    for (const language of ['eng', 'por', 'spa', 'ita', 'jpn', 'und', '']) {
+      const ff = pickVideoReferenceStream(probed.streams, language);
+      const sn = pickVideoReferenceStream(fromSnapshot.streams, language);
+      assert.equal(
+        sn?.relativeAudioIndex,
+        ff?.relativeAudioIndex,
+        `pickVideoReferenceStream ${language}`
+      );
+    }
+
+    const donorStreams: FfprobeJsonStream[] = [
+      { index: 0, codec_type: 'video', codec_name: 'h264' },
+      {
+        index: 1,
+        codec_type: 'audio',
+        codec_name: 'aac',
+        channels: 2,
+        tags: { language: 'por' },
+        disposition: { default: 1 },
+      },
+      {
+        index: 2,
+        codec_type: 'audio',
+        codec_name: 'aac',
+        channels: 2,
+        tags: { language: 'eng' },
+        disposition: { original: 1 },
+      },
+      {
+        index: 3,
+        codec_type: 'audio',
+        codec_name: 'aac',
+        channels: 6,
+        tags: { language: 'spa' },
+      },
+    ];
+    const donorJson: FfprobeJson = {
+      streams: donorStreams,
+      format: { duration: '43' },
+    };
+    const donorProbed = parseProbedStreams(JSON.stringify(donorJson));
+    const donorSnapshot = probeSnapshotFromMediaInfo({
+      duration: 43,
+      tracks: mediaTracksFromFfprobe(donorJson),
+    });
+    assert.ok(donorSnapshot);
+    const donorFromSnapshot = probeFromSnapshot(donorSnapshot);
+    assert.ok(donorFromSnapshot);
+    for (let i = 0; i < donorProbed.streams.length; i++) {
+      const ff = pickSharedReferenceStreams(
+        probed.streams,
+        donorProbed.streams,
+        donorProbed.streams[i]
+      );
+      const sn = pickSharedReferenceStreams(
+        fromSnapshot.streams,
+        donorFromSnapshot.streams,
+        donorFromSnapshot.streams[i]
+      );
+      assert.equal(sn?.language, ff?.language, `shared language target ${i}`);
+      assert.equal(
+        sn?.videoRef.relativeAudioIndex,
+        ff?.videoRef.relativeAudioIndex,
+        `shared video target ${i}`
+      );
+      assert.equal(
+        sn?.donorRef.relativeAudioIndex,
+        ff?.donorRef.relativeAudioIndex,
+        `shared donor target ${i}`
+      );
+    }
+  });
+
+  it('normalises language tags like the pickers expect', () => {
+    assert.equal(normaliseLanguage(undefined), '');
+    assert.equal(normaliseLanguage('und'), '');
+    assert.equal(normaliseLanguage('unknown'), '');
+    assert.equal(normaliseLanguage('English'), 'eng');
+    assert.equal(normaliseLanguage('en-US'), 'eng');
+    assert.equal(normaliseLanguage('pt-BR'), 'por');
+    assert.equal(normaliseLanguage('por'), 'por');
+    assert.equal(normaliseLanguage('es-419'), 'spa');
+    assert.equal(normaliseLanguage('jpn'), 'jpn');
+  });
+
+  it('accepts optional flags as false and rejects missing fields when converting', () => {
+    const snapshot = probeSnapshotFromMediaInfo({
+      duration: 10,
+      tracks: [{ type: 'audio', index: 0, channels: 2, language: 'eng' }],
+    });
+    assert.ok(snapshot);
+    assert.deepEqual(
+      {
+        original: snapshot.streams[0].original,
+        commentary: snapshot.streams[0].commentary,
+        forced: snapshot.streams[0].forced,
+        default: snapshot.streams[0].default,
+      },
+      { original: false, commentary: false, forced: false, default: false }
+    );
+    assert.ok(probeFromSnapshot(snapshot));
+
+    const convert = (record: unknown) =>
+      probeSnapshotFromMediaInfo(
+        record as Parameters<typeof probeSnapshotFromMediaInfo>[0]
+      );
+    const base = () => [
+      {
+        type: 'audio',
+        index: 1,
+        channels: 2,
+        language: 'eng',
+        default: true,
+        forced: false,
+        original: false,
+        commentary: false,
+      },
+    ];
+    const invalid: Array<[string, unknown]> = [
+      ['null', null],
+      ['undefined', undefined],
+      ['empty tracks', { duration: 10, tracks: [] }],
+      ['missing tracks', { duration: 10 }],
+      ['zero duration', { duration: 0, tracks: base() }],
+      ['NaN duration', { duration: Number.NaN, tracks: base() }],
+      ['infinite duration', { duration: Number.POSITIVE_INFINITY, tracks: base() }],
+      [
+        'no audio tracks',
+        {
+          duration: 10,
+          tracks: [
+            {
+              type: 'video',
+              index: 0,
+              default: true,
+              forced: false,
+              original: false,
+              commentary: false,
+            },
+          ],
+        },
+      ],
+      [
+        'missing channels',
+        { duration: 10, tracks: [{ ...base()[0], channels: undefined }] },
+      ],
+      ['zero channels', { duration: 10, tracks: [{ ...base()[0], channels: 0 }] }],
+      ['NaN channels', { duration: 10, tracks: [{ ...base()[0], channels: Number.NaN }] }],
+      [
+        'non-boolean flag',
+        { duration: 10, tracks: [{ ...base()[0], default: 'yes' }] },
+      ],
+      [
+        'duplicate index',
+        {
+          duration: 10,
+          tracks: [
+            base()[0],
+            { ...base()[0], index: 1 },
+          ],
+        },
+      ],
+      [
+        'non-ascending index',
+        {
+          duration: 10,
+          tracks: [
+            { ...base()[0], index: 2 },
+            { ...base()[0], index: 1 },
+          ],
+        },
+      ],
+      [
+        'fast-mp4 record missing dispositions',
+        {
+          duration: 10,
+          reportedBy: 'fast-mp4',
+          tracks: base(),
+        },
+      ],
+      ['negative index', { duration: 10, tracks: [{ ...base()[0], index: -1 }] }],
+      ['fractional index', { duration: 10, tracks: [{ ...base()[0], index: 1.5 }] }],
+      ['non-string language', { duration: 10, tracks: [{ ...base()[0], language: 7 }] }],
+      ['missing language', { duration: 10, tracks: [{ ...base()[0], language: undefined }] }],
+      ['empty language', { duration: 10, tracks: [{ ...base()[0], language: '  ' }] }],
+      ['non-string title', { duration: 10, tracks: [{ ...base()[0], title: 7 }] }],
+      ['non-string codec', { duration: 10, tracks: [{ ...base()[0], codec: 7 }] }],
+      ['negative bitrate', { duration: 10, tracks: [{ ...base()[0], bitrate: -1 }] }],
+      ['NaN bitrate', { duration: 10, tracks: [{ ...base()[0], bitrate: Number.NaN }] }],
+    ];
+    for (const [name, record] of invalid) {
+      assert.equal(convert(record), undefined, name);
+    }
+  });
+
+  it('validates snapshots and rejects incomplete shapes (ffprobe fallback)', () => {
+    const stream: StreamInfo = {
+      index: 1,
+      relativeAudioIndex: 0,
+      language: 'eng',
+      channels: 2,
+      original: false,
+      commentary: false,
+      forced: false,
+      default: true,
+    };
+    const valid: SyncProbeSnapshot = {
+      durationSec: 30,
+      streams: [
+        {
+          index: stream.index,
+          relativeAudioIndex: 0,
+          language: 'eng',
+          channels: 2,
+          original: false,
+          commentary: false,
+          forced: false,
+          default: true,
+        },
+      ],
+    };
+    assert.ok(probeFromSnapshot(valid));
+    const check = (snapshot: unknown) =>
+      probeFromSnapshot(snapshot as SyncProbeSnapshot);
+    const bad: Array<[string, unknown]> = [
+      ['undefined', undefined],
+      ['empty streams', { durationSec: 30, streams: [] }],
+      ['zero duration', { ...valid, durationSec: 0 }],
+      ['NaN duration', { ...valid, durationSec: Number.NaN }],
+      [
+        'non-contiguous relative index',
+        {
+          durationSec: 30,
+          streams: [
+            valid.streams[0],
+            { ...valid.streams[0], index: 2, relativeAudioIndex: 2 },
+          ],
+        },
+      ],
+      [
+        'relative index starts at 1',
+        { durationSec: 30, streams: [{ ...valid.streams[0], relativeAudioIndex: 1 }] },
+      ],
+      ['duplicate index', { durationSec: 30, streams: [valid.streams[0], { ...valid.streams[0], relativeAudioIndex: 1 }] }],
+      [
+        'non-ascending index',
+        {
+          durationSec: 30,
+          streams: [
+            { ...valid.streams[0], index: 2, relativeAudioIndex: 0 },
+            { ...valid.streams[0], index: 1, relativeAudioIndex: 1 },
+          ],
+        },
+      ],
+      ['negative index', { durationSec: 30, streams: [{ ...valid.streams[0], index: -1 }] }],
+      ['zero channels', { durationSec: 30, streams: [{ ...valid.streams[0], channels: 0 }] }],
+      ['non-boolean flag', { durationSec: 30, streams: [{ ...valid.streams[0], forced: 'no' }] }],
+      ['non-string language', { durationSec: 30, streams: [{ ...valid.streams[0], language: 3 }] }],
+      ['missing language', { durationSec: 30, streams: [{ ...valid.streams[0], language: undefined }] }],
+      ['empty language', { durationSec: 30, streams: [{ ...valid.streams[0], language: '' }] }],
+      ['negative bitrate', { durationSec: 30, streams: [{ ...valid.streams[0], bitrate: -5 }] }],
+    ];
+    for (const [name, snapshot] of bad) {
+      assert.equal(check(snapshot), null, name);
+    }
+  });
+
+  it('skips donor ffprobe when a complete snapshot is provided and falls back otherwise', {
+    skip: !HAVE_FFMPEG,
+  }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-snap-dub-'));
+    try {
+      const file = buildFixture(tmp, 'snap-dub', {
+        durationSec: 30,
+        delaySec: 0.2,
+      });
+      const snapshot = snapshotFromFfprobeFile(file);
+
+      const diagnostics: SyncCallDiagnostics = { caller: 'hls-parallel' };
+      const withSnapshot = await detectDubOffsetSec({
+        audioUrl: file,
+        audioTrackIndex: 1,
+        durationSec: 30,
+        timeoutMs: 15_000,
+        audioSnapshot: snapshot,
+        diagnostics,
+      });
+      assert.ok(withSnapshot, 'expected snapshot-driven detection to succeed');
+      assert.equal(diagnostics.probeMs, 0, 'snapshot path must not spend probeMs');
+      assert.ok(Math.abs(withSnapshot.offsetSec - 0.2) <= 0.02);
+
+      const baseline = await detectDubOffsetSec({
+        audioUrl: file,
+        audioTrackIndex: 1,
+        durationSec: 30,
+        timeoutMs: 15_000,
+      });
+      assert.ok(baseline);
+      assert.ok(Math.abs(withSnapshot.offsetSec - baseline.offsetSec) <= 1e-9);
+      assert.equal(withSnapshot.agreeingWindows, baseline.agreeingWindows);
+      assert.equal(withSnapshot.referenceTrackIndex, baseline.referenceTrackIndex);
+      assert.equal(withSnapshot.targetTrackIndex, baseline.targetTrackIndex);
+      assert.equal(withSnapshot.referenceLanguage, baseline.referenceLanguage);
+
+      // Incomplete snapshot (missing channels) must fall back to ffprobe.
+      const broken: SyncProbeSnapshot = {
+        ...snapshot,
+        streams: snapshot.streams.map((stream, index) =>
+          index === 0 ? { ...stream, channels: 0 } : stream
+        ),
+      };
+      const fallbackDiag: SyncCallDiagnostics = { caller: 'hls-parallel' };
+      const fallback = await detectDubOffsetSec({
+        audioUrl: file,
+        audioTrackIndex: 1,
+        durationSec: 30,
+        timeoutMs: 15_000,
+        audioSnapshot: broken,
+        diagnostics: fallbackDiag,
+      });
+      assert.ok(fallback, 'expected ffprobe fallback to succeed');
+      assert.ok(Math.abs(fallback.offsetSec - baseline.offsetSec) <= 1e-9);
+      assert.equal(fallback.agreeingWindows, baseline.agreeingWindows);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('reference-audio reuses video and donor snapshots independently with fallback', {
+    skip: !HAVE_FFMPEG,
+  }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-snap-ref-'));
+    try {
+      const videoDurationSec = 37;
+      const offsetSec = 2.5;
+      const engA = makeMusicBed(videoDurationSec, 2201);
+      addCenterDialogue(engA, videoDurationSec, 2202, 130);
+      const engB = shiftTracks(engA, offsetSec);
+      const itaBase = makeMusicBed(videoDurationSec, 2201);
+      addCenterDialogue(itaBase, videoDurationSec, 2203, 210);
+      const itaB = shiftTracks(itaBase, offsetSec);
+      const engAWav = join(tmp, 'engA.wav');
+      const engBWav = join(tmp, 'engB.wav');
+      const itaBWav = join(tmp, 'itaB.wav');
+      const releaseA = join(tmp, 'releaseA.mkv');
+      const releaseB = join(tmp, 'releaseB.mkv');
+      writeStereoWav(engAWav, engA);
+      writeStereoWav(engBWav, engB);
+      writeStereoWav(itaBWav, itaB);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engAWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng', releaseA,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engBWav, '-i', itaBWav,
+        '-map', '0:a:0', '-map', '1:a:0',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng',
+        '-metadata:s:a:1', 'language=ita',
+        releaseB,
+      ]);
+      const videoSnapshot = snapshotFromFfprobeFile(releaseA);
+      const donorSnapshot = snapshotFromFfprobeFile(releaseB);
+
+      const diagnostics: SyncCallDiagnostics = { caller: 'hls-ref-audio' };
+      const withSnapshots = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 1,
+        videoDurationSec,
+        audioDurationSec: videoDurationSec + offsetSec,
+        videoSnapshot,
+        audioSnapshot: donorSnapshot,
+        diagnostics,
+      });
+      assert.ok(withSnapshots, 'expected snapshot-driven reference-audio result');
+      assert.equal(diagnostics.probeMs, 0);
+      assert.equal(withSnapshots.referenceLanguage, 'eng');
+      assert.equal(withSnapshots.videoReferenceTrackIndex, 0);
+      assert.equal(withSnapshots.donorReferenceTrackIndex, 0);
+      assert.equal(hasStrictReferenceAudioConsensus(withSnapshots), true);
+      assert.ok(Math.abs(withSnapshots.offsetSec - offsetSec) <= 0.03);
+
+      const baseline = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 1,
+        videoDurationSec,
+        audioDurationSec: videoDurationSec + offsetSec,
+      });
+      assert.ok(baseline);
+      assert.ok(Math.abs(withSnapshots.offsetSec - baseline.offsetSec) <= 1e-9);
+      assert.equal(withSnapshots.agreeingWindows, baseline.agreeingWindows);
+      assert.equal(
+        withSnapshots.videoReferenceTrackIndex,
+        baseline.videoReferenceTrackIndex
+      );
+      assert.equal(
+        withSnapshots.donorReferenceTrackIndex,
+        baseline.donorReferenceTrackIndex
+      );
+
+      // Only the donor snapshot is incomplete: video still skips ffprobe, the
+      // donor falls back to ffprobe and the detection still succeeds.
+      const brokenDonor: SyncProbeSnapshot = { ...donorSnapshot, durationSec: 0 };
+      const fallback = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 1,
+        videoDurationSec,
+        audioDurationSec: videoDurationSec + offsetSec,
+        videoSnapshot,
+        audioSnapshot: brokenDonor,
+      });
+      assert.ok(fallback, 'expected per-side fallback result');
+      assert.equal(hasStrictReferenceAudioConsensus(fallback), true);
+      assert.ok(Math.abs(fallback.offsetSec - baseline.offsetSec) <= 1e-9);
+      assert.equal(fallback.videoReferenceTrackIndex, baseline.videoReferenceTrackIndex);
+      assert.equal(fallback.donorReferenceTrackIndex, baseline.donorReferenceTrackIndex);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('asymmetric wide-lag rescue detects an intermediate offset (+9.2s) inside a +27s total duration gap', {
+    skip: !HAVE_FFMPEG,
+  }, async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'aiomux-widelag-'));
+    try {
+      // Simulate From S01E01: video is 55s, donor has +9.2s extra intro AND +17.8s
+      // extra outro (+27.0s total duration gap), so the real offset (+9.2s) is
+      // outside both 0±2.5s and +27±2.5s.
+      const videoDurationSec = 55;
+      const realOffsetSec = 9.2;
+      const extraOutroSec = 17.8;
+      const audioDurationSec = videoDurationSec + realOffsetSec + extraOutroSec;
+      const engA = makeMusicBed(videoDurationSec, 3301);
+      addCenterDialogue(engA, videoDurationSec, 3302, 145);
+      // Shift by +9.2s and extend tail with extra credits bed (+17.8s).
+      const shifted = shiftTracks(engA, realOffsetSec);
+      const totalSamples = Math.round(
+        audioDurationSec * _audioSyncTestConstants.SAMPLE_RATE
+      );
+      const engB = {
+        left: new Float32Array(totalSamples),
+        right: new Float32Array(totalSamples),
+      };
+      engB.left.set(shifted.left.subarray(0, Math.min(shifted.left.length, totalSamples)));
+      engB.right.set(shifted.right.subarray(0, Math.min(shifted.right.length, totalSamples)));
+      const porB = makeMusicBed(audioDurationSec, 3399);
+
+      const engAWav = join(tmp, 'engA.wav');
+      const engBWav = join(tmp, 'engB.wav');
+      const porBWav = join(tmp, 'porB.wav');
+      const releaseA = join(tmp, 'releaseA.mkv');
+      const releaseB = join(tmp, 'releaseB.mkv');
+      writeStereoWav(engAWav, engA);
+      writeStereoWav(engBWav, engB);
+      writeStereoWav(porBWav, porB);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', engAWav, '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=eng', releaseA,
+      ]);
+      execFileSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', porBWav, '-i', engBWav,
+        '-map', '0:a:0', '-map', '1:a:0',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-metadata:s:a:0', 'language=por',
+        '-metadata:s:a:1', 'language=eng',
+        releaseB,
+      ]);
+
+      const diagnostics: SyncCallDiagnostics = { caller: 'hls-ref-audio' };
+      const result = await detectReferenceAudioOffsetSec({
+        videoUrl: releaseA,
+        audioUrl: releaseB,
+        audioTrackIndex: 0,
+        videoDurationSec,
+        audioDurationSec,
+        videoSnapshot: snapshotFromFfprobeFile(releaseA),
+        audioSnapshot: snapshotFromFfprobeFile(releaseB),
+        wideLagFirst: true,
+        timeoutMs: 8_500,
+        diagnostics,
+      });
+      assert.ok(result, 'expected asymmetric wide-lag rescue to detect intermediate offset');
+      assert.equal(diagnostics.probeMs, 0);
+      assert.equal(diagnostics.centersAttempted, 1, 'wideLagFirst must confirm in 1 center');
+      assert.equal(hasStrictReferenceAudioConsensus(result), true);
+      assert.ok(
+        Math.abs(result.offsetSec - realOffsetSec) <= 0.04,
+        `expected ~${realOffsetSec}s, got ${result.offsetSec}`
       );
     } finally {
       rmSync(tmp, { recursive: true, force: true });

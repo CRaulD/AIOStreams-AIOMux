@@ -23,6 +23,16 @@ const ID = {
   TRACK_ENTRY: 0xae,
   TRACK_NUMBER: 0xd7,
   TRACK_TYPE: 0x83,
+  CODEC_ID: 0x86,
+  LANGUAGE: 0x22b59c,
+  LANGUAGE_BCP47: 0x22b59d,
+  NAME: 0x536e,
+  FLAG_DEFAULT: 0x88,
+  FLAG_FORCED: 0x55aa,
+  FLAG_ORIGINAL: 0x55ae,
+  FLAG_COMMENTARY: 0x55af,
+  AUDIO: 0xe1,
+  CHANNELS: 0x9f,
   CUES: 0x1c53bb6b,
   CUE_POINT: 0xbb,
   CUE_TIME: 0xb3,
@@ -31,6 +41,21 @@ const ID = {
   CUE_CLUSTER_POSITION: 0xf1,
   CLUSTER: 0x1f43b675,
 } as const;
+
+/** One audio TrackEntry from the Tracks element (Matroska metadata only). */
+export interface MkvAudioTrack {
+  type: 'audio';
+  /** 0-based ordinal among all TrackEntry elements (ffprobe stream index order). */
+  index: number;
+  codec?: string;
+  language?: string;
+  title?: string;
+  channels: number;
+  default: boolean;
+  forced: boolean;
+  original: boolean;
+  commentary: boolean;
+}
 
 export interface MkvIndexResult
   extends Omit<Mp4IndexResult, 'moov' | 'mdat' | 'syncSamples'> {
@@ -41,6 +66,8 @@ export interface MkvIndexResult
   segmentEnd: number;
   /** Matroska TrackNumber of the first TrackType=1 entry (ffmpeg `0:v:0`). */
   videoTrack: number;
+  /** Audio tracks in container order, sufficient to seed sync snapshots. */
+  audioTracks: MkvAudioTrack[];
   stats: Mp4IndexReadStats & { bytesRead: number };
 }
 
@@ -235,17 +262,82 @@ function parseInfo(data: Buffer): { timestampScale: number; duration: number } {
   return { timestampScale, duration };
 }
 
-function parseVideoTrack(data: Buffer): number {
+function textField(data: Buffer): string | undefined {
+  const value = data.toString('utf8').replace(/\0+$/g, '').trim();
+  return value.length > 0 ? value : undefined;
+}
+
+function parseTracks(data: Buffer): {
+  videoTrack: number;
+  audioTracks: MkvAudioTrack[];
+} {
+  let videoTrack: number | undefined;
+  const audioTracks: MkvAudioTrack[] = [];
+  let ordinal = 0;
   for (const entry of children(data)) {
     if (entry.id !== ID.TRACK_ENTRY) continue;
+    const index = ordinal++;
     const fields = children(entry.data);
     const type = fields.find((field) => field.id === ID.TRACK_TYPE);
-    if (!type || uint(type.data, 'TrackType') !== 1) continue;
-    const number = fields.find((field) => field.id === ID.TRACK_NUMBER);
-    if (!number) throw new Error('video TrackEntry has no TrackNumber');
-    return uint(number.data, 'TrackNumber');
+    if (!type) continue;
+    const trackType = uint(type.data, 'TrackType');
+    if (trackType === 1) {
+      if (videoTrack !== undefined) continue;
+      const number = fields.find((field) => field.id === ID.TRACK_NUMBER);
+      if (!number) throw new Error('video TrackEntry has no TrackNumber');
+      videoTrack = uint(number.data, 'TrackNumber');
+      continue;
+    }
+    if (trackType !== 2) continue;
+    const field = (id: number) => fields.find((item) => item.id === id);
+    const flag = (id: number, fallback: boolean): boolean => {
+      const item = field(id);
+      return item ? uint(item.data, `Track flag ${hex(id)}`) !== 0 : fallback;
+    };
+    const bcp47Field = field(ID.LANGUAGE_BCP47);
+    const legacyLanguageField = field(ID.LANGUAGE);
+    const rawLanguage =
+      (bcp47Field ? textField(bcp47Field.data) : undefined) ??
+      (legacyLanguageField ? textField(legacyLanguageField.data) : undefined);
+    const hasLanguageField =
+      bcp47Field !== undefined || legacyLanguageField !== undefined;
+    // Match ffprobe/fast-probe: absent Language defaults to "eng", explicit
+    // "und" or an empty value yields no language tag; empty BCP47 falls back to Language.
+    const language =
+      rawLanguage !== undefined
+        ? rawLanguage.toLowerCase() !== 'und'
+          ? rawLanguage
+          : undefined
+        : hasLanguageField
+          ? undefined
+          : 'eng';
+    const codecField = field(ID.CODEC_ID);
+    const nameField = field(ID.NAME);
+    const audio = field(ID.AUDIO);
+    let channels = 1;
+    if (audio) {
+      const channelsField = children(audio.data).find(
+        (item) => item.id === ID.CHANNELS
+      );
+      if (channelsField) channels = uint(channelsField.data, 'Channels');
+    }
+    audioTracks.push({
+      type: 'audio',
+      index,
+      ...(codecField ? { codec: textField(codecField.data) } : {}),
+      ...(language !== undefined ? { language } : {}),
+      ...(nameField ? { title: textField(nameField.data) } : {}),
+      channels,
+      default: flag(ID.FLAG_DEFAULT, true),
+      forced: flag(ID.FLAG_FORCED, false),
+      original: flag(ID.FLAG_ORIGINAL, false),
+      commentary: flag(ID.FLAG_COMMENTARY, false),
+    });
   }
-  throw new Error('no video track (TrackType=1) found');
+  if (videoTrack === undefined) {
+    throw new Error('no video track (TrackType=1) found');
+  }
+  return { videoTrack, audioTracks };
 }
 
 function parseCues(
@@ -319,6 +411,7 @@ export async function extractMkvIndex(
       fileSize: options.fileSize,
       readAheadBytes: options.readAheadBytes ?? 0,
       signal: options.signal,
+      onChunk: options.onChunk,
     }
   );
   await reader.head();
@@ -416,7 +509,7 @@ export async function extractMkvIndex(
   };
 
   const info = parseInfo((await readElement(reader, absolute(ID.INFO), ID.INFO)).data);
-  const videoTrack = parseVideoTrack(
+  const { videoTrack, audioTracks } = parseTracks(
     (await readElement(reader, absolute(ID.TRACKS), ID.TRACKS)).data
   );
   const keyframes = parseCues(
@@ -442,6 +535,7 @@ export async function extractMkvIndex(
     segmentDataStart,
     segmentEnd,
     videoTrack,
+    audioTracks,
     stats: { ...stats, bytesRead: stats.bytes },
   };
 }

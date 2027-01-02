@@ -19,7 +19,11 @@ import {
   isSyncIncompatibleError,
   MUX_SYNC_INCOMPATIBLE_CODE,
 } from './hls-session.js';
-import { avSyncDecodeArgs, detectAvOffsetSec } from './av-sync.js';
+import {
+  avSyncDecodeArgs,
+  buildCoarseWindows,
+  detectAvOffsetSec,
+} from './av-sync.js';
 import type { SyncCallDiagnostics } from './sync-diagnostics.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
@@ -1491,5 +1495,30 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
       ([key]) => key === 'release-abort'
     );
     assert.equal(cached, undefined, 'aborted auto-sync must not write a timeout cache');
+  });
+
+  it('uses one continuous coarse window up to 36s gap (no blind middle gap) and splits very large gaps', () => {
+    const refTime = 700;
+    const audioDur = 3170;
+
+    // +27s gap (e.g. From S01E01): single window covers [-4, +31] with zero blind gap around +10..+17s.
+    const medium = buildCoarseWindows(refTime, 27, audioDur);
+    assert.equal(medium.length, 1);
+    assert.ok(medium[0].startSec <= refTime - 4);
+    assert.ok(medium[0].startSec + medium[0].durationSec >= refTime + 31);
+    assert.ok(
+      refTime + 13 >= medium[0].startSec &&
+        refTime + 13 <= medium[0].startSec + medium[0].durationSec
+    );
+
+    // Negative -24s gap also gets one continuous window covering [-28, +4].
+    const neg = buildCoarseWindows(refTime, -24, audioDur);
+    assert.equal(neg.length, 1);
+    assert.ok(neg[0].startSec <= refTime - 28);
+    assert.ok(neg[0].startSec + neg[0].durationSec >= refTime + 4);
+
+    // Very large +65s recap still splits into two bounded windows.
+    const large = buildCoarseWindows(refTime, 65, audioDur);
+    assert.equal(large.length, 2);
   });
 });

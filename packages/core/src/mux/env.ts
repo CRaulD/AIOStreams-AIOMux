@@ -30,14 +30,15 @@ export function envPositiveMs(
 }
 
 /**
- * Opt-in selector for the best confirmed video + best confirmed audio
- * (independent roles, strict filters first and per-role fallback). Off by
- * default so the validated selection path stays the default.
+ * Selector for the best confirmed video + best confirmed audio (independent
+ * roles, strict filters first and per-role fallback). Enabled by default; set
+ * `STREAM_MERGE_BEST_OF_BOTH=0` or `false` to opt out and restore legacy mode.
  */
 export function streamMergeBestOfBothEnabled(
   env: NodeJS.ProcessEnv = process.env
 ): boolean {
-  return env.STREAM_MERGE_BEST_OF_BOTH === '1';
+  const value = env.STREAM_MERGE_BEST_OF_BOTH?.trim().toLowerCase();
+  return value !== '0' && value !== 'false';
 }
 
 /** Opt-in switch for the HLS session manager (`./hls-session.js`). */

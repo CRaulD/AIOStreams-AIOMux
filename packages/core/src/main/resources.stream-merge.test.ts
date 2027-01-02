@@ -1,4 +1,4 @@
-import { describe, it, mock, type TestContext } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -128,8 +128,7 @@ function setServerGate(t: TestContext, enabled: boolean): void {
 
 function setBestOfBothGate(t: TestContext, enabled: boolean): void {
   const previous = process.env.STREAM_MERGE_BEST_OF_BOTH;
-  if (enabled) process.env.STREAM_MERGE_BEST_OF_BOTH = '1';
-  else delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+  process.env.STREAM_MERGE_BEST_OF_BOTH = enabled ? '1' : '0';
   t.after(() => {
     if (previous === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
     else process.env.STREAM_MERGE_BEST_OF_BOTH = previous;
@@ -258,6 +257,19 @@ describe('shouldInjectLegacyMux', () => {
 });
 
 describe('Stream Merge pipeline', () => {
+  let prevBestOfBoth: string | undefined;
+
+  beforeEach(() => {
+    prevBestOfBoth = process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '0';
+  });
+
+  afterEach(() => {
+    if (prevBestOfBoth === undefined)
+      delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    else process.env.STREAM_MERGE_BEST_OF_BOTH = prevBestOfBoth;
+  });
+
   it('leaves the baseline unchanged with both gates at their defaults', async (t) => {
     setServerGate(t, false);
     const streams = [makeStream(), port1Audio('Portuguese', 'por')];
@@ -1358,7 +1370,7 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
     process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = '30';
     delete process.env.AIOMUX_LAZY_PROBE;
     process.env.AIOMUX_GUARD_ENABLED = '0';
-    delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '0';
     t.after(() => {
       if (prevWait === undefined) delete process.env.STREAM_MERGE_LIST_MAX_WAIT_MS;
       else process.env.STREAM_MERGE_LIST_MAX_WAIT_MS = prevWait;
@@ -1453,6 +1465,7 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
 
   it('skips injection when the winning video already carries the target language', async (t) => {
     setServerGate(t, true);
+    setBestOfBothGate(t, false);
     const native = makeStream({
       url: 'https://native-pt.test/video.mkv',
       filename: 'Movie.2160p.PT-BR.mkv',
@@ -1563,6 +1576,7 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
 
   it('pre-sorts with the Sorter before injecting and sorts the final list after', async (t) => {
     setServerGate(t, true);
+    setBestOfBothGate(t, false);
     const video = makeStream({ url: 'https://pre-sort.test/video.mkv' });
     const audio = port1Audio('Portuguese', 'por');
     audio.url = 'https://pre-sort.test/audio.mkv';
@@ -1749,10 +1763,19 @@ describe('Stream Merge HLS list wait (Fase B)', () => {
       streamMergeListWaitBudgetMs(
         { enabled: true, mode: 'server' } as UserData['streamMerge'],
         15_000,
-        { STREAM_MERGE_ENABLED: '1' }
+        { STREAM_MERGE_ENABLED: '1', STREAM_MERGE_BEST_OF_BOTH: '0' }
       ),
       undefined,
       'flag off keeps the legacy immediate pending card'
+    );
+    assert.equal(
+      streamMergeListWaitBudgetMs(
+        { enabled: true, mode: 'server' } as UserData['streamMerge'],
+        15_000,
+        { STREAM_MERGE_ENABLED: '1' }
+      ),
+      6_000,
+      'unset flag defaults to best-of-both wait budget'
     );
     assert.equal(
       streamMergeListWaitBudgetMs(
@@ -2512,12 +2535,26 @@ describe('AIOMux independent donor pool gate', () => {
       true
     );
     assert.equal(
+      shouldCollectIndependentMergePool(user({ enabled: true }), {
+        STREAM_MERGE_ENABLED: '1',
+      }),
+      true
+    );
+    assert.equal(
       shouldCollectIndependentMergePool(user({ enabled: false }), env),
       false
     );
     assert.equal(
       shouldCollectIndependentMergePool(user({ enabled: true }), {
         STREAM_MERGE_ENABLED: '1',
+        STREAM_MERGE_BEST_OF_BOTH: '0',
+      }),
+      false
+    );
+    assert.equal(
+      shouldCollectIndependentMergePool(user({ enabled: true }), {
+        STREAM_MERGE_ENABLED: '1',
+        STREAM_MERGE_BEST_OF_BOTH: 'false',
       }),
       false
     );

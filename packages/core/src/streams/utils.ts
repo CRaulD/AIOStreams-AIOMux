@@ -1,4 +1,5 @@
 import { ParsedStream, PassthroughStage, UserData } from '../db/schemas.js';
+import { streamMergeBestOfBothEnabled } from '../mux/env.js';
 
 /**
  * Check if a stream should passthrough a specific stage.
@@ -47,8 +48,9 @@ export function isServiceWrapEligibleP2PStream(
 }
 
 /**
- * AIOMux independent donor pool: active whenever AIOMux is enabled under the
- * best-of-both flag. The pool is not user-configurable.
+ * AIOMux independent donor pool: active whenever AIOMux is enabled under
+ * best-of-both mode (default on; `STREAM_MERGE_BEST_OF_BOTH=0`/`false` opts
+ * out). The pool is not user-configurable.
  */
 export function shouldCollectIndependentMergePool(
   userData: UserData,
@@ -56,7 +58,7 @@ export function shouldCollectIndependentMergePool(
 ): boolean {
   return (
     env.STREAM_MERGE_ENABLED === '1' &&
-    env.STREAM_MERGE_BEST_OF_BOTH === '1' &&
+    streamMergeBestOfBothEnabled(env) &&
     userData.streamMerge?.enabled === true
   );
 }

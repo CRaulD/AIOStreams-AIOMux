@@ -64,6 +64,8 @@ export interface SyncCallDiagnostics {
   bytesRead?: number;
   /** Late dual-point check failed/timed out; fail-open kept the early offset. */
   lateCheckTimedOut?: boolean;
+  /** Unconfirmed candidate offset (e.g. weak_fine) used only to seed fallback search. */
+  hintOffsetSec?: number;
 }
 
 const RESETTABLE_DIAGNOSTIC_KEYS = [
@@ -82,6 +84,7 @@ const RESETTABLE_DIAGNOSTIC_KEYS = [
   'stderrTail',
   'bytesRead',
   'lateCheckTimedOut',
+  'hintOffsetSec',
 ] as const satisfies ReadonlyArray<keyof SyncCallDiagnostics>;
 
 const LOG_DIAGNOSTIC_KEYS = [
@@ -103,6 +106,7 @@ const LOG_DIAGNOSTIC_KEYS = [
   'stderrTail',
   'bytesRead',
   'lateCheckTimedOut',
+  'hintOffsetSec',
 ] as const satisfies ReadonlyArray<keyof SyncCallDiagnostics>;
 
 export function prepareSyncDiagnostics(
@@ -213,6 +217,8 @@ export class SyncProcessError extends Error {
   readonly stderrClass: SyncStderrClass;
   readonly stderrTail: string;
   readonly bytesRead: number;
+  /** First decoded PCM byte latency per ffmpeg output pipe, when observed. */
+  firstByteMs?: { pipe1?: number; pipe3?: number };
 
   constructor(
     message: string,
@@ -220,6 +226,7 @@ export class SyncProcessError extends Error {
       stderrClass: SyncStderrClass;
       stderrTail: string;
       bytesRead: number;
+      firstByteMs?: { pipe1?: number; pipe3?: number };
     }
   ) {
     super(message);
@@ -227,6 +234,7 @@ export class SyncProcessError extends Error {
     this.stderrClass = details.stderrClass;
     this.stderrTail = details.stderrTail;
     this.bytesRead = details.bytesRead;
+    if (details.firstByteMs) this.firstByteMs = details.firstByteMs;
   }
 }
 

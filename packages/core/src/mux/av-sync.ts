@@ -367,7 +367,7 @@ interface SearchWindow {
   durationSec: number;
 }
 
-function buildCoarseWindows(
+export function buildCoarseWindows(
   refTime: number,
   expectedOffset: number,
   audioDur: number
@@ -378,15 +378,20 @@ function buildCoarseWindows(
     const durationSec = endSec - startSec;
     return durationSec >= 2 ? { startSec, durationSec } : null;
   };
-  // When duration diff is small (e.g. -3.5s logo), one compact window covers both 0 and expectedOffset.
-  if (Math.abs(expectedOffset) <= 14) {
-    const pad = Math.min(8, Math.max(4, audioDur * 0.2));
+  // When duration diff is <= 36s (e.g. +24s/+27s TV intro + extra credits),
+  // one continuous window covers 100% of [0, expectedOffset] with zero blind
+  // gap and fewer total decoded seconds/HTTP seeks than two split 22s windows.
+  if (Math.abs(expectedOffset) <= 36) {
+    const pad =
+      Math.abs(expectedOffset) <= 14
+        ? Math.min(8, Math.max(4, audioDur * 0.2))
+        : 4;
     const lo = Math.min(0, expectedOffset) - pad;
     const hi = Math.max(0, expectedOffset) + pad;
     const single = clampWindow(lo, hi);
     return single ? [single] : [];
   }
-  // When duration diff is large (e.g. +65s TV "Previously on..." recap), search
+  // When duration diff is very large (e.g. +65s TV "Previously on..." recap), search
   // two small windows in parallel: around `expectedOffset` (intro/recap shift) and
   // around `0` (end-credits-only shift) instead of decoding 140s of HD video.
   const windows: SearchWindow[] = [];
@@ -586,6 +591,7 @@ async function detectAvOffsetSecInner(
           finalScore = fine.score;
         } else if (fine.index >= 0) {
           // Frames were compared but did not match at fine resolution.
+          finalOffset = fineStart + fine.index / FINE_FPS - refResult.refTimeSec;
           finalScore = fine.score;
           fineScoreApplied = true;
         }
@@ -597,7 +603,16 @@ async function detectAvOffsetSecInner(
     if (finalScore < MIN_FINE_NCC) {
       // Coarse already passed; only treat this as positive mismatch if fine
       // frames were actually compared (a timeout keeps coarse and is not proof
-      // of a wrong donor).
+      // of a wrong donor). Preserve a strong near-miss offset as a search-center
+      // hint for reference-audio fallback (never applied directly).
+      if (
+        diagnostics &&
+        diagnostics.hintOffsetSec === undefined &&
+        finalScore >= MIN_COARSE_NCC &&
+        Number.isFinite(finalOffset)
+      ) {
+        diagnostics.hintOffsetSec = Math.round(finalOffset * 1000) / 1000;
+      }
       if (fineScoreApplied) positiveMismatch = true;
       fail(`weak_fine:${Math.round(finalScore * 1000) / 1000}`);
       continue;

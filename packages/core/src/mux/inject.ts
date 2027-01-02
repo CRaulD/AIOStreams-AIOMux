@@ -357,6 +357,8 @@ export async function resolveClientAudioDelayMs(
       referenceUrl: pair.video.url,
       durationSec,
       initialOffsetSec,
+      ...(pair.audioSnapshot ? { audioSnapshot: pair.audioSnapshot } : {}),
+      ...(pair.videoSnapshot ? { referenceSnapshot: pair.videoSnapshot } : {}),
       timeoutMs,
       diagnostics: { caller: 'inject' },
     });
@@ -706,7 +708,7 @@ export function streamMergeListWaitBudgetMs(
   if (streamMerge?.enabled !== true || env.STREAM_MERGE_ENABLED !== '1') {
     return undefined;
   }
-  const bestOfBoth = env.STREAM_MERGE_BEST_OF_BOTH === '1';
+  const bestOfBoth = streamMergeBestOfBothEnabled(env);
   if (
     bestOfBoth &&
     Array.isArray(streamMerge.presets) &&

@@ -118,7 +118,7 @@ function withBestOfBoth<T>(value: string | undefined, fn: () => Promise<T> | T) 
 describe('merge card formatter integration', () => {
   it(
     'keeps legacy passthrough untouched when the flag is off',
-    withBestOfBoth(undefined, async () => {
+    withBestOfBoth('0', async () => {
       const merged = buildClientMergeStream(makePair(), 'Portuguese (Brazil)');
       assert.equal(merged.addon.formatPassthrough, true);
       assert.equal(merged.streamMergeOrigin?.audio?.codec, 'EAC3');
@@ -225,7 +225,7 @@ describe('merge card formatter integration', () => {
     assert.ok(!out.description.includes('🔊'));
   }));
 
-  it('keeps legacy pending cards unchanged when the flag is off', withBestOfBoth(undefined, async () => {
+  it('keeps legacy pending cards unchanged when the flag is off', withBestOfBoth('0', async () => {
     const pending = buildServerOrHlsMergeStream(
       makePair().video,
       'session-2',

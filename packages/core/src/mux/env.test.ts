@@ -8,6 +8,7 @@ import {
   muxListingProbeConcurrency,
   muxProbeConcurrency,
   muxSkipOpenOnCachedMediaInfo,
+  streamMergeBestOfBothEnabled,
 } from './env.js';
 
 describe('AIOMux signup limit env helpers', () => {
@@ -108,5 +109,45 @@ describe('AIOMux signup limit env helpers', () => {
     assert.equal(muxLazyProbeEnabled({ AIOMUX_LAZY_PROBE: '1' }), true);
     assert.equal(muxLazyProbeEnabled({ AIOMUX_LAZY_PROBE: 'true' }), true);
     assert.equal(muxLazyProbeEnabled({ AIOMUX_LAZY_PROBE: ' TRUE ' }), true);
+  });
+
+  it('parses STREAM_MERGE_BEST_OF_BOTH defaulting to true with 0/false opt-out', () => {
+    assert.equal(streamMergeBestOfBothEnabled({}), true);
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: '' }),
+      true
+    );
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: '   ' }),
+      true
+    );
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: '1' }),
+      true
+    );
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: 'true' }),
+      true
+    );
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: ' TRUE ' }),
+      true
+    );
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: '0' }),
+      false
+    );
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: ' 0 ' }),
+      false
+    );
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: 'false' }),
+      false
+    );
+    assert.equal(
+      streamMergeBestOfBothEnabled({ STREAM_MERGE_BEST_OF_BOTH: ' FALSE ' }),
+      false
+    );
   });
 });

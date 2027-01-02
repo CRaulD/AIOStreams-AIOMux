@@ -48,8 +48,11 @@ import { detectAvOffsetSec } from './av-sync.js';
 import {
   detectDubOffsetSec,
   detectReferenceAudioOffsetSec,
+  hasSharedReferenceLanguage,
   hasStrictCrossFileConsensus,
   hasStrictReferenceAudioConsensus,
+  probeSnapshotFromMediaInfo,
+  type SyncProbeSnapshot,
 } from './audio-sync.js';
 import type {
   SyncAbortedBy,
@@ -70,6 +73,8 @@ const SYNC_OFFSET_CACHE_VERSION = 3;
 const DUB_SYNC_TIMEOUT_MS = 14_000;
 /** Suspicious pairs probe video frames first so the slow debrid extractions get the budget. */
 const SUSPICIOUS_AV_TIMEOUT_MS = 12_000;
+/** Bounded wide-lag shared-language audio fast-path on suspicious pairs before frame sync. */
+const SUSPICIOUS_SHARED_WIDE_LAG_TIMEOUT_MS = 10_500;
 /** Bounded reference-audio fallback after visual frame sync is inconclusive. */
 const SUSPICIOUS_REF_AUDIO_FALLBACK_MS = 5_000;
 /** Minimum remaining budget worth starting a fallback probe with. */
@@ -186,6 +191,10 @@ export interface HlsSessionOptions {
   secondaryAudio?: MuxSecondaryAudio;
   /** Optional ISO language code/name for the primary selected audio track. */
   primaryAudioLanguage?: string;
+  /** Pre-probed video-release metadata used to skip ffprobe in auto-sync. */
+  videoSnapshot?: SyncProbeSnapshot;
+  /** Pre-probed audio-donor metadata used to skip ffprobe in auto-sync. */
+  audioSnapshot?: SyncProbeSnapshot;
 }
 
 let activeHlsCriticalOps = 0;
@@ -345,6 +354,11 @@ interface SessionContext {
   audioTranscode?: MuxAudioTranscode;
   secondaryAudio?: MuxSecondaryAudio;
   primaryAudioLanguage?: string;
+  /** Pre-probed metadata snapshots; updated from the MKV index when rebuilt. */
+  videoSnapshot?: SyncProbeSnapshot;
+  audioSnapshot?: SyncProbeSnapshot;
+  /** Hook used by the index extractor to seed already-read video bytes into the range cache. */
+  seedVideoRange?: (start: number, data: Buffer) => void;
   /** Background auto-sync still running after the first open; awaited on close. */
   deferredSync?: Promise<void>;
   /** Resolves when the first segment is served; gates the deferred auto-sync. */
@@ -1631,19 +1645,150 @@ const READ_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const READ_CACHE_HEAD_MAX_BYTES = 12 * 1024 * 1024;
 const READ_CACHE_NONHEAD_MAX_BYTES = 4 * 1024 * 1024;
 const WARM_HEAD_BYTES = 10 * 1024 * 1024;
+const READ_CACHE_SLICE_BYTES = 64 * 1024;
+
+export interface RangeCacheStats {
+  /** Bytes retained in completed cache entries. */
+  bytes: number;
+  /** Bytes buffered by in-flight shared reads for replay/late joiners. */
+  inflightBytes: number;
+  entries: number;
+  inflightRequests: number;
+  maxBytes: number;
+}
+
+export interface CachedFileReader extends FileReader {
+  /** Seed bytes already read from this same file (e.g. MKV/Cues index extraction). */
+  seed(start: number, data: Buffer): void;
+  /** Non-copying accounting snapshot for tests and diagnostics. */
+  cacheStats(): RangeCacheStats;
+}
+
+interface RangeConsumer {
+  stream: Readable & { actualRange?: { start: number; end: number } };
+  requestedStart: number;
+  requestedEnd: number;
+  prefix?: Buffer;
+  prefixOffset: number;
+  prefixLength: number;
+  shared?: SharedRangeFetch;
+  cursor: number;
+  live: boolean;
+  blocked: boolean;
+  closed: boolean;
+  finished: boolean;
+  tailRequested: boolean;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
+interface SharedRangeFetch {
+  key: string;
+  fetchStart: number;
+  end: number;
+  controller: AbortController;
+  ready: Promise<void>;
+  resolveReady: () => void;
+  openError?: unknown;
+  upstream: (Readable & { actualRange?: { start: number; end: number } }) | null;
+  consumers: Set<RangeConsumer>;
+  /** Callers waiting for upstream open/headers before attaching their consumer. */
+  waiters: number;
+  chunks: Array<{ start: number; data: Buffer }>;
+  replayLength: number;
+  replayLimit: number;
+  /** Head/head-extension reads truncate and commit at the cap; non-head drops oversize ranges. */
+  truncateReplay: boolean;
+  overflowed: boolean;
+  committed: boolean;
+  ended: boolean;
+  networkError: boolean;
+  done: boolean;
+  actualStart: number;
+  actualEnd: number;
+}
 
 /**
- * Per-session LRU RAM cache (bounded to 16 MiB total; <=12 MiB head prefix at
- * start=0 for moov/MKV headers, <=2 MiB for non-head ranges like Cues) so
- * concurrent or restarted FFmpeg jobs do not re-fetch headers over HTTP.
+ * Per-session LRU RAM cache bounded to 16 MiB total (cache entries plus
+ * in-flight replay buffers; <=12 MiB contiguous head prefix at start=0 for
+ * moov/MKV headers, <=4 MiB per non-head range like Cues). Concurrent identical
+ * Range requests share one upstream fetch (single-flight); each consumer keeps
+ * its own abort signal so a timed-out window never cancels a fetch another
+ * active window still needs.
  */
 export function cachedRangeReader(
   file: FileReader,
   role?: 'video' | 'audio'
-): FileReader {
-  if (file.hlsUrl || file.size <= 0) return file;
+): CachedFileReader {
+  if (file.hlsUrl || file.size <= 0) {
+    return {
+      size: file.size,
+      hlsUrl: file.hlsUrl,
+      onRead: file.onRead,
+      open: (start, end, signal) => file.open(start, end, signal),
+      seed: () => undefined,
+      cacheStats: () => ({
+        bytes: 0,
+        inflightBytes: 0,
+        entries: 0,
+        inflightRequests: 0,
+        maxBytes: READ_CACHE_MAX_BYTES,
+      }),
+    };
+  }
   const entries = new Map<number, Buffer>();
+  const inflight = new Map<string, SharedRangeFetch>();
   let totalBytes = 0;
+  let inflightBytes = 0;
+
+  const evictOne = (allowHead = true): boolean => {
+    let victimKey: number | undefined;
+    for (const key of entries.keys()) {
+      if (key !== 0) {
+        victimKey = key;
+        break;
+      }
+    }
+    if (victimKey === undefined && allowHead) {
+      victimKey = entries.keys().next().value;
+    }
+    if (victimKey === undefined) return false;
+    const old = entries.get(victimKey);
+    entries.delete(victimKey);
+    if (old) totalBytes -= old.length;
+    return true;
+  };
+
+  const storeEntry = (start: number, buf: Buffer): boolean => {
+    const maxBytes =
+      start === 0 ? READ_CACHE_HEAD_MAX_BYTES : READ_CACHE_NONHEAD_MAX_BYTES;
+    if (buf.length === 0 || buf.length > maxBytes) return false;
+    const existing = entries.get(start);
+    if (existing && existing.length >= buf.length) return true;
+    if (existing) {
+      totalBytes -= existing.length;
+      entries.delete(start);
+    }
+    while (
+      totalBytes + inflightBytes + buf.length > READ_CACHE_MAX_BYTES &&
+      evictOne(false)
+    ) {
+      // Evict oldest non-head entries; never evict the head prefix for a non-head store.
+    }
+    if (totalBytes + inflightBytes + buf.length > READ_CACHE_MAX_BYTES) {
+      if (
+        existing &&
+        totalBytes + inflightBytes + existing.length <= READ_CACHE_MAX_BYTES
+      ) {
+        entries.set(start, existing);
+        totalBytes += existing.length;
+      }
+      return false;
+    }
+    entries.set(start, buf);
+    totalBytes += buf.length;
+    return true;
+  };
 
   const findCover = (start: number, end: number): Buffer | null => {
     let bestStart = -1;
@@ -1666,38 +1811,624 @@ export function cachedRangeReader(
     return bestBuf.subarray(offset, offset + bestLen);
   };
 
-  const store = (start: number, buf: Buffer): void => {
-    const maxBytes =
-      start === 0 ? READ_CACHE_HEAD_MAX_BYTES : READ_CACHE_NONHEAD_MAX_BYTES;
-    if (buf.length === 0 || buf.length > maxBytes) return;
-    const existing = entries.get(start);
-    if (existing) {
-      if (existing.length >= buf.length) return;
-      totalBytes -= existing.length;
-      entries.delete(start);
+  const seed = (start: number, data: Buffer): void => {
+    if (!Number.isFinite(start) || start < 0 || !data || data.length === 0) {
+      return;
     }
-    entries.set(start, buf);
-    totalBytes += buf.length;
-    while (totalBytes > READ_CACHE_MAX_BYTES) {
-      let victimKey: number | undefined;
-      for (const key of entries.keys()) {
-        if (key !== 0) {
-          victimKey = key;
-          break;
+    if (start >= file.size) return;
+    const length = Math.min(data.length, file.size - start);
+    const buf = length === data.length ? data : data.subarray(0, length);
+    if (buf.length === 0) return;
+    if (start === 0) {
+      storeEntry(
+        0,
+        buf.length <= READ_CACHE_HEAD_MAX_BYTES
+          ? buf
+          : buf.subarray(0, READ_CACHE_HEAD_MAX_BYTES)
+      );
+      return;
+    }
+    const head = entries.get(0);
+    if (
+      head &&
+      start <= head.length &&
+      start + buf.length > head.length &&
+      head.length < READ_CACHE_HEAD_MAX_BYTES
+    ) {
+      const offset = head.length - start;
+      const room = READ_CACHE_HEAD_MAX_BYTES - head.length;
+      const part = buf.subarray(
+        offset,
+        offset + Math.min(buf.length - offset, room)
+      );
+      if (part.length > 0) {
+        storeEntry(0, Buffer.concat([head, part], head.length + part.length));
+        return;
+      }
+    }
+    if (head && start < head.length) return;
+    if (buf.length <= READ_CACHE_NONHEAD_MAX_BYTES) {
+      storeEntry(start, buf);
+    }
+  };
+
+  const removeInflight = (shared: SharedRangeFetch): void => {
+    if (inflight.get(shared.key) === shared) inflight.delete(shared.key);
+  };
+
+  const releaseReplay = (shared: SharedRangeFetch): number => {
+    const length = shared.replayLength;
+    if (length > 0) inflightBytes = Math.max(0, inflightBytes - length);
+    shared.chunks = [];
+    shared.replayLength = 0;
+    return length;
+  };
+
+  const commitReplay = (shared: SharedRangeFetch): void => {
+    if (shared.committed || shared.overflowed || shared.replayLength === 0) {
+      return;
+    }
+    if (shared.actualStart !== shared.fetchStart) {
+      releaseReplay(shared);
+      return;
+    }
+    shared.committed = true;
+    const length = shared.replayLength;
+    const chunks = shared.chunks;
+    releaseReplay(shared);
+    const data = chunks.length === 1 ? chunks[0]!.data : Buffer.concat(
+      chunks.map((chunk) => chunk.data),
+      length
+    );
+    const start = shared.fetchStart;
+    if (start === 0) {
+      storeEntry(0, data);
+      return;
+    }
+    const head = entries.get(0);
+    if (head && start === head.length && head.length < READ_CACHE_HEAD_MAX_BYTES) {
+      const room = READ_CACHE_HEAD_MAX_BYTES - head.length;
+      const part = data.length <= room ? data : data.subarray(0, room);
+      if (part.length > 0) {
+        storeEntry(0, Buffer.concat([head, part], head.length + part.length));
+      }
+      return;
+    }
+    if (data.length <= READ_CACHE_NONHEAD_MAX_BYTES) {
+      storeEntry(start, data);
+    }
+  };
+
+  const overflowReplay = (shared: SharedRangeFetch): void => {
+    if (shared.overflowed) return;
+    shared.overflowed = true;
+    releaseReplay(shared);
+    removeInflight(shared);
+  };
+
+  const appendReplayBytes = (
+    shared: SharedRangeFetch,
+    data: Buffer
+  ): boolean => {
+    if (data.length === 0) return true;
+    while (
+      totalBytes + inflightBytes + data.length > READ_CACHE_MAX_BYTES &&
+      evictOne(shared.fetchStart === 0)
+    ) {
+      // Evict non-head entries to keep the rigid cap; never evict head for non-head replay.
+    }
+    if (totalBytes + inflightBytes + data.length > READ_CACHE_MAX_BYTES) {
+      return false;
+    }
+    shared.chunks.push({ start: shared.replayLength, data });
+    shared.replayLength += data.length;
+    inflightBytes += data.length;
+    return true;
+  };
+
+  const appendReplay = (shared: SharedRangeFetch, chunk: Buffer): void => {
+    if (shared.overflowed) return;
+    const limit = shared.replayLimit;
+    if (limit <= 0) {
+      overflowReplay(shared);
+      return;
+    }
+    const remaining = limit - shared.replayLength;
+    if (chunk.length > remaining) {
+      if (shared.truncateReplay) {
+        const needed = Math.max(0, remaining);
+        if (needed > 0) {
+          const ok = appendReplayBytes(shared, Buffer.from(chunk.subarray(0, needed)));
+          if (ok) commitReplay(shared);
+        }
+        overflowReplay(shared);
+        return;
+      }
+      overflowReplay(shared);
+      return;
+    }
+    if (!appendReplayBytes(shared, chunk)) {
+      overflowReplay(shared);
+      return;
+    }
+    if (shared.truncateReplay && shared.replayLength >= limit) {
+      commitReplay(shared);
+      overflowReplay(shared);
+    }
+  };
+
+  const readReplaySlice = (
+    shared: SharedRangeFetch,
+    cursor: number,
+    maxLen: number
+  ): Buffer | null => {
+    for (const entry of shared.chunks) {
+      const end = entry.start + entry.data.length;
+      if (cursor >= entry.start && cursor < end) {
+        const offset = cursor - entry.start;
+        const length = Math.min(end - cursor, maxLen);
+        return entry.data.subarray(offset, offset + length);
+      }
+    }
+    return null;
+  };
+
+  const maybeResume = (shared: SharedRangeFetch): void => {
+    const upstream = shared.upstream;
+    if (!upstream || shared.done || shared.ended) return;
+    let active = 0;
+    let ready = true;
+    for (const consumer of shared.consumers) {
+      if (consumer.closed) continue;
+      active++;
+      if (!consumer.live || consumer.blocked) {
+        ready = false;
+        break;
+      }
+    }
+    if (active > 0 && ready) {
+      if (upstream.isPaused()) upstream.resume();
+    } else if (!upstream.isPaused()) {
+      upstream.pause();
+    }
+  };
+
+  const abortReason = (signal: AbortSignal) =>
+    signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException('The operation was aborted', 'AbortError');
+
+  const abortUnusedShared = (shared: SharedRangeFetch): void => {
+    if (shared.done) return;
+    shared.done = true;
+    if (shared.upstream && !shared.ended) shared.upstream.destroy();
+    shared.ended = true;
+    if (!shared.controller.signal.aborted) shared.controller.abort();
+    releaseReplay(shared);
+    removeInflight(shared);
+    shared.resolveReady();
+  };
+
+  const dropSharedIfUnused = (shared: SharedRangeFetch): void => {
+    if (shared.consumers.size > 0 || shared.waiters > 0 || shared.done) return;
+    shared.done = true;
+    if (!shared.controller.signal.aborted) shared.controller.abort();
+    if (shared.upstream && !shared.ended) shared.upstream.destroy();
+    releaseReplay(shared);
+    removeInflight(shared);
+  };
+
+  const requestTail = (consumer: RangeConsumer): void => {
+    if (consumer.tailRequested || consumer.closed) return;
+    consumer.tailRequested = true;
+    if (consumer.signal?.aborted) {
+      if (!consumer.stream.destroyed) consumer.stream.destroy();
+      return;
+    }
+    const fetchStart = consumer.requestedStart + consumer.prefixLength;
+    const end = consumer.requestedEnd;
+    if (fetchStart >= end) {
+      consumer.finished = true;
+      consumer.stream.push(null);
+      return;
+    }
+    acquireShared(fetchStart, end, consumer.signal)
+      .then((shared) => {
+        if (consumer.closed || consumer.stream.destroyed) {
+          dropSharedIfUnused(shared);
+          return;
+        }
+        attachToShared(consumer, shared);
+      })
+      .catch((error) => {
+        if (!consumer.stream.destroyed) {
+          consumer.stream.destroy(
+            error instanceof Error ? error : new Error(String(error))
+          );
+        }
+      });
+  };
+
+  const drainConsumer = (consumer: RangeConsumer): void => {
+    const stream = consumer.stream;
+    if (consumer.closed || stream.destroyed || consumer.finished) return;
+    for (;;) {
+      if (consumer.prefix && consumer.prefixOffset < consumer.prefix.length) {
+        if (consumer.signal?.aborted) {
+          stream.destroy();
+          return;
+        }
+        const next = Math.min(
+          consumer.prefix.length,
+          consumer.prefixOffset + READ_CACHE_SLICE_BYTES
+        );
+        const slice = consumer.prefix.subarray(consumer.prefixOffset, next);
+        consumer.prefixOffset = next;
+        if (!stream.push(slice)) {
+          consumer.blocked = true;
+          return;
+        }
+        continue;
+      }
+      if (consumer.prefix) consumer.prefix = undefined;
+      if (!consumer.shared) {
+        requestTail(consumer);
+        return;
+      }
+      const shared = consumer.shared;
+      if (!consumer.live) {
+        if (consumer.cursor < shared.replayLength) {
+          const slice = readReplaySlice(
+            shared,
+            consumer.cursor,
+            READ_CACHE_SLICE_BYTES
+          );
+          if (slice && slice.length > 0) {
+            consumer.cursor += slice.length;
+            if (!stream.push(slice)) {
+              consumer.blocked = true;
+              return;
+            }
+            continue;
+          }
+        }
+        consumer.live = true;
+        if (shared.ended) maybeFinalizeEnded(shared);
+        maybeResume(shared);
+      }
+      if (shared.ended) {
+        consumer.finished = true;
+        stream.push(null);
+      }
+      return;
+    }
+  };
+
+  const makeConsumer = (
+    requestedStart: number,
+    requestedEnd: number,
+    signal: AbortSignal,
+    prefix: Buffer | undefined
+  ): RangeConsumer => {
+    const consumer = {
+      stream: undefined as unknown as RangeConsumer['stream'],
+      requestedStart,
+      requestedEnd,
+      prefix,
+      prefixOffset: 0,
+      prefixLength: prefix ? prefix.length : 0,
+      cursor: 0,
+      live: false,
+      blocked: false,
+      closed: false,
+      finished: false,
+      tailRequested: false,
+      signal,
+    } as RangeConsumer;
+    const stream = new Readable({
+      read() {
+        consumer.blocked = false;
+        if (consumer.signal?.aborted) {
+          if (!consumer.stream.destroyed) consumer.stream.destroy();
+          return;
+        }
+        drainConsumer(consumer);
+        if (consumer.shared) maybeResume(consumer.shared);
+      },
+      destroy: (err, done) => {
+        detachConsumer(consumer);
+        done(err);
+      },
+    }) as Readable & { actualRange?: { start: number; end: number } };
+    consumer.stream = stream;
+    if (signal) {
+      const onAbort = () => {
+        if (!consumer.stream.destroyed) consumer.stream.destroy();
+      };
+      consumer.onAbort = onAbort;
+      if (!signal.aborted) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+    return consumer;
+  };
+
+  const attachToShared = (
+    consumer: RangeConsumer,
+    shared: SharedRangeFetch
+  ): void => {
+    consumer.shared = shared;
+    consumer.cursor = 0;
+    // A prefix consumer must finish replaying its cached bytes before it can
+    // receive live chunks; otherwise upstream data could overtake the prefix.
+    consumer.live = consumer.prefixLength === 0 && shared.replayLength === 0;
+    consumer.blocked = false;
+    consumer.tailRequested = true;
+    shared.consumers.add(consumer);
+    if (!consumer.live && shared.upstream) shared.upstream.pause();
+    if (!consumer.live) {
+      drainConsumer(consumer);
+    } else if (shared.ended) {
+      consumer.finished = true;
+      consumer.stream.push(null);
+      maybeFinalizeEnded(shared);
+    } else {
+      maybeResume(shared);
+    }
+  };
+
+  const detachConsumer = (consumer: RangeConsumer): void => {
+    if (consumer.closed) return;
+    consumer.closed = true;
+    if (consumer.onAbort && consumer.signal) {
+      consumer.signal.removeEventListener('abort', consumer.onAbort);
+    }
+    consumer.onAbort = undefined;
+    const shared = consumer.shared;
+    consumer.shared = undefined;
+    if (!shared) return;
+    shared.consumers.delete(consumer);
+    if (shared.ended) {
+      maybeFinalizeEnded(shared);
+      if (shared.consumers.size > 0) maybeResume(shared);
+      return;
+    }
+    if (shared.done) return;
+    if (shared.consumers.size > 0 || shared.waiters > 0) {
+      maybeResume(shared);
+      return;
+    }
+    shared.done = true;
+    if (shared.upstream && !shared.ended) {
+      if (!shared.controller.signal.aborted) shared.controller.abort();
+      shared.upstream.destroy();
+    }
+    if (!shared.networkError && !shared.overflowed && !shared.committed) {
+      commitReplay(shared);
+    }
+    releaseReplay(shared);
+    removeInflight(shared);
+  };
+
+  const onUpstreamData = (shared: SharedRangeFetch, raw: Buffer | string): void => {
+    if (shared.done || shared.ended) return;
+    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    if (!shared.overflowed) appendReplay(shared, chunk);
+    let pauseNeeded = false;
+    for (const consumer of shared.consumers) {
+      if (consumer.closed) continue;
+      if (consumer.live) {
+        if (!consumer.stream.push(chunk)) {
+          consumer.blocked = true;
+          pauseNeeded = true;
+        }
+      } else if (shared.overflowed) {
+        consumer.stream.destroy(
+          new Error('shared range replay overflowed before consumer became live')
+        );
+      } else {
+        pauseNeeded = true;
+      }
+    }
+    if (
+      (pauseNeeded || shared.consumers.size === 0) &&
+      shared.upstream &&
+      !shared.upstream.isPaused()
+    ) {
+      shared.upstream.pause();
+    }
+  };
+
+  const onUpstreamError = (shared: SharedRangeFetch, error: unknown): void => {
+    if (shared.done) return;
+    shared.networkError = true;
+    shared.done = true;
+    shared.ended = true;
+    shared.openError ??= error;
+    releaseReplay(shared);
+    removeInflight(shared);
+    const err = error instanceof Error ? error : new Error(String(error));
+    for (const consumer of shared.consumers) {
+      if (!consumer.stream.destroyed) consumer.stream.destroy(err);
+    }
+  };
+
+  const maybeFinalizeEnded = (shared: SharedRangeFetch): void => {
+    if (!shared.ended || shared.done || shared.networkError) return;
+    if (shared.waiters > 0) return;
+    for (const consumer of shared.consumers) {
+      if (!consumer.closed && !consumer.live) return;
+    }
+    shared.done = true;
+    if (!shared.overflowed && !shared.committed) commitReplay(shared);
+    releaseReplay(shared);
+    removeInflight(shared);
+  };
+
+  const onUpstreamEnd = (shared: SharedRangeFetch): void => {
+    if (shared.done || shared.ended) return;
+    shared.ended = true;
+    for (const consumer of shared.consumers) {
+      if (consumer.closed || !consumer.live) continue;
+      consumer.finished = true;
+      consumer.stream.push(null);
+    }
+    // A late joiner still draining the replay buffer delays commit/release.
+    maybeFinalizeEnded(shared);
+  };
+
+  const openSharedUpstream = (shared: SharedRangeFetch): void => {
+    void file.open(shared.fetchStart, shared.end, shared.controller.signal).then(
+      (upstream) => {
+        if (shared.done || shared.ended || shared.controller.signal.aborted) {
+          upstream.destroy();
+          shared.resolveReady();
+          return;
+        }
+        shared.upstream = upstream;
+        const actual = upstream.actualRange;
+        if (actual) {
+          shared.actualStart = actual.start;
+          shared.actualEnd = actual.end;
+        }
+        upstream.on('data', (chunk: Buffer | string) =>
+          onUpstreamData(shared, chunk)
+        );
+        upstream.on('end', () => onUpstreamEnd(shared));
+        upstream.on('error', (error: unknown) => onUpstreamError(shared, error));
+        upstream.on('close', () => {
+          if (!shared.done && !shared.ended) {
+            onUpstreamError(shared, new Error('range stream closed before end'));
+          }
+        });
+        // Keep upstream paused until at least one live consumer attaches so
+        // fast/synchronous streams cannot overflow replay before attach.
+        upstream.pause();
+        shared.resolveReady();
+      },
+      (error: unknown) => {
+        shared.openError = error;
+        shared.done = true;
+        shared.ended = true;
+        removeInflight(shared);
+        releaseReplay(shared);
+        shared.resolveReady();
+      }
+    );
+  };
+
+  const waitForSharedReady = (
+    shared: SharedRangeFetch,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    if (!signal) return shared.ready;
+    if (signal.aborted) return Promise.reject(abortReason(signal));
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        signal.removeEventListener('abort', onAbort);
+        reject(abortReason(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      shared.ready.then(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
+  };
+
+  const acquireShared = async (
+    fetchStart: number,
+    end: number,
+    signal?: AbortSignal
+  ): Promise<SharedRangeFetch> => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (signal?.aborted) throw abortReason(signal);
+      const key = `${fetchStart}:${end}`;
+      let shared = inflight.get(key);
+      if (
+        !shared ||
+        shared.done ||
+        shared.overflowed ||
+        shared.openError
+      ) {
+        const controller = new AbortController();
+        let resolveReady!: () => void;
+        const ready = new Promise<void>((resolve) => {
+          resolveReady = resolve;
+        });
+        const head = entries.get(0);
+        const extendsHead =
+          fetchStart !== 0 &&
+          head !== undefined &&
+          fetchStart === head.length &&
+          head.length < READ_CACHE_HEAD_MAX_BYTES;
+        const replayLimit =
+          fetchStart === 0
+            ? READ_CACHE_HEAD_MAX_BYTES
+            : extendsHead
+              ? READ_CACHE_HEAD_MAX_BYTES - head!.length
+              : READ_CACHE_NONHEAD_MAX_BYTES;
+        shared = {
+          key,
+          fetchStart,
+          end,
+          controller,
+          ready,
+          resolveReady,
+          upstream: null,
+          consumers: new Set(),
+          waiters: 0,
+          chunks: [],
+          replayLength: 0,
+          replayLimit,
+          truncateReplay: fetchStart === 0 || extendsHead,
+          overflowed: replayLimit <= 0,
+          committed: false,
+          ended: false,
+          networkError: false,
+          done: false,
+          actualStart: fetchStart,
+          actualEnd: end,
+        };
+        inflight.set(key, shared);
+        openSharedUpstream(shared);
+      }
+      const chosen = shared;
+      chosen.waiters++;
+      let handedOff = false;
+      try {
+        await waitForSharedReady(chosen, signal);
+        if (signal?.aborted) throw abortReason(signal);
+        if (chosen.openError) throw chosen.openError;
+        if (chosen.done || chosen.overflowed) continue;
+        handedOff = true;
+        return chosen;
+      } finally {
+        chosen.waiters--;
+        if (
+          !handedOff &&
+          chosen.waiters === 0 &&
+          chosen.consumers.size === 0
+        ) {
+          abortUnusedShared(chosen);
         }
       }
-      if (victimKey === undefined) victimKey = entries.keys().next().value;
-      if (victimKey === undefined) break;
-      const old = entries.get(victimKey);
-      entries.delete(victimKey);
-      if (old) totalBytes -= old.length;
     }
+    throw new Error('range read could not join a shared fetch');
   };
 
   return {
     size: file.size,
     hlsUrl: file.hlsUrl,
     onRead: file.onRead,
+    seed,
+    cacheStats: () => ({
+      bytes: totalBytes,
+      inflightBytes,
+      entries: entries.size,
+      inflightRequests: inflight.size,
+      maxBytes: READ_CACHE_MAX_BYTES,
+    }),
     open: async (start, end, signal) => {
       const hit = findCover(start, end);
       if (hit && role) {
@@ -1717,198 +2448,61 @@ export function cachedRangeReader(
           actualRange: { start, end },
         });
       }
-      if (hit && start + hit.length < end && role !== 'video') {
-        let hitOffset = 0;
-        let tailOpened = false;
-        const extendHead =
-          start === 0 && hit.length < READ_CACHE_HEAD_MAX_BYTES;
-        const remaining = extendHead
-          ? READ_CACHE_HEAD_MAX_BYTES - hit.length
-          : 0;
-        const tailChunks: Buffer[] = [];
-        let tailBuffered = 0;
-        let tailCommitted = false;
-        let tailNetErr = false;
-        const commitTail = () => {
-          if (
-            !extendHead ||
-            tailCommitted ||
-            tailNetErr ||
-            tailBuffered === 0
-          ) {
-            return;
+      if (hit) {
+        if (signal.aborted) throw abortReason(signal);
+        const consumer = makeConsumer(start, end, signal, hit);
+        let actualEnd = end;
+        if (role === 'video') {
+          // Video loopback reads are the latency-critical path: join/open the
+          // missing tail upstream before returning so upstream errors, timeouts
+          // and aborts reject the open before headers are sent, and the cached
+          // prefix is still streamed first once the tail is reachable.
+          try {
+            const shared = await acquireShared(
+              start + hit.length,
+              end,
+              signal
+            );
+            if (consumer.closed || signal.aborted) {
+              dropSharedIfUnused(shared);
+              if (signal.aborted) throw abortReason(signal);
+              throw new Error('range consumer closed before attach');
+            }
+            actualEnd = shared.actualEnd;
+            attachToShared(consumer, shared);
+          } catch (error) {
+            if (!consumer.stream.destroyed) consumer.stream.destroy();
+            throw error;
           }
-          tailCommitted = true;
-          store(
-            0,
-            Buffer.concat([hit, ...tailChunks], hit.length + tailBuffered)
-          );
-          tailChunks.length = 0;
-        };
-        let upstream:
-          | (Readable & { actualRange?: { start: number; end: number } })
-          | undefined;
-        let stream!: Readable & {
-          actualRange?: { start: number; end: number };
-        };
-        const onAbort = () => stream.destroy();
-        stream = new Readable({
-          read() {
-            if (hitOffset < hit.length) {
-              const next = Math.min(hit.length, hitOffset + 64 * 1024);
-              const slice = hit.subarray(hitOffset, next);
-              hitOffset = next;
-              this.push(slice);
-              return;
-            }
-            if (upstream) {
-              upstream.resume();
-              return;
-            }
-            if (tailOpened || signal.aborted) {
-              if (signal.aborted && !this.destroyed) this.destroy();
-              return;
-            }
-            tailOpened = true;
-            file
-              .open(start + hit.length, end, signal)
-              .then((up) => {
-                if (stream.destroyed) {
-                  up.destroy();
-                  return;
-                }
-                upstream = up;
-                up.on('data', (chunk: Buffer) => {
-                  if (extendHead && !tailCommitted) {
-                    if (tailBuffered + chunk.length >= remaining) {
-                      const needed = remaining - tailBuffered;
-                      if (needed > 0) tailChunks.push(chunk.subarray(0, needed));
-                      tailBuffered = remaining;
-                      commitTail();
-                    } else {
-                      tailChunks.push(chunk);
-                      tailBuffered += chunk.length;
-                    }
-                  }
-                  if (!stream.push(chunk)) up.pause();
-                });
-                up.on('end', () => {
-                  commitTail();
-                  stream.push(null);
-                });
-                up.on('error', (err) => {
-                  if (!signal.aborted) tailNetErr = true;
-                  if (!stream.destroyed) stream.destroy(err);
-                });
-              })
-              .catch((err) => {
-                if (!stream.destroyed) stream.destroy(err);
-              });
-          },
-          destroy(err, cb) {
-            signal.removeEventListener('abort', onAbort);
-            upstream?.destroy();
-            commitTail();
-            cb(err);
-          },
-        }) as Readable & { actualRange?: { start: number; end: number } };
-        signal.addEventListener('abort', onAbort, { once: true });
-        stream.actualRange = { start, end };
-        return stream;
-      }
-
-      const upstream = await file.open(start, end, signal);
-      const actualStart = upstream.actualRange?.start ?? start;
-      const isHead = actualStart === 0;
-      const headPrefix = !isHead ? entries.get(0) : undefined;
-      const extendsHead =
-        !isHead &&
-        headPrefix !== undefined &&
-        actualStart === headPrefix.length &&
-        headPrefix.length < READ_CACHE_HEAD_MAX_BYTES;
-      const maxBytes = isHead
-        ? READ_CACHE_HEAD_MAX_BYTES
-        : extendsHead
-          ? READ_CACHE_HEAD_MAX_BYTES
-          : READ_CACHE_NONHEAD_MAX_BYTES;
-      const chunks: Buffer[] = [];
-      let buffered = extendsHead ? headPrefix!.length : 0;
-      let overflowed = false;
-      let committed = false;
-      let networkError = false;
-      const commit = () => {
-        if (committed || overflowed) return;
-        if (extendsHead) {
-          if (chunks.length === 0) return;
-          committed = true;
-          const merged = Buffer.concat([headPrefix!, ...chunks], buffered);
-          chunks.length = 0;
-          store(0, merged);
-          return;
+        } else {
+          // Partial hit on non-video/unknown readers: serve the cached bytes
+          // first and only fetch the missing tail if the consumer reaches it,
+          // so short reads from a large cached prefix never touch upstream.
+          consumer.tailRequested = false;
         }
-        if (chunks.length === 0) return;
-        committed = true;
-        const merged = Buffer.concat(chunks, buffered);
-        chunks.length = 0;
-        store(actualStart, merged);
-      };
-      const tee = new Transform({
-        transform(chunk: Buffer, _encoding, done) {
-          if (!committed && !overflowed) {
-            if (isHead) {
-              if (buffered + chunk.length >= maxBytes) {
-                const needed = maxBytes - buffered;
-                if (needed > 0) chunks.push(chunk.subarray(0, needed));
-                buffered = maxBytes;
-                commit();
-              } else {
-                chunks.push(chunk);
-                buffered += chunk.length;
-              }
-            } else if (extendsHead) {
-              if (buffered + chunk.length >= maxBytes) {
-                const needed = maxBytes - buffered;
-                if (needed > 0) chunks.push(chunk.subarray(0, needed));
-                buffered = maxBytes;
-                commit();
-              } else {
-                chunks.push(chunk);
-                buffered += chunk.length;
-              }
-            } else if (buffered + chunk.length > maxBytes) {
-              overflowed = true;
-              chunks.length = 0;
-            } else {
-              chunks.push(chunk);
-              buffered += chunk.length;
-            }
-          }
-          done(null, chunk);
-        },
-        flush(done) {
-          commit();
-          done();
-        },
-        destroy(err, done) {
-          upstream.destroy();
-          if (!networkError && signal.aborted) commit();
-          done(err);
-        },
-      });
-      tee.on('error', () => {
-        if (!signal.aborted) networkError = true;
-      });
-      upstream.on('error', (err) => {
-        if (!signal.aborted) networkError = true;
-        if (!tee.destroyed) tee.destroy(err);
-      });
-      if (upstream.actualRange) {
-        (tee as Readable & { actualRange?: { start: number; end: number } }).actualRange =
-          upstream.actualRange;
+        consumer.stream.actualRange = { start, end: actualEnd };
+        return consumer.stream;
       }
-      return upstream.pipe(tee) as Readable & {
-        actualRange?: { start: number; end: number };
+      if (signal.aborted) throw abortReason(signal);
+      const consumer = makeConsumer(start, end, signal, undefined);
+      let shared: SharedRangeFetch;
+      try {
+        shared = await acquireShared(start, end, signal);
+        if (consumer.closed || signal.aborted) {
+          dropSharedIfUnused(shared);
+          if (signal.aborted) throw abortReason(signal);
+          throw new Error('range consumer closed before attach');
+        }
+      } catch (error) {
+        if (!consumer.stream.destroyed) consumer.stream.destroy();
+        throw error;
+      }
+      attachToShared(consumer, shared);
+      consumer.stream.actualRange = {
+        start: shared.actualStart,
+        end: shared.actualEnd,
       };
+      return consumer.stream;
     },
   };
 }
@@ -3380,6 +3974,7 @@ async function prepareContent(
       const index = await withInputRole<{
         keyframes: number[];
         duration: number;
+        audioTracks?: import('./mkv-index.js').MkvAudioTrack[];
       }>('video', () =>
         probe.container === 'mkv'
           ? extractMkvIndex(videoLoopback, {
@@ -3388,12 +3983,25 @@ async function prepareContent(
               fileSize: probe.fileSize,
               readAheadBytes: 1024 * 1024,
               signal: ctx.lifetime.signal,
+              onChunk: ctx.seedVideoRange,
             })
           : extractMp4Index(videoLoopback, {
               timeoutMs: ctx.readTimeoutMs,
               signal: ctx.lifetime.signal,
+              onChunk: ctx.seedVideoRange,
             })
       );
+      if (
+        !ctx.videoSnapshot &&
+        probe.container === 'mkv' &&
+        index.audioTracks &&
+        index.audioTracks.length > 0
+      ) {
+        ctx.videoSnapshot = probeSnapshotFromMediaInfo({
+          duration: index.duration,
+          tracks: index.audioTracks,
+        });
+      }
       const plan = makeSegments(
         index.keyframes,
         index.duration,
@@ -3553,7 +4161,8 @@ async function prepareContent(
       };
       const runVideoDetection = (
         signal: AbortSignal,
-        timeoutMs = detectionLimitMs
+        timeoutMs = detectionLimitMs,
+        diagnostics = newSyncDiagnostics('hls-av')
       ) =>
         detectAvOffsetSec({
           video:
@@ -3575,7 +4184,7 @@ async function prepareContent(
           timeoutMs,
           signal,
           reportMismatch: ctx.requireSyncConfirm,
-          diagnostics: newSyncDiagnostics('hls-av'),
+          diagnostics,
         }).catch(() => null);
       // Audio-only alignment runs in parallel with the video probes: if the
       // donor has an original-language track, its shared music/effects bed tells
@@ -3588,13 +4197,16 @@ async function prepareContent(
           audioUrl: ctx.audioUrl,
           audioTrackIndex: ctx.audioTrackIndex,
           durationSec: audioDurationSec,
+          ...(ctx.audioSnapshot ? { audioSnapshot: ctx.audioSnapshot } : {}),
           timeoutMs,
           signal,
           diagnostics: newSyncDiagnostics('hls-parallel'),
         }).catch(() => null);
       const runReferenceAudioDetection = (
         signal: AbortSignal,
-        timeoutMs: number
+        timeoutMs: number,
+        hintOffsetSec?: number,
+        wideLagFirst = false
       ) =>
         detectReferenceAudioOffsetSec({
           videoUrl: videoLoopback,
@@ -3602,6 +4214,10 @@ async function prepareContent(
           audioTrackIndex: ctx.audioTrackIndex,
           videoDurationSec: meta!.duration,
           audioDurationSec,
+          ...(ctx.videoSnapshot ? { videoSnapshot: ctx.videoSnapshot } : {}),
+          ...(ctx.audioSnapshot ? { audioSnapshot: ctx.audioSnapshot } : {}),
+          ...(hintOffsetSec !== undefined ? { hintOffsetSec } : {}),
+          ...(wideLagFirst ? { wideLagFirst: true } : {}),
           allowCrossLanguageFallback: !smallGapRefAudioOnly,
           ...(smallGapRefAudioOnly ? { windowSec: 6, maxLagSec: 1.5 } : {}),
           timeoutMs,
@@ -3665,6 +4281,7 @@ async function prepareContent(
                 audioUrl: ctx.audioUrl,
                 audioTrackIndex: ctx.audioTrackIndex,
                 durationSec: audioDurationSec,
+                ...(ctx.audioSnapshot ? { audioSnapshot: ctx.audioSnapshot } : {}),
                 timeoutMs: Math.min(remainingForDub, dubTimeoutCapMs),
                 signal,
                 diagnostics: newSyncDiagnostics('hls-ref-followup'),
@@ -3723,12 +4340,50 @@ async function prepareContent(
           }
         }
         if (suspiciousDirect) {
-          // Suspicious pairs: give frame sync the full 12s before spending any
-          // budget on reference audio or dub alignment.
-          const video = await runVideoDetection(
-            signal,
-            Math.min(detectionLimitMs, SUSPICIOUS_AV_TIMEOUT_MS)
-          );
+          // When snapshots already prove a shared reference language (e.g. eng<->eng)
+          // on a >2s gap, try bounded wide-lag audio first (~8.5s): immune to HDR/DV
+          // differences and leaves ~9.5s for frame sync (and incompatibleCut detection)
+          // if inconclusive.
+          let triedSharedWideLag = false;
+          if (
+            tempoRatio === 1 &&
+            gap > 2.0 &&
+            hasSharedReferenceLanguage(
+              ctx.videoSnapshot,
+              ctx.audioSnapshot,
+              ctx.audioTrackIndex
+            )
+          ) {
+            triedSharedWideLag = true;
+            const refAudio = await runReferenceAudioDetection(
+              signal,
+              Math.min(detectionLimitMs, SUSPICIOUS_SHARED_WIDE_LAG_TIMEOUT_MS),
+              undefined,
+              true
+            );
+            if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
+              return resolveReferenceAudioResult(
+                refAudio,
+                signal,
+                detectionStartedAt,
+                3_000
+              );
+            }
+            if (signal.aborted) return null;
+          }
+          // Suspicious pairs: give frame sync up to 12s (or remaining budget after
+          // shared wide-lag) before spending budget on dub or fallback alignment.
+          const remainingForAv =
+            detectionLimitMs - (Date.now() - detectionStartedAt);
+          const avDiag = newSyncDiagnostics('hls-av');
+          const video =
+            remainingForAv >= SYNC_FALLBACK_MIN_REMAINING_MS
+              ? await runVideoDetection(
+                  signal,
+                  Math.min(remainingForAv, SUSPICIOUS_AV_TIMEOUT_MS),
+                  avDiag
+                )
+              : null;
           if (video) {
             if (video.incompatibleCut || video.mismatch) {
               return combineDetection(video, null);
@@ -3750,11 +4405,13 @@ async function prepareContent(
             detectionLimitMs - (Date.now() - detectionStartedAt);
           if (
             tempoRatio === 1 &&
-            remainingForRef >= SYNC_FALLBACK_MIN_REMAINING_MS
+            remainingForRef >= SYNC_FALLBACK_MIN_REMAINING_MS &&
+            (!triedSharedWideLag || avDiag.hintOffsetSec !== undefined)
           ) {
             const refAudio = await runReferenceAudioDetection(
               signal,
-              Math.min(remainingForRef, SUSPICIOUS_REF_AUDIO_FALLBACK_MS)
+              Math.min(remainingForRef, SUSPICIOUS_REF_AUDIO_FALLBACK_MS),
+              avDiag.hintOffsetSec
             );
             if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
               return resolveReferenceAudioResult(
@@ -3783,6 +4440,8 @@ async function prepareContent(
               referenceUrl: videoLoopback,
               durationSec: Math.min(meta!.duration, audioDurationSec),
               initialOffsetSec: audioDurationSec - meta!.duration,
+              ...(ctx.audioSnapshot ? { audioSnapshot: ctx.audioSnapshot } : {}),
+              ...(ctx.videoSnapshot ? { referenceSnapshot: ctx.videoSnapshot } : {}),
               timeoutMs: Math.min(remainingForCrossFile, DUB_SYNC_TIMEOUT_MS),
               signal,
               diagnostics: newSyncDiagnostics('hls-cross-file'),
@@ -3843,6 +4502,8 @@ async function prepareContent(
             referenceUrl: videoLoopback,
             durationSec: Math.min(meta!.duration, audioDurationSec),
             initialOffsetSec: audioDurationSec - meta!.duration,
+            ...(ctx.audioSnapshot ? { audioSnapshot: ctx.audioSnapshot } : {}),
+            ...(ctx.videoSnapshot ? { referenceSnapshot: ctx.videoSnapshot } : {}),
             timeoutMs: Math.min(remainingMs, DUB_SYNC_TIMEOUT_MS),
             signal,
             diagnostics: newSyncDiagnostics('hls-cross-file'),
@@ -4192,6 +4853,8 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     ...(options.primaryAudioLanguage
       ? { primaryAudioLanguage: options.primaryAudioLanguage }
       : {}),
+    ...(options.videoSnapshot ? { videoSnapshot: options.videoSnapshot } : {}),
+    ...(options.audioSnapshot ? { audioSnapshot: options.audioSnapshot } : {}),
     prefetch: options.prefetch ?? false,
     prefetchAhead: clampPrefetchAhead(options.prefetchAhead),
     readTimeoutMs,
@@ -4238,7 +4901,9 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
         ...videoHeaders,
       };
     }
-    const video = traceReader(cachedRangeReader(videoBase, 'video'), 'video', ctx);
+    const videoCache = cachedRangeReader(videoBase, 'video');
+    ctx.seedVideoRange = (start, data) => videoCache.seed(start, data);
+    const video = traceReader(videoCache, 'video', ctx);
     const audio = traceReader(cachedRangeReader(audioBase, 'audio'), 'audio', ctx);
     ctx.lifecycle = lifecyclePromise;
     // Warm audio head only for explicit ?warm=1 preloads so first-click playback

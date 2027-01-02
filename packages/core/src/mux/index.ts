@@ -18,6 +18,10 @@ import {
 } from './pair-guards.js';
 import { SUSPICIOUS_SYNC_GAP_S, maxSyncGapSec } from './sync-limits.js';
 import {
+  probeSnapshotFromMediaInfo,
+  type SyncProbeSnapshot,
+} from './audio-sync.js';
+import {
   constants,
   createLogger,
   makeUrlLogSafe,
@@ -4015,11 +4019,15 @@ export interface MuxAudioSource {
   quality?: MuxAudioQuality;
   /** PAL↔NTSC audio playback speed multiplier preserved across backup promotion. */
   tempoRatio?: number;
+  /** Pre-probed sync snapshot carried across failover promotion. */
+  snapshot?: SyncProbeSnapshot;
 }
 
 export interface MuxVideoSource {
   url: string;
   headers?: Record<string, string>;
+  /** Pre-probed sync snapshot carried across failover promotion. */
+  snapshot?: SyncProbeSnapshot;
 }
 
 export interface MuxPair {
@@ -4033,6 +4041,9 @@ export interface MuxPair {
   audioDurationSec?: number;
   videoFilename?: string;
   audioFilename?: string;
+  /** Pre-probed metadata for the selected video/audio files, when complete. */
+  videoSnapshot?: SyncProbeSnapshot;
+  audioSnapshot?: SyncProbeSnapshot;
   /** Confirmed audio track metadata (best-of-both card/logs). */
   audioTrack?: MuxAudioTrackDetails;
   /** Confirmed target-language donors for playback failover, distinct origins first. */
@@ -4045,6 +4056,22 @@ export interface MuxPair {
   audioTranscode?: MuxAudioTranscode;
   /** Optional copy-compatible original-language audio track from the winning video (single-TS dual-audio). */
   secondaryAudio?: MuxSecondaryAudio;
+}
+
+/** Snapshot lookup used by pair selection; resolves against the probe cache. */
+function probeSnapshotForUrl(url: string | undefined): SyncProbeSnapshot | undefined {
+  if (!url) return undefined;
+  return probeSnapshotFromMediaInfo(probeMediaInfoCache.get(url));
+}
+
+function probeSnapshotForUrls(
+  ...urls: Array<string | undefined>
+): SyncProbeSnapshot | undefined {
+  for (const url of urls) {
+    const snapshot = probeSnapshotForUrl(url);
+    if (snapshot) return snapshot;
+  }
+  return undefined;
 }
 
 export interface StreamMergeOptions extends StreamMergePoolOptions {
@@ -4219,6 +4246,10 @@ function collectBackupAudios(
     seen.add(effectiveUrl);
     const dur = entry.probe.duration ?? streamDurationSeconds(entry.audio);
     const quality = audioSourceQuality(entry.probe.quality);
+    const snapshot = probeSnapshotForUrls(
+      entry.audio.url,
+      effectiveUrl
+    );
     const item: MuxAudioSource = {
       url: effectiveUrl,
       headers: entry.audio.requestHeaders ?? entry.audio.responseHeaders,
@@ -4226,6 +4257,7 @@ function collectBackupAudios(
       filename: entry.audio.filename,
       ...(dur !== undefined ? { durationSec: dur } : {}),
       ...(quality ? { quality } : {}),
+      ...(snapshot ? { snapshot } : {}),
     };
     const origin = probeOrigin(entry.audio.url) ?? probeOrigin(effectiveUrl);
     if (primaryOrigin && origin && origin === primaryOrigin) {
@@ -4706,6 +4738,7 @@ async function selectMuxPairWithProbe(
         'selectMuxPairAsync: winning video already has target audio, reusing'
       );
       const videoHeight = resolvedVideoHeight(video);
+      const selfSnapshot = probeSnapshotForUrls(video.url, resolvedVideo.url);
       return {
         video: resolvedVideo,
         audio: resolvedVideo,
@@ -4714,6 +4747,9 @@ async function selectMuxPairWithProbe(
         ...(videoHeight !== undefined ? { videoHeight } : {}),
         ...(selfAudioTranscode ? { audioTranscode: selfAudioTranscode } : {}),
         ...(selfSecondaryAudio ? { secondaryAudio: selfSecondaryAudio } : {}),
+        ...(selfSnapshot
+          ? { videoSnapshot: selfSnapshot, audioSnapshot: selfSnapshot }
+          : {}),
       };
     }
   }
@@ -5586,6 +5622,14 @@ async function selectMuxPairWithProbe(
       // keep the original addon URL as first backup so playback can re-resolve on 400/403.
       const audioDurationSec = audioTrack.duration ?? streamDurationSeconds(winner);
       const winnerQuality = audioSourceQuality(audioTrack.quality);
+      const winnerSnapshot = probeSnapshotForUrls(
+        winner.url,
+        audioTrack.resolvedUrl
+      );
+      const selectedVideoSnapshot = probeSnapshotForUrls(
+        selectedVideo.url,
+        selectedVideoUrl
+      );
       const originalAudioBackup: MuxAudioSource[] =
         audioTrack.resolvedUrl && audioTrack.resolvedUrl !== winner.url && winner.url
           ? [{
@@ -5594,6 +5638,7 @@ async function selectMuxPairWithProbe(
               trackIndex: audioTrack.index!,
               ...(audioDurationSec !== undefined ? { durationSec: audioDurationSec } : {}),
               ...(winnerQuality ? { quality: winnerQuality } : {}),
+              ...(winnerSnapshot ? { snapshot: winnerSnapshot } : {}),
             }]
           : [];
       const backupAudios = [...originalAudioBackup, ...(outcome.backupAudios ?? [])];
@@ -5602,6 +5647,9 @@ async function selectMuxPairWithProbe(
           ? [{
               url: selectedVideo.url,
               headers: selectedVideo.requestHeaders ?? selectedVideo.responseHeaders,
+              ...(selectedVideoSnapshot
+                ? { snapshot: selectedVideoSnapshot }
+                : {}),
             }]
           : [];
       const videoHeight = resolvedVideoHeight(selectedVideo);
@@ -5634,6 +5682,10 @@ async function selectMuxPairWithProbe(
         ...(secondaryAudio ? { secondaryAudio } : {}),
         ...(backupAudios.length > 0 ? { backupAudios } : {}),
         ...(originalVideoBackup.length > 0 ? { backupVideos: originalVideoBackup } : {}),
+        ...(selectedVideoSnapshot
+          ? { videoSnapshot: selectedVideoSnapshot }
+          : {}),
+        ...(winnerSnapshot ? { audioSnapshot: winnerSnapshot } : {}),
       };
     }
   } else {
@@ -5758,11 +5810,20 @@ async function selectMuxPairWithProbe(
       const details = audioTrackDetails(audioTrack.quality);
       const videoHeight = resolvedVideoHeight(selectedVideo);
       const primaryAudioUrl = audioTrack.resolvedUrl ?? audio.url!;
+      const palVideoSnapshot = probeSnapshotForUrls(
+        selectedVideo.url,
+        selectedVideoUrl
+      );
+      const palAudioSnapshot = probeSnapshotForUrls(
+        audio.url,
+        audioTrack.resolvedUrl
+      );
       const originalVideoBackup: MuxVideoSource[] =
         selectedVideoUrl && selectedVideoUrl !== selectedVideo.url && selectedVideo.url
           ? [{
               url: selectedVideo.url,
               headers: selectedVideo.requestHeaders ?? selectedVideo.responseHeaders,
+              ...(palVideoSnapshot ? { snapshot: palVideoSnapshot } : {}),
             }]
           : [];
       const originalAudioBackup: MuxAudioSource[] =
@@ -5776,6 +5837,7 @@ async function selectMuxPairWithProbe(
                 ? { quality: audioSourceQuality(audioTrack.quality) }
                 : {}),
               tempoRatio: pal.tempoRatio,
+              ...(palAudioSnapshot ? { snapshot: palAudioSnapshot } : {}),
             }]
           : [];
       const seenBackupUrls = new Set<string>([
@@ -5791,6 +5853,10 @@ async function selectMuxPairWithProbe(
         const backupDurationSec =
           entry.probe.duration ?? streamDurationSeconds(entry.audio);
         const backupQuality = audioSourceQuality(entry.probe.quality);
+        const backupSnapshot = probeSnapshotForUrls(
+          entry.audio.url,
+          backupUrl
+        );
         otherPalBackups.push({
           url: backupUrl,
           headers: entry.audio.requestHeaders ?? entry.audio.responseHeaders,
@@ -5801,6 +5867,7 @@ async function selectMuxPairWithProbe(
             : {}),
           ...(backupQuality ? { quality: backupQuality } : {}),
           tempoRatio: entry.tempoRatio,
+          ...(backupSnapshot ? { snapshot: backupSnapshot } : {}),
         });
       }
       const backupAudios = [...originalAudioBackup, ...otherPalBackups];
@@ -5852,6 +5919,8 @@ async function selectMuxPairWithProbe(
         ...(secondaryAudio ? { secondaryAudio } : {}),
         ...(backupAudios.length > 0 ? { backupAudios } : {}),
         ...(originalVideoBackup.length > 0 ? { backupVideos: originalVideoBackup } : {}),
+        ...(palVideoSnapshot ? { videoSnapshot: palVideoSnapshot } : {}),
+        ...(palAudioSnapshot ? { audioSnapshot: palAudioSnapshot } : {}),
       };
     }
   }
@@ -5976,6 +6045,9 @@ interface MuxSession {
   audioDurationSec?: number;
   videoFilename?: string;
   audioFilename?: string;
+  /** Pre-probed metadata snapshots used to skip redundant ffprobe in sync. */
+  videoSnapshot?: SyncProbeSnapshot;
+  audioSnapshot?: SyncProbeSnapshot;
   /** Confirmed failover audio donors produced by the selection. */
   backupAudios?: MuxAudioSource[];
   /** Fallback video URLs (e.g. original addon redirect URL if resolvedUrl expires). */
@@ -6149,6 +6221,8 @@ export class MuxRegistry {
       videoHeight,
       videoDurationSec,
       audioDurationSec,
+      videoSnapshot,
+      audioSnapshot,
       backupAudios,
       backupVideos,
       requireSyncConfirm,
@@ -6165,6 +6239,8 @@ export class MuxRegistry {
     session.audioDurationSec = audioDurationSec;
     session.videoFilename = video.filename;
     session.audioFilename = audio.filename;
+    session.videoSnapshot = videoSnapshot;
+    session.audioSnapshot = audioSnapshot;
     session.backupAudios = backupAudios;
     session.backupVideos = backupVideos;
     session.requireSyncConfirm = requireSyncConfirm;

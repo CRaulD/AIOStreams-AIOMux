@@ -23,22 +23,31 @@ const GIB = 1024 * MB;
 
 describe('streamMergeHlsServerDefaults', () => {
   it('keeps legacy defaults with the flag off', () => {
-    const defaults = streamMergeHlsServerDefaults({});
-    assert.equal(defaults.syncWaitMs, undefined);
-    assert.equal(defaults.prefetch, false);
-    assert.equal(defaults.prefetchAhead, 1);
-    assert.equal(defaults.backgroundSeconds, 180);
-    assert.equal(defaults.backgroundReadRate, 1.5);
-    assert.equal(defaults.idleCloseMs, 20_000);
-    assert.equal(defaults.cacheMaxBytes, DEFAULT_HLS_CACHE_MAX_BYTES);
+    for (const flag of ['0', 'false', ' FALSE ']) {
+      const defaults = streamMergeHlsServerDefaults({
+        STREAM_MERGE_BEST_OF_BOTH: flag,
+      });
+      assert.equal(defaults.syncWaitMs, undefined);
+      assert.equal(defaults.prefetch, false);
+      assert.equal(defaults.prefetchAhead, 1);
+      assert.equal(defaults.backgroundSeconds, 180);
+      assert.equal(defaults.backgroundReadRate, 1.5);
+      assert.equal(defaults.idleCloseMs, 20_000);
+      assert.equal(defaults.cacheMaxBytes, DEFAULT_HLS_CACHE_MAX_BYTES);
+    }
   });
 
-  it('uses best-of-both sync and read-rate defaults when enabled', () => {
-    const defaults = streamMergeHlsServerDefaults({
-      STREAM_MERGE_BEST_OF_BOTH: '1',
-    });
-    assert.equal(defaults.syncWaitMs, 14_000);
-    assert.equal(defaults.backgroundReadRate, 4);
+  it('uses best-of-both sync and read-rate defaults when unset or enabled', () => {
+    for (const env of [
+      {},
+      { STREAM_MERGE_BEST_OF_BOTH: '' },
+      { STREAM_MERGE_BEST_OF_BOTH: '1' },
+      { STREAM_MERGE_BEST_OF_BOTH: 'true' },
+    ]) {
+      const defaults = streamMergeHlsServerDefaults(env);
+      assert.equal(defaults.syncWaitMs, 14_000);
+      assert.equal(defaults.backgroundReadRate, 4);
+    }
   });
 
   it('caps the sync wait at 14s and treats 0 as the session default', () => {

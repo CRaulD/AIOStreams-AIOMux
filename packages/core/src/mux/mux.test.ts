@@ -175,7 +175,13 @@ describe('stream merge preferred ranking', () => {
     resolution: '1080p',
   };
 
-  it('keeps the plain order with empty preferred buckets and boosts preferred video metadata', () => {
+  it('keeps the plain order with empty preferred buckets and boosts preferred video metadata', (t) => {
+    const previous = process.env.STREAM_MERGE_BEST_OF_BOTH;
+    process.env.STREAM_MERGE_BEST_OF_BOTH = '0';
+    t.after(() => {
+      if (previous === undefined) delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      else process.env.STREAM_MERGE_BEST_OF_BOTH = previous;
+    });
     const bluray = makeStream({
       id: 'bluray',
       filename: 'Movie.1080p.BluRay.mkv',
@@ -5112,7 +5118,7 @@ describe('stream merge best-of-both (STREAM_MERGE_BEST_OF_BOTH=1)', () => {
     };
     const previous = process.env.STREAM_MERGE_BEST_OF_BOTH;
     try {
-      delete process.env.STREAM_MERGE_BEST_OF_BOTH;
+      process.env.STREAM_MERGE_BEST_OF_BOTH = '0';
       const off = buildClientMergeStream(pair, 'Portuguese');
       assert.deepEqual(off.parsedFile?.languages, ['English', 'Portuguese']);
       assert.ok(!off.originalDescription?.includes('EAC3'));
