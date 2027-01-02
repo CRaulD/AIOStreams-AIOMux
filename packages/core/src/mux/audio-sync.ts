@@ -456,6 +456,12 @@ const REF_AUDIO_SINGLE_CENTER_CONCURRENCY = 3;
  * (`2.5s`) with at least `0.75s` of margin on each side.
  */
 const REF_AUDIO_SINGLE_CENTER_MAX_OFFSET_SEC = 3.5;
+/**
+ * Short completion grace when a cross-file window hits its timeout while BOTH
+ * donor (`pipe1`) and reference (`pipe3`) pipes have already delivered PCM
+ * bytes (prevents discarding 90%-complete windows on slow 4K REMUX seeks).
+ */
+const ACTIVE_STREAM_GRACE_MS = 2_000;
 /** Do not open an extra reference-audio round when less than this remains. */
 const REF_AUDIO_MIN_ROUND_MS = 2_500;
 /** Minimum remaining budget required to split reference-audio across 2 centers (>=3.5s/center). */
@@ -967,7 +973,8 @@ async function runParallelDualAudioProcess(
   timeoutMs: number,
   signal: AbortSignal | undefined,
   maxBytesFirst: number,
-  maxBytesSecond = maxBytesFirst
+  maxBytesSecond = maxBytesFirst,
+  activeGraceMs = 0
 ): Promise<{
   first: Buffer;
   second: Buffer;
@@ -991,7 +998,20 @@ async function runParallelDualAudioProcess(
   } else {
     signal?.addEventListener('abort', onCallerAbort, { once: true });
   }
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
   const timer = setTimeout(() => {
+    if (
+      activeGraceMs > 0 &&
+      firstByteMs.pipe1 !== undefined &&
+      firstByteMs.pipe3 !== undefined
+    ) {
+      graceTimer = setTimeout(() => {
+        timedOut = true;
+        peerAbort.abort();
+      }, activeGraceMs);
+      graceTimer.unref?.();
+      return;
+    }
     timedOut = true;
     peerAbort.abort();
   }, Math.max(100, timeoutMs));
@@ -1080,6 +1100,7 @@ async function runParallelDualAudioProcess(
     throw err;
   } finally {
     clearTimeout(timer);
+    if (graceTimer) clearTimeout(graceTimer);
     signal?.removeEventListener('abort', onCallerAbort);
   }
 }
@@ -1823,7 +1844,8 @@ async function decodeCrossFileWindow(
   refStartSec: number,
   durationSec: number,
   timeoutMs: number,
-  signal: AbortSignal | undefined
+  signal: AbortSignal | undefined,
+  activeGraceMs = 0
 ): Promise<DecodedWindow> {
   const maxBytes = Math.ceil(durationSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
   const { first, second, timing } = await runParallelDualAudioProcess(
@@ -1841,7 +1863,9 @@ async function decodeCrossFileWindow(
     ),
     timeoutMs,
     signal,
-    maxBytes
+    maxBytes,
+    maxBytes,
+    activeGraceMs
   );
   return { targetBuf: first, referenceBuf: second, timing };
 }
@@ -1857,7 +1881,8 @@ async function analyzeWindow(
   crossFile?: { referenceUrl: string; initialOffsetSec: number },
   maxLagSec = MAX_LAG_SEC,
   monoOnly = false,
-  includeEnvelope = false
+  includeEnvelope = false,
+  activeGraceMs = 0
 ): Promise<WindowCandidates> {
   const refStartSec = startSec;
   if (crossFile && startSec + crossFile.initialOffsetSec < -1e-6) {
@@ -1878,7 +1903,8 @@ async function analyzeWindow(
         refStartSec,
         durationSec,
         timeoutMs,
-        signal
+        signal,
+        activeGraceMs
       )
     : await decodeWindow(
         audioUrl,
@@ -2696,6 +2722,11 @@ async function detectReferenceAudioOffsetSecInner(
           const left = Math.min(remainingMs(), centerDeadline - Date.now());
           if (left <= 250 || options.signal?.aborted) return;
           const windowStartedAt = Date.now();
+          const windowTimeoutMs = Math.min(left, windowCapMs);
+          const activeGraceMs = Math.min(
+            ACTIVE_STREAM_GRACE_MS,
+            Math.max(0, left - windowTimeoutMs)
+          );
           try {
             const result = await analyzeWindow(
               options.audioUrl,
@@ -2703,12 +2734,13 @@ async function detectReferenceAudioOffsetSecInner(
               videoRef.relativeAudioIndex,
               starts[index],
               windowSec,
-              Math.min(left, windowCapMs),
+              windowTimeoutMs,
               options.signal,
               { referenceUrl: options.videoUrl, initialOffsetSec: center },
               maxLagSec,
               !isCrossLanguage,
-              isCrossLanguage
+              isCrossLanguage,
+              activeGraceMs
             );
             if (diagnostics) {
               diagnostics.extractMs =

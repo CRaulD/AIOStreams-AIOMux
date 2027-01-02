@@ -970,6 +970,7 @@ export function buildDiagnosticMergeStream(
 }
 
 const warmedHlsSessions = new Set<string>();
+let hlsWarmQueue: Promise<void> = Promise.resolve();
 
 /** Warm URL for the follow-seek session (server route is `/mux/:sessionId/index.m3u8`). */
 export function warmHlsSessionUrl(baseUrl: string, sessionId: string): string {
@@ -994,13 +995,13 @@ function warmConfirmedHlsSession(
   }
   warmedHlsSessions.add(sessionId);
   const url = warmHlsSessionUrl(baseUrl, sessionId);
-  const fire = () =>
-    fetch(url, { signal: AbortSignal.timeout(20_000) }).catch(() => {});
-  if (isHlsPlaybackActive()) {
-    void waitForHlsIdle(8_000).then(fire);
-  } else {
-    void fire();
-  }
+  const fire = async () => {
+    if (isHlsPlaybackActive()) {
+      await waitForHlsIdle(8_000);
+    }
+    await fetch(url, { signal: AbortSignal.timeout(20_000) }).catch(() => {});
+  };
+  hlsWarmQueue = hlsWarmQueue.then(fire, fire);
 }
 
 export async function injectStreamMergeStreams(
@@ -1637,6 +1638,11 @@ export async function injectStreamMergePresetStreams(
   };
 
   const serverHls = streamMergeHlsServerDefaults();
+  const pendingWarms: Array<{
+    index: number;
+    sessionId: string;
+    enabled: boolean;
+  }> = [];
   const deadline =
     options.waitBudgetMs !== undefined && options.waitBudgetMs > 0
       ? Date.now() + options.waitBudgetMs
@@ -2198,7 +2204,7 @@ export async function injectStreamMergePresetStreams(
           resolvedPair.audioTrack,
           card
         );
-        warmConfirmedHlsSession(baseUrl, sessionId, hls.prefetch);
+        pendingWarms.push({ index, sessionId, enabled: hls.prefetch });
         return { kind: 'card', card: confirmed, index };
       }
 
@@ -2347,6 +2353,9 @@ export async function injectStreamMergePresetStreams(
   };
 
   const outcomes = await Promise.all(visible.map(runPreset));
+  for (const warm of pendingWarms.sort((a, b) => a.index - b.index)) {
+    warmConfirmedHlsSession(baseUrl, warm.sessionId, warm.enabled);
+  }
   const seenDirectKeys = new Set<string>();
   const cardEntries = outcomes
     .filter(
