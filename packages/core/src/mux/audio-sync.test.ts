@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { createHlsSession } from './hls-session.js';
 import {
   _audioSyncTestConstants,
+  aggregateResults,
   buildDecodeCrossFileWindowArgs,
   buildDecodeWindowArgs,
   buildProbeStreamsArgs,
@@ -928,6 +929,49 @@ describe('dubbed audio track auto-sync', () => {
     assert.deepEqual(planRefAudioCenters(27, 6_000, 9.2), [9.2]);
     assert.deepEqual(planRefAudioCenters(27, 11_000, 9.2), [9.2, 27, 0]);
     assert.deepEqual(planRefAudioCenters(27, 11_000, 26.5), [26.5, 0]);
+
+    // Exact [seed, seed + maxSpread] interval clustering finds valid clusters
+    // even when no point sits near the midpoint, and allows up to 50ms spread
+    // only for cross-language alignment.
+    const edgeCluster = aggregateResults(
+      [
+        { startSec: 100, candidates: [{ startSec: 100, offsetSec: 0.0, score: 0.6, prominence: 0.3, mode: 'mid' }] },
+        { startSec: 200, candidates: [{ startSec: 200, offsetSec: 0.004, score: 0.7, prominence: 0.3, mode: 'mid' }] },
+        { startSec: 300, candidates: [{ startSec: 300, offsetSec: 0.025, score: 0.65, prominence: 0.3, mode: 'mid' }] },
+      ],
+      Infinity
+    );
+    assert.ok(edgeCluster, '25ms spread must match within 30ms cap without midpoint seed');
+    assert.equal(edgeCluster.agreeing, 3);
+    assert.equal(edgeCluster.spreadSec, 0.025);
+
+    const crossLangWindows = [
+      { startSec: 1454.8, candidates: [{ startSec: 1454.8, offsetSec: -1.971, score: 0.303, prominence: 0.048, mode: 'envelope' as const }] },
+      { startSec: 4041.1, candidates: [{ startSec: 4041.1, offsetSec: -1.977, score: 0.975, prominence: 0.612, mode: 'envelope' as const }] },
+      { startSec: 6465.8, candidates: [{ startSec: 6465.8, offsetSec: -2.012, score: 0.583, prominence: 0.518, mode: 'side' as const }] },
+    ];
+    assert.equal(aggregateResults(crossLangWindows, Infinity, 0.03), null);
+    const crossLangCluster = aggregateResults(crossLangWindows, Infinity, 0.05);
+    assert.ok(crossLangCluster);
+    assert.equal(crossLangCluster.agreeing, 3);
+    assert.equal(crossLangCluster.offsetSec, -1.977);
+    assert.equal(crossLangCluster.spreadSec, 0.041);
+    assert.equal(
+      hasStrictReferenceAudioConsensus({
+        ...crossLangCluster,
+        agreeingWindows: crossLangCluster.agreeing,
+        crossLanguage: false,
+      }),
+      false
+    );
+    assert.equal(
+      hasStrictReferenceAudioConsensus({
+        ...crossLangCluster,
+        agreeingWindows: crossLangCluster.agreeing,
+        crossLanguage: true,
+      }),
+      true
+    );
   });
 
   it('returns null before starting and aborts an in-flight probe', async () => {

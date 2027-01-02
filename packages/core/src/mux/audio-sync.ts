@@ -433,6 +433,12 @@ const MIN_WINDOW_SCORE = 0.16;
 const MIN_WINDOW_PROMINENCE = 0.02;
 const MIN_AGREEING_WINDOWS = 3;
 const MAX_CLUSTER_SPREAD_SEC = 0.03;
+/**
+ * Slightly wider cluster spread for cross-language alignment (dubbed track vs
+ * original-language reference), where dub timing and AAC frame boundaries
+ * naturally vary by 20-45ms (below the 45ms ITU-R BT.1359 audibility floor).
+ */
+const MAX_CROSS_LANGUAGE_CLUSTER_SPREAD_SEC = 0.05;
 /** Frames either side of the best lag that do not count as a rival peak. */
 const PEAK_GUARD_FRAMES = 8;
 const DEFAULT_DUB_SYNC_TIMEOUT_MS = 14_000;
@@ -596,21 +602,24 @@ export interface ReferenceAudioOffsetResult {
 
 export function hasStrictReferenceAudioConsensus(
   result:
-    | Pick<
+    | (Pick<
         ReferenceAudioOffsetResult,
         'offsetSec' | 'confidence' | 'agreeingWindows' | 'spreadSec'
-      >
+      > & { crossLanguage?: boolean })
     | null
     | undefined
 ): boolean {
   if (!result) return false;
+  const maxSpread = result.crossLanguage
+    ? MAX_CROSS_LANGUAGE_CLUSTER_SPREAD_SEC
+    : MAX_CLUSTER_SPREAD_SEC;
   return (
     Number.isFinite(result.offsetSec) &&
     Number.isFinite(result.confidence) &&
     result.confidence >= REF_AUDIO_MIN_CONFIDENCE &&
     result.agreeingWindows >= MIN_AGREEING_WINDOWS &&
     Number.isFinite(result.spreadSec) &&
-    result.spreadSec <= MAX_CLUSTER_SPREAD_SEC + 1e-6
+    result.spreadSec <= maxSpread + 1e-6
   );
 }
 
@@ -2006,9 +2015,10 @@ interface AggregatedResult {
   spreadSec: number;
 }
 
-function aggregateResults(
+export function aggregateResults(
   windows: WindowCandidates[],
-  maxAbsOffsetSec = MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE
+  maxAbsOffsetSec = MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE,
+  maxSpreadSec = MAX_CLUSTER_SPREAD_SEC
 ): AggregatedResult | null {
   const usable = windows
     .map((window) => ({
@@ -2024,18 +2034,21 @@ function aggregateResults(
     .filter((window) => window.candidates.length > 0);
   if (usable.length < MIN_AGREEING_WINDOWS) return null;
 
-  const halfSpread = MAX_CLUSTER_SPREAD_SEC / 2;
   let bestCluster: DubSyncWindowResult[] = [];
   let bestClusterScore = -Infinity;
   const seeds = usable.flatMap((window) => window.candidates);
   for (const seed of seeds) {
-    // Pick at most one candidate per window; a window where both mid and side
-    // agree supports the cluster once, using its better-scoring mode.
+    // Anchor an exact [seed, seed + maxSpreadSec] interval at each candidate
+    // (every valid cluster with max - min <= maxSpreadSec has its minimum
+    // element at the left endpoint). Pick at most one candidate per window.
     const cluster: DubSyncWindowResult[] = [];
     for (const window of usable) {
       let chosen: DubSyncWindowResult | undefined;
       for (const candidate of window.candidates) {
-        if (Math.abs(candidate.offsetSec - seed.offsetSec) > halfSpread) {
+        if (
+          candidate.offsetSec < seed.offsetSec - 1e-6 ||
+          candidate.offsetSec > seed.offsetSec + maxSpreadSec + 1e-6
+        ) {
           continue;
         }
         if (
@@ -2050,7 +2063,7 @@ function aggregateResults(
     }
     if (cluster.length < MIN_AGREEING_WINDOWS) continue;
     const offsets = cluster.map((w) => w.offsetSec);
-    if (Math.max(...offsets) - Math.min(...offsets) > MAX_CLUSTER_SPREAD_SEC + 1e-6) {
+    if (Math.max(...offsets) - Math.min(...offsets) > maxSpreadSec + 1e-6) {
       continue;
     }
     const score = cluster.reduce((sum, w) => sum + w.score, 0);
@@ -2065,7 +2078,7 @@ function aggregateResults(
   if (bestCluster.length < MIN_AGREEING_WINDOWS) return null;
   const offsets = bestCluster.map((w) => w.offsetSec);
   const spreadSec = Math.max(...offsets) - Math.min(...offsets);
-  if (spreadSec > MAX_CLUSTER_SPREAD_SEC + 1e-6) return null;
+  if (spreadSec > maxSpreadSec + 1e-6) return null;
   return {
     offsetSec: Math.round(median(offsets) * 1000) / 1000,
     confidence: Math.round((bestClusterScore / bestCluster.length) * 1000) / 1000,
@@ -2087,7 +2100,8 @@ interface BestClusterSummary {
  */
 function summarizeBestCluster(
   windows: WindowCandidates[],
-  maxAbsOffsetSec = MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE
+  maxAbsOffsetSec = MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE,
+  maxSpreadSec = MAX_CLUSTER_SPREAD_SEC
 ): BestClusterSummary {
   const usable = windows
     .map((window) => ({
@@ -2104,7 +2118,6 @@ function summarizeBestCluster(
   if (usable.length === 0) {
     return { size: 0, offsetSec: null, spreadSec: null, score: null };
   }
-  const halfSpread = MAX_CLUSTER_SPREAD_SEC / 2;
   let bestCluster: DubSyncWindowResult[] = [];
   let bestClusterScore = -Infinity;
   for (const seed of usable.flatMap((window) => window.candidates)) {
@@ -2112,7 +2125,10 @@ function summarizeBestCluster(
     for (const window of usable) {
       let chosen: DubSyncWindowResult | undefined;
       for (const candidate of window.candidates) {
-        if (Math.abs(candidate.offsetSec - seed.offsetSec) > halfSpread) {
+        if (
+          candidate.offsetSec < seed.offsetSec - 1e-6 ||
+          candidate.offsetSec > seed.offsetSec + maxSpreadSec + 1e-6
+        ) {
           continue;
         }
         if (
@@ -2127,7 +2143,7 @@ function summarizeBestCluster(
     }
     if (cluster.length === 0) continue;
     const offsets = cluster.map((w) => w.offsetSec);
-    if (Math.max(...offsets) - Math.min(...offsets) > MAX_CLUSTER_SPREAD_SEC + 1e-6) {
+    if (Math.max(...offsets) - Math.min(...offsets) > maxSpreadSec + 1e-6) {
       continue;
     }
     const score = cluster.reduce((sum, w) => sum + w.score, 0);
@@ -2817,7 +2833,14 @@ async function detectReferenceAudioOffsetSecInner(
     ) {
       slowOriginBackoff = true;
     }
-    let aggregated = aggregateResults(windows, Infinity);
+    const refClusterMaxSpreadSec = isCrossLanguage
+      ? MAX_CROSS_LANGUAGE_CLUSTER_SPREAD_SEC
+      : MAX_CLUSTER_SPREAD_SEC;
+    let aggregated = aggregateResults(
+      windows,
+      Infinity,
+      refClusterMaxSpreadSec
+    );
     if (
       !aggregated &&
       shouldRunExtraRefAudioRound(remainingMs(), centerDeadline - Date.now()) &&
@@ -2830,7 +2853,11 @@ async function detectReferenceAudioOffsetSecInner(
           : refAudioWindowConcurrency(effectiveCenterCount, false),
         slowOriginBackoff ? WINDOW_TIMEOUT_MS : effectiveWindowCapMs
       );
-      aggregated = aggregateResults(windows, Infinity);
+      aggregated = aggregateResults(
+        windows,
+        Infinity,
+        refClusterMaxSpreadSec
+      );
     }
     allCandidates.push(...windows.flatMap((w) => w.candidates));
     allWindowCandidates.push(...windows);
@@ -2839,6 +2866,7 @@ async function detectReferenceAudioOffsetSecInner(
       hasStrictReferenceAudioConsensus({
         ...aggregated,
         agreeingWindows: aggregated.agreeing,
+        crossLanguage: isCrossLanguage,
       }) &&
       !hasConflictingRefWindow(windows, aggregated.offsetSec)
     ) {
@@ -2948,7 +2976,13 @@ async function detectReferenceAudioOffsetSecInner(
     }
   }
 
-  const clusterSummary = summarizeBestCluster(allWindowCandidates, Infinity);
+  const clusterSummary = summarizeBestCluster(
+    allWindowCandidates,
+    Infinity,
+    isCrossLanguage
+      ? MAX_CROSS_LANGUAGE_CLUSTER_SPREAD_SEC
+      : MAX_CLUSTER_SPREAD_SEC
+  );
   if (diagnostics) {
     diagnostics.bestClusterSize = clusterSummary.size;
     diagnostics.bestClusterSpreadSec = clusterSummary.spreadSec;
