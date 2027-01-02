@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   backgroundInputPacingArgs,
+  buildReleaseSyncCacheKey,
   capBackgroundWindowLastIndex,
   cacheKey,
   createHlsSession,
@@ -25,6 +26,9 @@ import {
   muxHlsBackground,
   muxHlsBackgroundSeconds,
   muxHlsPrefetchAhead,
+  readPersistedSyncOffset,
+  withAutoSyncSlot,
+  writePersistedSyncOffset,
   type HlsSession,
   type HlsSessionOptions,
 } from './hls-session.js';
@@ -1966,6 +1970,71 @@ describe('release sync offset cache', () => {
         srv.closeAllConnections();
         await new Promise<void>((r) => srv.close(() => r()));
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preempts background auto-sync slot for interactive playback and persists release offsets', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hls-slot-'));
+    try {
+      const key = buildReleaseSyncCacheKey({
+        videoFilename: 'Movie.2160p.REMUX.mkv',
+        videoDurationSec: 8094.84,
+        audioUrl: 'https://stream.fenixhub.online/ff/r/token1',
+        audioFilename: '1080p',
+        audioDurationSec: 8092.71,
+        audioTrackIndex: 0,
+      });
+      assert.ok(key);
+      // Same release with rotated token hashes to the exact same key.
+      assert.equal(
+        buildReleaseSyncCacheKey({
+          videoFilename: 'Movie.2160p.REMUX.mkv',
+          videoDurationSec: 8094.84,
+          audioUrl: 'https://stream.fenixhub.online/ff/r/token2',
+          audioFilename: '1080p',
+          audioDurationSec: 8092.71,
+          audioTrackIndex: 0,
+        }),
+        key
+      );
+
+      let bgAborted = false;
+      let bgStarted!: () => void;
+      const bgStartedPromise = new Promise<void>((r) => {
+        bgStarted = r;
+      });
+      const bgJob = withAutoSyncSlot('background', undefined, async (sig) => {
+        bgStarted();
+        await new Promise<void>((resolve) => {
+          sig.addEventListener(
+            'abort',
+            () => {
+              bgAborted = true;
+              resolve();
+            },
+            { once: true }
+          );
+        });
+        return 'bg-aborted';
+      });
+      await bgStartedPromise;
+      const interactiveRes = await withAutoSyncSlot(
+        'interactive',
+        undefined,
+        async (sig) => {
+          assert.equal(sig.aborted, false);
+          return 'interactive-ok';
+        }
+      );
+      assert.equal(interactiveRes, 'interactive-ok');
+      assert.equal(await bgJob, 'bg-aborted');
+      assert.equal(bgAborted, true);
+
+      await writePersistedSyncOffset(dir, key, -1.977, 0.62);
+      const readBack = await readPersistedSyncOffset(dir, key);
+      assert.deepEqual(readBack, { offsetSec: -1.977, confidence: 0.62 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

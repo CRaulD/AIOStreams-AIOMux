@@ -829,30 +829,176 @@ export async function deleteSyncOffsetEntry(
   });
 }
 
+export interface ReleaseSyncCacheKeyInput {
+  videoFilename?: string;
+  videoDurationSec?: number;
+  audioUrl: string;
+  audioFilename?: string;
+  audioDurationSec?: number;
+  audioTrackIndex?: number;
+}
+
+/**
+ * Release-level key for `sync-offsets.json` and cross-preset single-flight.
+ * Matches `buildSyncCacheKey` in `packages/server/src/routes/mux.ts`.
+ */
+export function buildReleaseSyncCacheKey(
+  input: ReleaseSyncCacheKeyInput
+): string | undefined {
+  if (!input.videoFilename) return undefined;
+  let audioHost = '';
+  try {
+    audioHost = new URL(input.audioUrl).host;
+  } catch {
+    // keep empty host
+  }
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        input.videoFilename,
+        Math.round((input.videoDurationSec ?? 0) * 10),
+        audioHost,
+        input.audioFilename ?? '',
+        Math.round((input.audioDurationSec ?? 0) * 10),
+        input.audioTrackIndex ?? 0,
+      ])
+    )
+    .digest('hex');
+}
+
+export type AutoSyncPriority = 'interactive' | 'background';
+
+interface AutoSyncSlotHolder {
+  priority: AutoSyncPriority;
+  controller: AbortController;
+}
+
+interface AutoSyncSlotWaiter {
+  priority: AutoSyncPriority;
+  grant: () => void;
+}
+
+let activeAutoSyncSlot: AutoSyncSlotHolder | null = null;
+const autoSyncSlotQueue: AutoSyncSlotWaiter[] = [];
+
+function dequeueNextAutoSyncWaiter(): void {
+  if (activeAutoSyncSlot || autoSyncSlotQueue.length === 0) return;
+  const interactiveIdx = autoSyncSlotQueue.findIndex(
+    (w) => w.priority === 'interactive'
+  );
+  const idx = interactiveIdx >= 0 ? interactiveIdx : 0;
+  const [next] = autoSyncSlotQueue.splice(idx, 1);
+  next?.grant();
+}
+
+/**
+ * Global 1-slot auto-sync semaphore shared between HLS sessions, warm preloads,
+ * and Direct (Client) probes. Interactive HLS playback preempts background
+ * listing/warm probes so two presets never compete for origin bandwidth.
+ */
+export async function withAutoSyncSlot<T>(
+  priority: AutoSyncPriority,
+  signal: AbortSignal | undefined,
+  fn: (slotSignal: AbortSignal) => Promise<T>
+): Promise<T | null> {
+  if (signal?.aborted) return null;
+  if (
+    activeAutoSyncSlot &&
+    priority === 'interactive' &&
+    activeAutoSyncSlot.priority === 'background'
+  ) {
+    activeAutoSyncSlot.controller.abort();
+  }
+  while (activeAutoSyncSlot) {
+    const acquired = await new Promise<boolean>((resolve) => {
+      const waiter: AutoSyncSlotWaiter = {
+        priority,
+        grant: () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(true);
+        },
+      };
+      const onAbort = () => {
+        const idx = autoSyncSlotQueue.indexOf(waiter);
+        if (idx >= 0) autoSyncSlotQueue.splice(idx, 1);
+        resolve(false);
+      };
+      if (signal?.aborted) {
+        resolve(false);
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      autoSyncSlotQueue.push(waiter);
+    });
+    if (!acquired || signal?.aborted) return null;
+  }
+
+  const slotController = new AbortController();
+  const holder: AutoSyncSlotHolder = { priority, controller: slotController };
+  activeAutoSyncSlot = holder;
+  const onCallerAbort = () => slotController.abort();
+  signal?.addEventListener('abort', onCallerAbort, { once: true });
+  try {
+    return await fn(slotController.signal);
+  } finally {
+    signal?.removeEventListener('abort', onCallerAbort);
+    if (activeAutoSyncSlot === holder) {
+      activeAutoSyncSlot = null;
+      dequeueNextAutoSyncWaiter();
+    }
+  }
+}
+
 const inFlightAutoSyncByKey = new Map<
   string,
   {
     controller: AbortController;
     waiters: number;
     promise: Promise<CombinedSyncDetection | null>;
+    promoteInteractive?: () => void;
   }
 >();
 
 function runSharedAutoSync(
   key: string | undefined,
   signal: AbortSignal,
-  run: (sharedSignal: AbortSignal) => Promise<CombinedSyncDetection | null>
+  run: (sharedSignal: AbortSignal) => Promise<CombinedSyncDetection | null>,
+  priority: AutoSyncPriority = 'interactive'
 ): Promise<CombinedSyncDetection | null> {
-  if (!key) return run(signal);
+  if (!key) {
+    return withAutoSyncSlot(priority, signal, run);
+  }
   let entry = inFlightAutoSyncByKey.get(key);
-  if (!entry) {
+  if (entry) {
+    if (priority === 'interactive') entry.promoteInteractive?.();
+  } else {
     const controller = new AbortController();
-    const promise = run(controller.signal).finally(() => {
+    let promoted = priority === 'interactive';
+    const promise = withAutoSyncSlot(
+      priority,
+      controller.signal,
+      (slotSignal) => {
+        if (promoted && activeAutoSyncSlot?.controller.signal === slotSignal) {
+          activeAutoSyncSlot.priority = 'interactive';
+        }
+        return run(slotSignal);
+      }
+    ).finally(() => {
       if (inFlightAutoSyncByKey.get(key) === entry) {
         inFlightAutoSyncByKey.delete(key);
       }
     });
-    entry = { controller, waiters: 0, promise };
+    entry = {
+      controller,
+      waiters: 0,
+      promise,
+      promoteInteractive: () => {
+        promoted = true;
+        if (activeAutoSyncSlot) {
+          activeAutoSyncSlot.priority = 'interactive';
+        }
+      },
+    };
     inFlightAutoSyncByKey.set(key, entry);
   }
   const active = entry;
@@ -891,6 +1037,83 @@ function runSharedAutoSync(
         resolve(null);
       }
     );
+  });
+}
+
+/**
+ * Join an already running HLS auto-sync for `key` (if any) without spawning a
+ * duplicate ffmpeg job or aborting HLS if the caller times out.
+ */
+export function awaitInFlightAutoSync(
+  key: string | undefined,
+  signal?: AbortSignal
+): Promise<CombinedSyncDetection | null> | null {
+  if (!key) return null;
+  const active = inFlightAutoSyncByKey.get(key);
+  if (!active) return null;
+  return new Promise<CombinedSyncDetection | null>((resolve) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    };
+    if (signal?.aborted) {
+      resolve(null);
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    active.promise.then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve(result);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve(null);
+      }
+    );
+  });
+}
+
+export async function readPersistedSyncOffset(
+  cacheRoot: string,
+  key: string | undefined
+): Promise<{ offsetSec: number; confidence?: number } | undefined> {
+  const entry = await readSyncOffsetCache(cacheRoot, key);
+  if (!entry) return undefined;
+  if (entry.state === 'timeout' || entry.state === 'incompatible') {
+    return undefined;
+  }
+  if (!Number.isFinite(entry.offsetSec)) return undefined;
+  return {
+    offsetSec: entry.offsetSec,
+    ...(entry.dubConfidence !== undefined
+      ? { confidence: entry.dubConfidence }
+      : {}),
+  };
+}
+
+export async function writePersistedSyncOffset(
+  cacheRoot: string,
+  key: string | undefined,
+  offsetSec: number,
+  confidence?: number
+): Promise<void> {
+  if (!key || !Number.isFinite(offsetSec)) return;
+  await mkdir(cacheRoot, { recursive: true });
+  await writeSyncOffsetCache(cacheRoot, key, {
+    offsetSec,
+    updatedAt: Date.now(),
+    state: 'ok',
+    dubOffsetSec: offsetSec,
+    dubVerified: true,
+    syncVersion: SYNC_OFFSET_CACHE_VERSION,
+    ...(confidence !== undefined ? { dubConfidence: confidence } : {}),
   });
 }
 
@@ -4598,7 +4821,8 @@ async function prepareContent(
       const detectedPromise = runSharedAutoSync(
         ctx.syncCacheKey,
         combineAbortSignals(ctx.lifetime.signal, criticalSync.signal),
-        runDetection
+        runDetection,
+        ctx.warmAudioHead ? 'background' : 'interactive'
       );
       let waitTimer: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([

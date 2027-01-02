@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import type {
   Addon,
   ParsedStream,
@@ -18,11 +19,25 @@ import {
   type MuxPair,
   type StreamMergePoolOptions,
 } from './index.js';
-import { isHlsPlaybackActive, waitForHlsIdle } from './hls-session.js';
-import { aiomuxClientOnly, muxLazyProbeEnabled } from './env.js';
+import {
+  awaitInFlightAutoSync,
+  buildReleaseSyncCacheKey,
+  isHlsPlaybackActive,
+  readPersistedSyncOffset,
+  waitForHlsIdle,
+  withAutoSyncSlot,
+  writePersistedSyncOffset,
+} from './hls-session.js';
+import {
+  aiomuxClientOnly,
+  muxHlsCacheDir,
+  muxLazyProbeEnabled,
+} from './env.js';
 import {
   detectDubOffsetSec,
+  detectReferenceAudioOffsetSec,
   hasStrictCrossFileConsensus,
+  hasStrictReferenceAudioConsensus,
   type DubOffsetResult,
 } from './audio-sync.js';
 import { SUSPICIOUS_SYNC_GAP_S } from './sync-limits.js';
@@ -338,6 +353,22 @@ export async function resolveClientAudioDelayMs(
   const existing = clientSyncInFlight.get(key);
   if (existing) return existing;
 
+  const toClientDelayMs = (offsetSec: number): number =>
+    Math.max(
+      -CLIENT_SYNC_MAX_MS,
+      Math.min(CLIENT_SYNC_MAX_MS, Math.round(-offsetSec * 1000))
+    );
+
+  const releaseKey = buildReleaseSyncCacheKey({
+    videoFilename: pair.video.filename,
+    videoDurationSec: pair.videoDurationSec,
+    audioUrl: pair.audio.url,
+    audioFilename: pair.audio.filename,
+    audioDurationSec: pair.audioDurationSec,
+    audioTrackIndex: pair.audioTrackIndex,
+  });
+  const cacheRoot = path.join(muxHlsCacheDir(), 'follow-seek');
+
   const storeCache = (delayMs: number) => {
     if (clientSyncCache.size >= CLIENT_SYNC_CACHE_MAX_ENTRIES) {
       const oldestKey = clientSyncCache.keys().next().value;
@@ -351,31 +382,161 @@ export async function resolveClientAudioDelayMs(
 
   let pending!: Promise<number | undefined>;
   pending = (async (): Promise<number | undefined> => {
+    const deadlineAt = Date.now() + timeoutMs;
+    const timeoutController = new AbortController();
+    const timer = setTimeout(
+      () => timeoutController.abort(),
+      Math.max(100, timeoutMs)
+    );
+    timer.unref?.();
     try {
-      const initialOffsetSec =
-        pair.videoDurationSec !== undefined && pair.audioDurationSec !== undefined
-          ? pair.audioDurationSec - pair.videoDurationSec
-          : undefined;
-      const result = await detectDubOffsetSec({
-        audioUrl: pair.audio.url!,
-        audioTrackIndex: pair.audioTrackIndex,
-        referenceUrl: pair.video.url!,
-        durationSec,
-        initialOffsetSec,
-        ...(pair.audioSnapshot ? { audioSnapshot: pair.audioSnapshot } : {}),
-        ...(pair.videoSnapshot ? { referenceSnapshot: pair.videoSnapshot } : {}),
-        timeoutMs,
-        diagnostics: { caller: 'inject' },
-      });
-      if (result && isStrictClientCrossFileConsensus(result)) {
-        const delayMs = Math.max(
-          -CLIENT_SYNC_MAX_MS,
-          Math.min(CLIENT_SYNC_MAX_MS, Math.round(-result.offsetSec * 1000))
+      // 1. Reuse persisted release offset (`sync-offsets.json`) with 0 ffmpeg.
+      if (releaseKey) {
+        const persisted = await readPersistedSyncOffset(cacheRoot, releaseKey).catch(
+          () => undefined
         );
-        storeCache(delayMs);
-        return Math.abs(delayMs) >= CLIENT_SYNC_MIN_EMIT_MS ? delayMs : undefined;
+        if (persisted) {
+          const delayMs = toClientDelayMs(persisted.offsetSec);
+          storeCache(delayMs);
+          return Math.abs(delayMs) >= CLIENT_SYNC_MIN_EMIT_MS
+            ? delayMs
+            : undefined;
+        }
+        // 2. Join an already running HLS auto-sync for the same release key.
+        const shared = awaitInFlightAutoSync(
+          releaseKey,
+          timeoutController.signal
+        );
+        if (shared) {
+          const resolved = await shared;
+          if (resolved && !resolved.incompatibleCut && !resolved.mismatch) {
+            const delayMs = toClientDelayMs(resolved.offsetSec);
+            storeCache(delayMs);
+            return Math.abs(delayMs) >= CLIENT_SYNC_MIN_EMIT_MS
+              ? delayMs
+              : undefined;
+          }
+          return undefined;
+        }
       }
-      storeCache(0);
+
+      // 3. Run inside the global 1-slot auto-sync semaphore (preemptible by
+      //    interactive HLS playback) so presets never compete for bandwidth.
+      let preempted = false;
+      const result = await withAutoSyncSlot(
+        'background',
+        timeoutController.signal,
+        async (slotSignal) => {
+          const onSlotAbort = () => {
+            if (!timeoutController.signal.aborted) preempted = true;
+          };
+          slotSignal.addEventListener('abort', onSlotAbort, { once: true });
+          try {
+            // Re-check disk cache in case another job just persisted it.
+            if (releaseKey) {
+              const persisted = await readPersistedSyncOffset(
+                cacheRoot,
+                releaseKey
+              ).catch(() => undefined);
+              if (persisted) {
+                return {
+                  offsetSec: persisted.offsetSec,
+                  confidence: persisted.confidence,
+                  fromCache: true as const,
+                };
+              }
+            }
+            const remaining = Math.max(500, deadlineAt - Date.now());
+            if (
+              pair.videoDurationSec !== undefined &&
+              pair.audioDurationSec !== undefined
+            ) {
+              const refResult = await detectReferenceAudioOffsetSec({
+                videoUrl: pair.video.url!,
+                audioUrl: pair.audio.url!,
+                audioTrackIndex: pair.audioTrackIndex,
+                videoDurationSec: pair.videoDurationSec,
+                audioDurationSec: pair.audioDurationSec,
+                ...(pair.videoSnapshot
+                  ? { videoSnapshot: pair.videoSnapshot }
+                  : {}),
+                ...(pair.audioSnapshot
+                  ? { audioSnapshot: pair.audioSnapshot }
+                  : {}),
+                allowCrossLanguageFallback: true,
+                timeoutMs: remaining,
+                signal: slotSignal,
+                diagnostics: { caller: 'inject' },
+              });
+              if (
+                refResult &&
+                hasStrictReferenceAudioConsensus(refResult)
+              ) {
+                return {
+                  offsetSec: refResult.offsetSec,
+                  confidence: refResult.confidence,
+                  fromCache: false as const,
+                };
+              }
+            }
+            if (slotSignal.aborted) return null;
+            const remainingDub = deadlineAt - Date.now();
+            if (remainingDub < 1_500) return null;
+            const initialOffsetSec =
+              pair.videoDurationSec !== undefined &&
+              pair.audioDurationSec !== undefined
+                ? pair.audioDurationSec - pair.videoDurationSec
+                : undefined;
+            const dubResult = await detectDubOffsetSec({
+              audioUrl: pair.audio.url!,
+              audioTrackIndex: pair.audioTrackIndex,
+              referenceUrl: pair.video.url!,
+              durationSec,
+              initialOffsetSec,
+              ...(pair.audioSnapshot
+                ? { audioSnapshot: pair.audioSnapshot }
+                : {}),
+              ...(pair.videoSnapshot
+                ? { referenceSnapshot: pair.videoSnapshot }
+                : {}),
+              timeoutMs: remainingDub,
+              signal: slotSignal,
+              diagnostics: { caller: 'inject' },
+            });
+            if (dubResult && isStrictClientCrossFileConsensus(dubResult)) {
+              return {
+                offsetSec: dubResult.offsetSec,
+                confidence: dubResult.confidence,
+                fromCache: false as const,
+              };
+            }
+            return null;
+          } finally {
+            slotSignal.removeEventListener('abort', onSlotAbort);
+          }
+        }
+      );
+
+      if (result) {
+        if (!result.fromCache && releaseKey) {
+          await writePersistedSyncOffset(
+            cacheRoot,
+            releaseKey,
+            result.offsetSec,
+            result.confidence
+          ).catch(() => {});
+        }
+        const delayMs = toClientDelayMs(result.offsetSec);
+        storeCache(delayMs);
+        return Math.abs(delayMs) >= CLIENT_SYNC_MIN_EMIT_MS
+          ? delayMs
+          : undefined;
+      }
+      // Do not cache 0 when preempted by interactive HLS playback; the next
+      // listing will read the offset HLS persisted to sync-offsets.json.
+      if (!preempted) {
+        storeCache(0);
+      }
       return undefined;
     } catch (error) {
       logger.debug(
@@ -388,6 +549,7 @@ export async function resolveClientAudioDelayMs(
       );
       return undefined;
     } finally {
+      clearTimeout(timer);
       if (clientSyncInFlight.get(key) === pending) {
         clientSyncInFlight.delete(key);
       }
