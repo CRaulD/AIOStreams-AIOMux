@@ -100,6 +100,40 @@ export function buildDecodeWindowArgs(
   ];
 }
 
+export function buildSingleAudioStreamArgs(
+  url: string,
+  trackIndex: number,
+  startSec: number,
+  durationSec: number
+): string[] {
+  return [
+    '-hide_banner',
+    '-nostdin',
+    '-loglevel',
+    'error',
+    ...ffmpegInputArgs(url, [
+      '-ss',
+      startSec.toFixed(3),
+      '-t',
+      durationSec.toFixed(3),
+    ]),
+    '-map',
+    `0:a:${trackIndex}`,
+    '-vn',
+    '-sn',
+    '-dn',
+    '-ac',
+    '2',
+    '-ar',
+    String(SAMPLE_RATE),
+    '-threads',
+    '1',
+    '-f',
+    'f32le',
+    'pipe:1',
+  ];
+}
+
 export function buildDecodeCrossFileWindowArgs(
   audioUrl: string,
   targetTrackIndex: number,
@@ -416,6 +450,12 @@ const REF_AUDIO_WINDOW_TIMEOUT_CAP_MS = 5_000;
  * full dub cap and all three initial windows can overlap.
  */
 const REF_AUDIO_SINGLE_CENTER_CONCURRENCY = 3;
+/**
+ * Maximum `|expectedOffset|` covered by a single center at `expectedOffset / 2`
+ * while keeping both `0` and `expectedOffset` inside `±REF_AUDIO_MAX_LAG_SEC`
+ * (`2.5s`) with at least `0.75s` of margin on each side.
+ */
+const REF_AUDIO_SINGLE_CENTER_MAX_OFFSET_SEC = 3.5;
 /** Do not open an extra reference-audio round when less than this remains. */
 const REF_AUDIO_MIN_ROUND_MS = 2_500;
 /** Minimum remaining budget required to split reference-audio across 2 centers (>=3.5s/center). */
@@ -839,6 +879,209 @@ function runDualAudioProcess(
       }
     });
   });
+}
+
+function runSingleAudioProcess(
+  args: string[],
+  signal: AbortSignal,
+  maxBytes: number,
+  onFirstByte: () => void,
+  onBytes: (total: number) => void
+): Promise<{ buffer: Buffer; stderrRaw: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let firstRecorded = false;
+    let stderrRaw = '';
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve({ buffer: Buffer.concat(chunks, total), stderrRaw });
+    };
+    const onAbort = () => {
+      child.kill('SIGKILL');
+      finish(syncProcessError('dub-sync aborted', stderrRaw, total, 'aborted'));
+    };
+    if (signal.aborted) {
+      child.kill('SIGKILL');
+      finish(syncProcessError('dub-sync aborted', stderrRaw, total, 'aborted'));
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (chunk.length > 0 && !firstRecorded) {
+        firstRecorded = true;
+        onFirstByte();
+      }
+      total += chunk.length;
+      onBytes(total);
+      chunks.push(chunk);
+      if (total > maxBytes) {
+        child.kill('SIGKILL');
+        finish(
+          syncProcessError(
+            'dub-sync output limit exceeded',
+            stderrRaw,
+            total,
+            'output_limit'
+          )
+        );
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrRaw = appendStderrTail(stderrRaw, chunk);
+    });
+    child.once('error', (err) =>
+      finish(syncProcessError(err.message, stderrRaw, total))
+    );
+    child.once('close', (code) => {
+      if (code === 0 && total > 0) finish();
+      else {
+        finish(
+          syncProcessError(
+            `ffmpeg exited ${code} (${total} bytes)`,
+            stderrRaw,
+            total,
+            code === 0 ? 'eof' : undefined
+          )
+        );
+      }
+    });
+  });
+}
+
+/**
+ * Decode donor (`pipe1`) and reference video (`pipe3`) in two parallel
+ * single-input ffmpeg processes so HTTP open/seek latency is `max(A, B)`
+ * instead of `A + B` and `firstByteMs` is measured independently per side.
+ */
+async function runParallelDualAudioProcess(
+  firstArgs: string[],
+  secondArgs: string[],
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  maxBytesFirst: number,
+  maxBytesSecond = maxBytesFirst
+): Promise<{
+  first: Buffer;
+  second: Buffer;
+  timing: DualAudioTiming;
+}> {
+  const spawnedAt = Date.now();
+  const firstByteMs: PipeFirstByteMs = {};
+  let firstTotal = 0;
+  let secondTotal = 0;
+  const peerAbort = new AbortController();
+  let timedOut = false;
+  let callerAborted = false;
+
+  const onCallerAbort = () => {
+    callerAborted = true;
+    peerAbort.abort();
+  };
+  if (signal?.aborted) {
+    callerAborted = true;
+    peerAbort.abort();
+  } else {
+    signal?.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    peerAbort.abort();
+  }, Math.max(100, timeoutMs));
+  timer.unref?.();
+
+  try {
+    const firstPromise = runSingleAudioProcess(
+      firstArgs,
+      peerAbort.signal,
+      maxBytesFirst,
+      () => {
+        if (firstByteMs.pipe1 === undefined) {
+          firstByteMs.pipe1 = Date.now() - spawnedAt;
+        }
+      },
+      (n) => {
+        firstTotal = n;
+      }
+    ).catch((err) => {
+      peerAbort.abort();
+      throw err;
+    });
+    const secondPromise = runSingleAudioProcess(
+      secondArgs,
+      peerAbort.signal,
+      maxBytesSecond,
+      () => {
+        if (firstByteMs.pipe3 === undefined) {
+          firstByteMs.pipe3 = Date.now() - spawnedAt;
+        }
+      },
+      (n) => {
+        secondTotal = n;
+      }
+    ).catch((err) => {
+      peerAbort.abort();
+      throw err;
+    });
+
+    const [r1, r2] = await Promise.allSettled([firstPromise, secondPromise]);
+    if (r1.status === 'fulfilled' && r2.status === 'fulfilled') {
+      return {
+        first: r1.value.buffer,
+        second: r2.value.buffer,
+        timing: { firstByteMs: { ...firstByteMs } },
+      };
+    }
+
+    const totalBytes = firstTotal + secondTotal;
+    const rawErrors = [
+      r1.status === 'rejected' ? r1.reason : null,
+      r2.status === 'rejected' ? r2.reason : null,
+    ].filter(Boolean) as Array<Error & { stderrTail?: string; stderrClass?: string }>;
+    const stderrTail = rawErrors.find((e) => e.stderrTail)?.stderrTail ?? '';
+    let err: ReturnType<typeof syncProcessError>;
+    if (timedOut) {
+      err = syncProcessError(
+        'dub-sync ffmpeg timeout',
+        stderrTail,
+        totalBytes,
+        'timeout'
+      );
+    } else if (callerAborted) {
+      err = syncProcessError(
+        'dub-sync aborted',
+        stderrTail,
+        totalBytes,
+        'aborted'
+      );
+    } else {
+      const primary =
+        rawErrors.find((e) => e.stderrClass !== 'aborted') ?? rawErrors[0];
+      err = syncProcessError(
+        primary?.message ?? 'dub-sync failed',
+        stderrTail,
+        totalBytes,
+        primary?.stderrClass as
+          | 'timeout'
+          | 'aborted'
+          | 'output_limit'
+          | 'eof'
+          | undefined
+      );
+    }
+    err.firstByteMs = { ...firstByteMs };
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onCallerAbort);
+  }
 }
 
 function parseStartTime(value: string | undefined): number | undefined {
@@ -1512,23 +1755,27 @@ async function findWideLagCenter(
   );
   const donorSpanSec = donorEndSec - donorStartSec;
   if (donorSpanSec < windowSec + 2) return null;
-  const maxBytes = Math.ceil(donorSpanSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
+  const maxBytesFirst = Math.ceil(donorSpanSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
+  const maxBytesSecond = Math.ceil(windowSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
   const startedAt = Date.now();
   try {
-    const { first, second } = await runDualAudioProcess(
-      buildDecodeCrossFileWindowArgs(
+    const { first, second } = await runParallelDualAudioProcess(
+      buildSingleAudioStreamArgs(
         audioUrl,
         donorTrackIndex,
+        donorStartSec,
+        donorSpanSec
+      ),
+      buildSingleAudioStreamArgs(
         videoUrl,
         videoTrackIndex,
-        donorStartSec,
         refStartSec,
-        windowSec,
-        donorSpanSec
+        windowSec
       ),
       timeoutMs,
       signal,
-      maxBytes
+      maxBytesFirst,
+      maxBytesSecond
     );
     if (diagnostics) {
       diagnostics.extractMs =
@@ -1579,13 +1826,16 @@ async function decodeCrossFileWindow(
   signal: AbortSignal | undefined
 ): Promise<DecodedWindow> {
   const maxBytes = Math.ceil(durationSec * SAMPLE_RATE * 2 * 4) + 64 * 1024;
-  const { first, second, timing } = await runDualAudioProcess(
-    buildDecodeCrossFileWindowArgs(
+  const { first, second, timing } = await runParallelDualAudioProcess(
+    buildSingleAudioStreamArgs(
       audioUrl,
       targetTrackIndex,
+      targetStartSec,
+      durationSec
+    ),
+    buildSingleAudioStreamArgs(
       referenceUrl,
       referenceTrackIndex,
-      targetStartSec,
       refStartSec,
       durationSec
     ),
@@ -2419,6 +2669,8 @@ async function detectReferenceAudioOffsetSecInner(
   }> = [];
   let bestAggregated: AggregatedResult | null = null;
 
+  let slowOriginBackoff = false;
+
   const runCenter = async (
     center: number,
     sliceBudgetMs: number,
@@ -2433,7 +2685,8 @@ async function detectReferenceAudioOffsetSecInner(
     const windows: WindowCandidates[] = [];
     const runRound = async (
       starts: number[],
-      concurrency: number
+      concurrency: number,
+      windowCapMs = effectiveWindowCapMs
     ): Promise<void> => {
       let cursor = 0;
       const worker = async () => {
@@ -2450,7 +2703,7 @@ async function detectReferenceAudioOffsetSecInner(
               videoRef.relativeAudioIndex,
               starts[index],
               windowSec,
-              Math.min(left, effectiveWindowCapMs),
+              Math.min(left, windowCapMs),
               options.signal,
               { referenceUrl: options.videoUrl, initialOffsetSec: center },
               maxLagSec,
@@ -2512,10 +2765,26 @@ async function detectReferenceAudioOffsetSecInner(
       );
     };
 
+    const failedBeforeInitial = failedWindows.length;
     await runRound(
       INITIAL_WINDOW_FRACTIONS.map((f) => maxStart * f),
-      refAudioWindowConcurrency(effectiveCenterCount, true)
+      slowOriginBackoff
+        ? 1
+        : refAudioWindowConcurrency(effectiveCenterCount, true),
+      slowOriginBackoff ? WINDOW_TIMEOUT_MS : effectiveWindowCapMs
     );
+    const initialFailures = failedWindows.slice(failedBeforeInitial);
+    if (
+      windows.length === 0 &&
+      initialFailures.length > 0 &&
+      initialFailures.every(
+        (f) =>
+          f.firstByteMs?.pipe1 === undefined &&
+          f.firstByteMs?.pipe3 === undefined
+      )
+    ) {
+      slowOriginBackoff = true;
+    }
     let aggregated = aggregateResults(windows, Infinity);
     if (
       !aggregated &&
@@ -2524,7 +2793,10 @@ async function detectReferenceAudioOffsetSecInner(
     ) {
       await runRound(
         EXTRA_WINDOW_FRACTIONS.map((f) => maxStart * f),
-        refAudioWindowConcurrency(effectiveCenterCount, false)
+        slowOriginBackoff
+          ? 1
+          : refAudioWindowConcurrency(effectiveCenterCount, false),
+        slowOriginBackoff ? WINDOW_TIMEOUT_MS : effectiveWindowCapMs
       );
       aggregated = aggregateResults(windows, Infinity);
     }
@@ -2745,7 +3017,7 @@ export function planRefAudioCenters(
   if (hasHint) {
     if (tightBudget) return [hintOffsetSec];
     const base =
-      Math.abs(expectedOffset) <= 2.0
+      Math.abs(expectedOffset) <= REF_AUDIO_SINGLE_CENTER_MAX_OFFSET_SEC
         ? [expectedOffset / 2]
         : [expectedOffset, 0];
     const out = [hintOffsetSec];
@@ -2756,7 +3028,9 @@ export function planRefAudioCenters(
     }
     return out;
   }
-  if (Math.abs(expectedOffset) <= 2.0) return [expectedOffset / 2];
+  if (Math.abs(expectedOffset) <= REF_AUDIO_SINGLE_CENTER_MAX_OFFSET_SEC) {
+    return [expectedOffset / 2];
+  }
   if (tightBudget) {
     return [expectedOffset];
   }

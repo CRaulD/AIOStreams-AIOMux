@@ -829,6 +829,71 @@ export async function deleteSyncOffsetEntry(
   });
 }
 
+const inFlightAutoSyncByKey = new Map<
+  string,
+  {
+    controller: AbortController;
+    waiters: number;
+    promise: Promise<CombinedSyncDetection | null>;
+  }
+>();
+
+function runSharedAutoSync(
+  key: string | undefined,
+  signal: AbortSignal,
+  run: (sharedSignal: AbortSignal) => Promise<CombinedSyncDetection | null>
+): Promise<CombinedSyncDetection | null> {
+  if (!key) return run(signal);
+  let entry = inFlightAutoSyncByKey.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = run(controller.signal).finally(() => {
+      if (inFlightAutoSyncByKey.get(key) === entry) {
+        inFlightAutoSyncByKey.delete(key);
+      }
+    });
+    entry = { controller, waiters: 0, promise };
+    inFlightAutoSyncByKey.set(key, entry);
+  }
+  const active = entry;
+  active.waiters++;
+  return new Promise<CombinedSyncDetection | null>((resolve) => {
+    let settled = false;
+    const detach = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      active.waiters = Math.max(0, active.waiters - 1);
+      if (active.waiters === 0) active.controller.abort();
+    };
+    const onAbort = () => {
+      detach();
+      resolve(null);
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    active.promise.then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        active.waiters = Math.max(0, active.waiters - 1);
+        resolve(result);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        active.waiters = Math.max(0, active.waiters - 1);
+        resolve(null);
+      }
+    );
+  });
+}
+
 async function readSyncOffsetCache(
   cacheRoot: string,
   key: string | undefined
@@ -4530,8 +4595,10 @@ async function prepareContent(
       // time the probe is cancelled and re-run only after the first segment is
       // served, so two cold ffmpegs never fight over the VM during first play.
       const criticalSync = new AbortController();
-      const detectedPromise = runDetection(
-        combineAbortSignals(ctx.lifetime.signal, criticalSync.signal)
+      const detectedPromise = runSharedAutoSync(
+        ctx.syncCacheKey,
+        combineAbortSignals(ctx.lifetime.signal, criticalSync.signal),
+        runDetection
       );
       let waitTimer: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([

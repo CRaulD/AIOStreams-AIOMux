@@ -18,6 +18,7 @@ import {
   buildDecodeCrossFileWindowArgs,
   buildDecodeWindowArgs,
   buildProbeStreamsArgs,
+  buildSingleAudioStreamArgs,
   detectDubOffsetSec,
   detectReferenceAudioOffsetSec,
   hasStrictCrossFileConsensus,
@@ -912,6 +913,11 @@ describe('dubbed audio track auto-sync', () => {
     // Tight fallback budgets (< 7s) keep only the expectedOffset center so
     // windows get the full 5-6s budget instead of starving at ~2.5-3s each.
     assert.deepEqual(planRefAudioCenters(0.6, 5_000), [0.3]);
+    assert.deepEqual(planRefAudioCenters(-2.13, 11_000), [-1.065]);
+    assert.deepEqual(planRefAudioCenters(3.5, 11_000), [1.75]);
+    assert.deepEqual(planRefAudioCenters(-3.5, 11_000), [-1.75]);
+    assert.deepEqual(planRefAudioCenters(3.6, 11_000), [3.6, 0]);
+    assert.deepEqual(planRefAudioCenters(-3.6, 11_000), [-3.6, 0]);
     assert.deepEqual(planRefAudioCenters(24, 11_000), [24, 0]);
     assert.deepEqual(planRefAudioCenters(24, 8_000), [24, 0]);
     assert.deepEqual(planRefAudioCenters(24, 7_000), [24, 0]);
@@ -1090,12 +1096,9 @@ describe('dubbed audio track auto-sync', () => {
       assert.ok((diagnostics.probeMs ?? -1) >= 0);
       assert.ok((diagnostics.extractMs ?? 0) > 0);
       assert.ok((diagnostics.dspMs ?? 0) > 0);
-      assert.equal(diagnostics.centersPlanned, 2);
-      assert.ok(
-        (diagnostics.centersAttempted ?? 0) >= 1 &&
-          (diagnostics.centersAttempted ?? 0) <= 2
-      );
-      assert.equal(diagnostics.perWindowTimeoutMs, 5_000);
+      assert.equal(diagnostics.centersPlanned, 1);
+      assert.equal(diagnostics.centersAttempted, 1);
+      assert.equal(diagnostics.perWindowTimeoutMs, 7_000);
       assert.ok((diagnostics.windowsSucceeded ?? 0) >= 3);
       assert.equal(diagnostics.windowsTimedOut, 0);
       assert.ok((diagnostics.bestClusterSize ?? 0) >= 3);
@@ -1663,6 +1666,27 @@ describe('PR3 ffmpeg input probe limits', () => {
     assert.equal(countFlag(mixed, '-analyzeduration'), 1);
     const mixedInputs = positions(mixed, '-i');
     assert.ok(mixed.indexOf('-probesize') > mixedInputs[0]);
+
+    const singleRegular = buildSingleAudioStreamArgs(
+      'https://cdn.example/video.mkv',
+      0,
+      12,
+      8
+    );
+    assert.equal(countFlag(singleRegular, '-probesize'), 1);
+    assert.equal(countFlag(singleRegular, '-analyzeduration'), 1);
+    assert.ok(singleRegular.indexOf('-probesize') < singleRegular.indexOf('-i'));
+    assert.ok(!singleRegular.includes('-noaccurate_seek'));
+    assert.equal(singleRegular[singleRegular.length - 1], 'pipe:1');
+
+    const singleHls = buildSingleAudioStreamArgs(
+      'https://cdn.example/live.m3u8',
+      0,
+      12,
+      8
+    );
+    assert.equal(countFlag(singleHls, '-probesize'), 0);
+    assert.equal(countFlag(singleHls, '-analyzeduration'), 0);
     assert.ok(mixed.indexOf('-probesize') < mixedInputs[1]);
 
     for (const [donor, ref] of [
@@ -2249,6 +2273,11 @@ describe('PR3 sync probe snapshot reuse', () => {
       assert.ok(
         Math.abs(result.offsetSec - realOffsetSec) <= 0.04,
         `expected ~${realOffsetSec}s, got ${result.offsetSec}`
+      );
+      assert.equal(
+        result.windows.length >= 3,
+        true,
+        'parallel cross-file decode must preserve >=3 agreeing windows'
       );
     } finally {
       rmSync(tmp, { recursive: true, force: true });

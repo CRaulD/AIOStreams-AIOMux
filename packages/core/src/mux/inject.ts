@@ -259,6 +259,7 @@ const clientSyncCache = new Map<
   string,
   { delayMs: number; expiresAt: number }
 >();
+const clientSyncInFlight = new Map<string, Promise<number | undefined>>();
 
 function clientSyncCacheKey(pair: MuxPair): string {
   const videoKey =
@@ -334,6 +335,8 @@ export async function resolveClientAudioDelayMs(
       ? cached.delayMs
       : undefined;
   }
+  const existing = clientSyncInFlight.get(key);
+  if (existing) return existing;
 
   const storeCache = (delayMs: number) => {
     if (clientSyncCache.size >= CLIENT_SYNC_CACHE_MAX_ENTRIES) {
@@ -346,43 +349,52 @@ export async function resolveClientAudioDelayMs(
     });
   };
 
-  try {
-    const initialOffsetSec =
-      pair.videoDurationSec !== undefined && pair.audioDurationSec !== undefined
-        ? pair.audioDurationSec - pair.videoDurationSec
-        : undefined;
-    const result = await detectDubOffsetSec({
-      audioUrl: pair.audio.url,
-      audioTrackIndex: pair.audioTrackIndex,
-      referenceUrl: pair.video.url,
-      durationSec,
-      initialOffsetSec,
-      ...(pair.audioSnapshot ? { audioSnapshot: pair.audioSnapshot } : {}),
-      ...(pair.videoSnapshot ? { referenceSnapshot: pair.videoSnapshot } : {}),
-      timeoutMs,
-      diagnostics: { caller: 'inject' },
-    });
-    if (result && isStrictClientCrossFileConsensus(result)) {
-      const delayMs = Math.max(
-        -CLIENT_SYNC_MAX_MS,
-        Math.min(CLIENT_SYNC_MAX_MS, Math.round(-result.offsetSec * 1000))
+  let pending!: Promise<number | undefined>;
+  pending = (async (): Promise<number | undefined> => {
+    try {
+      const initialOffsetSec =
+        pair.videoDurationSec !== undefined && pair.audioDurationSec !== undefined
+          ? pair.audioDurationSec - pair.videoDurationSec
+          : undefined;
+      const result = await detectDubOffsetSec({
+        audioUrl: pair.audio.url!,
+        audioTrackIndex: pair.audioTrackIndex,
+        referenceUrl: pair.video.url!,
+        durationSec,
+        initialOffsetSec,
+        ...(pair.audioSnapshot ? { audioSnapshot: pair.audioSnapshot } : {}),
+        ...(pair.videoSnapshot ? { referenceSnapshot: pair.videoSnapshot } : {}),
+        timeoutMs,
+        diagnostics: { caller: 'inject' },
+      });
+      if (result && isStrictClientCrossFileConsensus(result)) {
+        const delayMs = Math.max(
+          -CLIENT_SYNC_MAX_MS,
+          Math.min(CLIENT_SYNC_MAX_MS, Math.round(-result.offsetSec * 1000))
+        );
+        storeCache(delayMs);
+        return Math.abs(delayMs) >= CLIENT_SYNC_MIN_EMIT_MS ? delayMs : undefined;
+      }
+      storeCache(0);
+      return undefined;
+    } catch (error) {
+      logger.debug(
+        {
+          err: error instanceof Error ? error.message : String(error),
+          videoFilename: pair.video.filename,
+          audioFilename: pair.audio.filename,
+        },
+        'client Stream Merge audio sync probe skipped'
       );
-      storeCache(delayMs);
-      return Math.abs(delayMs) >= CLIENT_SYNC_MIN_EMIT_MS ? delayMs : undefined;
+      return undefined;
+    } finally {
+      if (clientSyncInFlight.get(key) === pending) {
+        clientSyncInFlight.delete(key);
+      }
     }
-    storeCache(0);
-    return undefined;
-  } catch (error) {
-    logger.debug(
-      {
-        err: error instanceof Error ? error.message : String(error),
-        videoFilename: pair.video.filename,
-        audioFilename: pair.audio.filename,
-      },
-      'client Stream Merge audio sync probe skipped'
-    );
-    return undefined;
-  }
+  })();
+  clientSyncInFlight.set(key, pending);
+  return pending;
 }
 
 export function buildClientMergeStream(
